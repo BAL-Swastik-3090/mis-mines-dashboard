@@ -79,16 +79,32 @@ def _get_quality(db: Session, from_date: date, to_date: date) -> dict:
     Dated on QLT_START_DATE (identical to POSTING_DATE across every row in the
     table, and the column the plant reports against).
     """
+    # MOISTURE COMES BACK WITH THE GRADE. The plant assays both characteristics
+    # on the same lot, so one pass over the table carries them together rather
+    # than paying a second round trip for a column that is always beside the
+    # first. It is not shown on the COB screen; AMIRA needs it, because
+    # contained chromium is computed on a dry basis and every assay here is
+    # reported dry while every weighbridge figure is wet.
     sql = text("""
         SELECT
             QLT_START_DATE AS dt,
-            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_lg   THEN RESULT END), 3) AS input_cr2o3,
-            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_conc THEN RESULT END), 3) AS output_cr2o3
-        FROM pp_quality_inspection
-        WHERE UPPER(SHORT_TEXT_INS_CHAR) = 'CR2O3'
-          AND PLANT       = :plant
-          AND MATERIAL_NO IN (:mat_lg, :mat_conc)
-          AND QLT_START_DATE BETWEEN :from_date AND :to_date
+            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_lg   AND ch = 'CR2O3'
+                           THEN RESULT END), 3) AS input_cr2o3,
+            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_conc AND ch = 'CR2O3'
+                           THEN RESULT END), 3) AS output_cr2o3,
+            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_lg   AND ch = 'MOISTURE'
+                           THEN RESULT END), 3) AS input_moisture,
+            ROUND(AVG(CASE WHEN MATERIAL_NO = :mat_conc AND ch = 'MOISTURE'
+                           THEN RESULT END), 3) AS output_moisture
+        FROM (
+            SELECT QLT_START_DATE, MATERIAL_NO, RESULT,
+                   UPPER(SHORT_TEXT_INS_CHAR) AS ch
+              FROM pp_quality_inspection
+             WHERE PLANT       = :plant
+               AND MATERIAL_NO IN (:mat_lg, :mat_conc)
+               AND QLT_START_DATE BETWEEN :from_date AND :to_date
+        ) q
+        WHERE ch IN ('CR2O3', 'MOISTURE')
         GROUP BY QLT_START_DATE
         ORDER BY QLT_START_DATE
     """)
@@ -125,6 +141,57 @@ def _get_tailings_cr(db: Session, from_date: date, to_date: date) -> dict:
     return {r.dt: dict(r._mapping) for r in rows}
 
 
+# ── 3b. Feed moisture from the mine's own COB lab ─────────────
+def _get_lab_feed_moisture(db: Session, from_date: date, to_date: date) -> dict:
+    """The feed's moisture per day, from the mine's lab rather than from SAP.
+
+    WHY NOT SAP, WHICH ALSO HAS ONE. Because SAP's does not survive a mass
+    balance. A beneficiation plant cannot create or destroy dry rock, so the
+    dry mass of the feed must equal the dry mass of the concentrate plus the
+    tailings. On April 2026:
+
+        SAP feed moisture  8.27%  ->  dry in 4,392 vs dry out 4,155   5.4% out
+        lab feed moisture 13.85%  ->  dry in 4,125 vs dry out 4,155   0.7% out
+
+    The two sources disagree by about five points all year, and the lab is the
+    one the mine's own accounting workbook uses. SAP's reading is not discarded
+    -- it is still the system of record for the GRADE, which the two sources
+    agree on to a tenth -- but for moisture the lab is what balances.
+
+    Cr2O3 and moisture are VARCHAR here. Blank means not measured; a literal
+    zero also means not measured, which is why both are excluded rather than
+    averaged in as a very dry sample. Concentrate and tailings moisture are
+    zero on almost every row in this table and are not read from it at all.
+
+    ── THIS IS A SANCTIONED MySQL DEPENDENCY. DO NOT "FIX" IT. ────────────────
+    balcorpdb is being retired and the standing rule is that nothing new may
+    depend on it. The mine made this one an exception on 28 Nov 2026: the COB
+    Plant section on the MIS dashboard already reads this same table for the
+    tailings grade, so the screen is no better off if AMIRA alone avoids it,
+    and the alternative -- SAP's own feed moisture -- is the figure that fails
+    the mass balance.
+
+    It is ONE COLUMN behind ONE filter: `moistures` where Sampling_Type =
+    'Feed'. When the table moves to minehub, this function is the only thing
+    that has to follow it, and nothing above it changes.
+    """
+    sql = text("""
+        SELECT Prod_date AS dt,
+               ROUND(AVG(
+                   CASE WHEN TRIM(COALESCE(moistures, '')) <> ''
+                         AND moistures + 0 > 0
+                        THEN moistures + 0 END
+               ), 3) AS feed_moisture_lab
+          FROM mines_cobp_sample_analysis
+         WHERE Sampling_Type = 'Feed'
+           AND Prod_date BETWEEN :from_date AND :to_date
+         GROUP BY Prod_date
+         ORDER BY Prod_date
+    """)
+    rows = db.execute(sql, {"from_date": from_date, "to_date": to_date}).fetchall()
+    return {r.dt: dict(r._mapping) for r in rows}
+
+
 # ── 4. Plan from mines_cobp_plan ──────────────────────────────
 def _get_plan(db: Session, from_date: date, to_date: date) -> dict:
     sql = text("""
@@ -151,6 +218,7 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
     actuals    = _get_actuals(db, from_date, to_date)
     quality    = _get_quality(db, from_date, to_date)
     tailings_q = _get_tailings_cr(db, from_date, to_date)
+    lab_moist  = _get_lab_feed_moisture(db, from_date, to_date)
     plan       = _get_plan(db, from_date, to_date)
 
     all_dates = _date_spine(from_date, to_date)
@@ -160,6 +228,7 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
         a  = actuals.get(dt, {})
         q  = quality.get(dt, {})
         tc = tailings_q.get(dt, {})
+        lm = lab_moist.get(dt, {})
         p  = plan.get(dt, {})
 
         feed     = _f(a.get("feed_actual"))
@@ -175,6 +244,13 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
             "io_ratio":         round(feed / cob, 3) if (feed is not None and cob) else None,
             "input_cr2o3":      _f(q.get("input_cr2o3")),
             "output_cr2o3":     _f(q.get("output_cr2o3")),
+            # Read by AMIRA, which cannot compute contained chromium without
+            # them. Not drawn on the COB screen.
+            "input_moisture":   _f(q.get("input_moisture")),
+            "output_moisture":  _f(q.get("output_moisture")),
+            # The mine lab's feed moisture. AMIRA uses this one, not SAP's --
+            # see _get_lab_feed_moisture for the mass balance that decides it.
+            "feed_moisture_lab": _f(lm.get("feed_moisture_lab")),
             "tailings_cr2o3":   _f(tc.get("tailings_cr2o3")),
             "feed_plan":        _f(p.get("feed_plan")),
             "cob_plan":         _f(p.get("cob_plan")),

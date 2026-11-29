@@ -16,6 +16,12 @@ class AmiraStage(BaseModel):
     # False for the stages not yet sourced. The row is still returned, so the
     # table keeps the shape of the whole chain instead of hiding the gap.
     available: bool
+    # True for a stage shown as CONTEXT rather than as part of this chain's
+    # arithmetic -- Block Model and ROM in the COB chain, which are the ore
+    # chain's own figures repeated before the two products separate. KEEP
+    # DECLARED: without it the screen cannot tell a shared column from an
+    # owned one and would print a loss of nothing against it.
+    context: bool = False
     ore_qty:   Optional[float] = None
     cr2o3:     Optional[float] = None
     moisture:  Optional[float] = None
@@ -42,11 +48,38 @@ class AmiraTotal(BaseModel):
     contribution_loss: Optional[float] = None
 
 
+class AmiraChain(BaseModel):
+    """One balance, end to end. There are two: ore, and COB concentrate.
+
+    They are separate products with separate tonnages, assays and losses, and
+    the mine's workbook keeps them as two tables rather than one. Summing them
+    is what this screen used to do by accident -- the quality service reads
+    inspection plants 1200 and 1210 together -- and it put a month of
+    concentrate inside the ore chain's loss.
+    """
+    key:   str
+    label: str
+    #: What the chain covers, in a sentence, for the screen to print under the
+    #: heading. KEEP DECLARED: without it response_model drops the key and the
+    #: ore table stops saying it excludes concentrate, which is the one thing a
+    #: reader needs to know to trust the number.
+    note:  str
+    stages: list[AmiraStage]
+    total:  AmiraTotal
+    #: The stages in THIS chain that have no source yet, by label.
+    pending_stages: list[str]
+
+
 class AmiraResponse(BaseModel):
     from_date: str
     to_date:   str
+    # THE ORE CHAIN, kept at the top level so a caller written against the
+    # single-chain shape still gets a coherent answer. Identical to
+    # chains[0].stages / chains[0].total.
     stages:    list[AmiraStage]
     total:     AmiraTotal
+    #: Both balances, ore first. The screen renders one table per chain.
+    chains:    list[AmiraChain]
     cr2o3_to_cr: float
     # The three terms behind Contribution Loss, published rather than reduced to
     # the single factor they currently multiply out to. When NSR moves, the

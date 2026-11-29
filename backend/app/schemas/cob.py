@@ -15,6 +15,14 @@ class CobDayRow(BaseModel):
     # Quality (Cr₂O₃ %)
     input_cr2o3:      Optional[float] = None
     output_cr2o3:     Optional[float] = None
+    # The plant's own moisture on the feed and the concentrate. Carried for
+    # AMIRA, which computes contained chromium on a dry basis. KEEP DECLARED:
+    # response_model drops any key the model does not name, silently.
+    input_moisture:   Optional[float] = None
+    output_moisture:  Optional[float] = None
+    # The mine lab's feed moisture, which is the one that balances the plant's
+    # dry mass. KEEP DECLARED: response_model drops what it does not name.
+    feed_moisture_lab: Optional[float] = None
     tailings_cr2o3:   Optional[float] = None
     # Plans
     feed_plan:        Optional[float] = None
