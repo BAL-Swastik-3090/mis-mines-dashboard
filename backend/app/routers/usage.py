@@ -2,16 +2,17 @@
 
 TWO LOGS, AND NEITHER IS THE WHOLE STORY.
 
-  usage_session, usage_page_view   our own mirror in minehub of two tables
-  in the shared balcorpdb, kept current by services/usage_sync.py. The source
-  has no index led by app_source, so reading it meant scanning every other
-  application's rows; the mirror is indexed on (app_source, date) and the
-  screen never touches a shared server. The source of record is still
-  balcorpdb -- see the sync.
+  usage_session, usage_page_view   in minehub, indexed on (app_source, date),
+  kept current by services/usage_sync.py from mines_user_session and
+  mines_page_view -- the tables auth.py writes on every sign-in and every
+  page opened. Who signed in, from what browser, for how long, and which
+  screens they opened.
 
-  digital_apps_user_sessions   MySQL, shared by 22 applications. Who signed
-  digital_apps_page_views      in, from what browser, for how long, and which
-                               screens they opened.
+  Those two were a mirror of the shared company log in balcorpdb on MySQL,
+  which has not carried a MINES row since 23 November 2026; the MySQL reads
+  were removed on 28 November. The 1,563 sessions and 5,389 page views that
+  log did hold are still here -- a page view that came from it has a positive
+  page_view_id, ours are negative -- and this is now the only copy of them.
 
   event                        Postgres, ours. What they actually changed —
                                a roster day, a bucket, a crew, a face plan —
@@ -447,10 +448,10 @@ def usage(request: Request,
     # the definition of provisioned: `valid_to IS NULL` is how access.py
     # decides somebody currently holds a role, and disagreeing with it here
     # would put two different answers to "who has access" on two screens.
-    # Postgres, not MySQL: roles and grants live in minehub beside the rest of
-    # the platform's own tables, while the session log is in the shared
-    # balcorpdb. Two databases in one answer, which is the whole shape of this
-    # screen.
+    # Roles and grants live in minehub beside the rest of the platform's own
+    # tables -- and, since the MySQL reads were cut on 28 November 2026, so
+    # does the session log the other half of this answer comes from. Both
+    # halves are now one database.
     provisioned = [dict(r) for r in pg.execute(text("""
         SELECT ua.emp_id, STRING_AGG(DISTINCT r.name, ', ' ORDER BY r.name) AS roles
           FROM user_access ua

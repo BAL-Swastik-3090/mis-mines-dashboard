@@ -433,6 +433,186 @@ def _worst(statuses: list[str]) -> str:
     return max(statuses, key=lambda s: SEVERITY[s]) if statuses else OK
 
 
+# -- INTEGRITY: the despatch feed can hold a truck that never existed -------
+#
+# Freshness is not the only way a feed lies. The gate table is loaded
+# append-only -- 0 of 65,398 documents have ever received a second sync -- so
+# a delivery REVERSED in SAP leaves its row here for good, and nothing on the
+# row says so: goods_mnt_status is 'C' on all 85,090 delivery headers, msg is
+# null on every one, and ZREMARKS is blank on all 85,107 gate rows.
+#
+# There are two shapes of this, and only one of them the code can fix.
+#
+# REVERSED AND RE-POSTED leaves two rows under one gate-in. The reads handle
+# that themselves -- see sap_source.one_row_per_truck -- so it is reported
+# here only as evidence the correction is doing something, never as an alert.
+#
+# REVERSED AND NEVER RE-POSTED leaves ONE row, with nothing to compare it
+# against, and no query against this table alone can tell it from a real
+# truck. It is found by asking the delivery header whether the document still
+# exists, which is the only place a deletion ever shows up. 15 July 2024,
+# delivery 830007030, 11.940 MT, is the one case in the whole history, and it
+# is still being counted today.
+#
+# WHY THIS REPORTS RATHER THAN FILTERS. Three reasons, each of which has
+# already produced a wrong answer in testing:
+#   * the header LAGS. The 24 November 2026 reversal was still sitting in it
+#     three days later, so a recent row's absence proves nothing;
+#   * the header's history STARTS LATER than the gate table's. Seven rows
+#     dated 2024-03-31, worth 121.99 MT of real despatch, have no header
+#     simply because nothing that old is in it. The `covered` test below --
+#     only judge a delivery number above the lowest one the header holds for
+#     its number range -- is what keeps those seven out;
+#   * 145 rows carry no delivery number at all and can never match. All are
+#     0.00 MT, and all are excluded on the weight test.
+#
+# And it is held to a ROLLING WINDOW on purpose. A finding nobody can act on
+# -- the row cannot be deleted from the feed, and deleting it in SAP does not
+# reach us -- would otherwise sit red forever, which is the failure this file
+# already warns about for the pilot tables. Older cases are counted and named
+# in the detail, not raised as an alert.
+_PHANTOM_WINDOW_DAYS = 180
+
+#: Days a reversal is given to show up in the delivery header before its
+#: absence is believed. Three was not enough on 24 November 2026.
+_HEADER_LAG_DAYS = 30
+
+_PHANTOM_SQL = """
+WITH hdr AS (
+    SELECT DISTINCT LTRIM(TRIM(delivery_no), '0') AS dn
+      FROM sap_odata_api.sd_outbound_delivery
+), covered AS (
+    SELECT LEFT(dn, 3) AS pfx, MIN(dn) AS first_dn FROM hdr GROUP BY 1
+), gate AS (
+    SELECT d.gateindate, d.gateinno, d.vehicleno, d.batch,
+           LTRIM(TRIM(d.deliveryno), '0')                 AS dn,
+           CAST(NULLIF(TRIM(d.netweight), '') AS numeric) AS mt,
+           COUNT(*) OVER (PARTITION BY d.gateindate, d.gateinno,
+                                       d.vehicleno)        AS siblings
+      FROM sap_odata_api.zsd_outbound_despatch d
+     WHERE COALESCE(TRIM(d.deliveryno), '') NOT IN ('', '0')
+       AND d.gateindate < CURRENT_DATE - CAST(:lag AS integer)
+)
+SELECT g.gateindate, g.gateinno, g.vehicleno, g.dn, g.mt, g.batch
+  FROM gate g
+  JOIN covered c ON c.pfx = LEFT(g.dn, 3) AND g.dn > c.first_dn
+ WHERE g.siblings = 1 AND g.mt > 0
+   AND NOT EXISTS (SELECT 1 FROM hdr h WHERE h.dn = g.dn)
+ ORDER BY g.gateindate DESC
+"""
+
+_DUPLICATE_SQL = """
+SELECT COUNT(*) AS groups, MAX(d) AS last_seen
+  FROM (SELECT gateindate AS d
+          FROM sap_odata_api.zsd_outbound_despatch
+         GROUP BY gateindate, gateinno, vehicleno
+        HAVING COUNT(*) > 1) x
+"""
+
+#: The screens whose tonnage and trip counts come off this feed.
+_DESPATCH_SECTIONS = ("executive-summary", "mis", "amira", "intelligence")
+
+
+def _despatch_integrity(pg: Session | None, today: date) -> list[dict[str, Any]]:
+    """Reversed SAP documents still being counted as trucks.
+
+    Postgres only: the delivery header lives in the feed and has no balcorpdb
+    equivalent, so with the feed unreachable this answers "unknown" rather
+    than guessing from the half of the evidence that is left.
+    """
+    if pg is None:
+        return [{
+            "key": "despatch_phantom_trips",
+            "label": "Despatch: reversed SAP documents",
+            "sections": list(_DESPATCH_SECTIONS),
+            "status": UNKNOWN, "count": None, "tonnage": None,
+            "detail": "The SAP feed is not reachable, so the delivery header "
+                      "could not be read.",
+            "note": "Needs the OData feed; balcorpdb holds no delivery header.",
+            "items": [],
+        }]
+
+    out: list[dict[str, Any]] = []
+
+    # -- reversed and never re-posted: the one that needs a person -----------
+    try:
+        rows = pg.execute(text(_PHANTOM_SQL),
+                          {"lag": _HEADER_LAG_DAYS}).fetchall()
+        cutoff = today - timedelta(days=_PHANTOM_WINDOW_DAYS)
+        recent = [r for r in rows if _as_date(r.gateindate)
+                  and _as_date(r.gateindate) >= cutoff]
+        older = len(rows) - len(recent)
+        tonnage = round(sum(float(r.mt or 0) for r in recent), 2)
+        if recent:
+            detail = (f"{len(recent)} gate record"
+                      f"{'s' if len(recent) != 1 else ''} "
+                      f"({tonnage:,.2f} MT) whose SAP delivery no longer "
+                      f"exists and was never re-posted. Each is still counted "
+                      f"as a trip.")
+        elif older:
+            detail = (f"None in the last {_PHANTOM_WINDOW_DAYS} days. "
+                      f"{older} older case{'s' if older != 1 else ''} remain"
+                      f"{'' if older != 1 else 's'} in the history and cannot "
+                      f"be removed -- the feed never deletes a row.")
+        else:
+            detail = "No reversed deliveries are being counted as trips."
+        out.append({
+            "key": "despatch_phantom_trips",
+            "label": "Despatch: reversed SAP documents",
+            "sections": list(_DESPATCH_SECTIONS),
+            "status": WARN if recent else OK,
+            "count": len(recent), "older_count": older,
+            "tonnage": tonnage,
+            "detail": detail,
+            "note": "A delivery reversed in SAP and never entered again leaves "
+                    "its gate record behind for good. Nothing on the row marks "
+                    "it, and deleting it in SAP does not reach us, so it has "
+                    "to be found by asking whether the delivery still exists.",
+            "items": [{
+                "date": _d(_as_date(r.gateindate)) if _as_date(r.gateindate) else None,
+                "gate_in": r.gateinno, "vehicle": r.vehicleno,
+                "delivery_no": r.dn, "tonnage": float(r.mt or 0),
+                "batch": (r.batch or "").strip() or None,
+            } for r in recent[:20]],
+        })
+    except Exception:
+        logger.warning("despatch phantom-trip check failed", exc_info=True)
+        try:
+            pg.rollback()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    # -- reversed and re-posted: corrected in the reads, reported as evidence -
+    try:
+        row = pg.execute(text(_DUPLICATE_SQL)).fetchone()
+        groups = int(row.groups or 0) if row else 0
+        last = _as_date(row.last_seen) if row else None
+        out.append({
+            "key": "despatch_duplicate_trips",
+            "label": "Despatch: reversed and re-posted deliveries",
+            "sections": list(_DESPATCH_SECTIONS),
+            "status": OK,
+            "count": groups, "tonnage": None,
+            "detail": (f"{groups} truck{'s' if groups != 1 else ''} held twice "
+                       f"by the feed"
+                       + (f", most recently {_d(last)}" if last else "")
+                       + ". Corrected automatically wherever the figures are "
+                         "read -- no action needed."),
+            "note": "One gate-in is one truck. A delivery reversed and posted "
+                    "again arrives as a second row under the same gate-in, and "
+                    "the first never leaves; the reads keep the later one.",
+            "items": [],
+        })
+    except Exception:
+        logger.warning("despatch duplicate check failed", exc_info=True)
+        try:
+            pg.rollback()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    return out
+
+
 def get_data_health(mysql: Session, minehub: Session | None,
                     today: date | None = None) -> dict[str, Any]:
     """Every feed's freshness, plus a per-section roll-up.
@@ -532,10 +712,17 @@ def get_data_health(mysql: Session, minehub: Session | None,
                       sorted(rs, key=lambda r: (-SEVERITY[r["status"]],
                                                 -(r["days_behind"] or 0)))]
 
+    # Integrity is reported ALONGSIDE freshness, not folded into it. A feed
+    # can be perfectly up to date and still be counting a truck that was
+    # reversed two years ago, and a section's freshness status must not go
+    # amber because of it -- the two say different things to different people.
+    integrity = _despatch_integrity(minehub, today)
+
     return {
         "as_of": today.isoformat(),
         "expected_date": (today - timedelta(days=1)).isoformat(),
         "feeds": rows,
+        "integrity": integrity,
         "sections": sections,
         "unmonitored": UNMONITORED,
         "summary": {
@@ -544,5 +731,7 @@ def get_data_health(mysql: Session, minehub: Session | None,
             "warn": sum(1 for r in rows if r["status"] == WARN),
             "stale": sum(1 for r in rows if r["status"] == STALE),
             "unknown": sum(1 for r in rows if r["status"] == UNKNOWN),
+            "integrity_warn": sum(1 for r in integrity
+                                  if r["status"] in (WARN, STALE)),
         },
     }

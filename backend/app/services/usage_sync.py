@@ -1,75 +1,84 @@
-"""Carry our own sign-in history out of the shared database and into ours.
+"""Keep the usage mirror current from our own session tables.
 
-WHY. The usage screen read `digital_apps_user_sessions` and
-`digital_apps_page_views` in balcorpdb, which every application in the company
-writes to. Neither has an index led by `app_source`, so finding our rows meant
-reading everybody's — 128,725 scanned for the 606 that are ours. The index
-that would fix it is not ours to add: twenty-five applications share that
-database.
+WHAT THE MIRROR IS. `usage_session` and `usage_page_view` in minehub are what
+the Usage screen reads. They are indexed on (app_source, date), which is why
+they exist: the screen's questions are all "ours, over a period", and no
+source table is laid out for that.
 
-So the rows are mirrored into minehub, where the index costs nobody anything,
-and the screen reads them there. See migration 072.
+WHERE THE ROWS COME FROM. `mines_user_session` and `mines_page_view`, in this
+same database, written by services/auth.py on every sign-in and every page
+opened. Both tables hold nothing but MINES, so there is nothing to filter.
 
-WHAT IS COPIED. MINES, and nothing else. IMOS was mirrored at first because
-the screen could report on it; it no longer does, and 2,273 of its sessions
-were sitting in our database being kept current for a page nobody looks at.
-Copying data we have no use for is collecting it for nothing.
+── THIS NO LONGER READS MySQL ───────────────────────────────────────────────
+It used to also copy `digital_apps_user_sessions` and
+`digital_apps_page_views` from the shared balcorpdb on MySQL -- the company
+log that twenty-five applications write to. Neither has an index led by
+app_source, so finding our rows meant reading everybody's, and the index that
+would fix it was not ours to add. That is what the mirror was built for.
 
-A COPY, NEVER THE RECORD. balcorpdb stays the place a session is written. This
-table can be dropped and rebuilt from the source at any time, and on an empty
-database that is exactly what the first pass does.
+Those two reads were removed on 28 November 2026, for a reason the data had
+already settled: **the shared log stopped carrying us.** Sign-in moved to
+Postgres, and the last MINES row written to MySQL was 23 November. The screen
+stayed current only because these two local sources had been added alongside.
+Every MINES row the shared log ever held -- 1,563 sessions and 5,389 page
+views -- was confirmed present in the mirror before the reads were cut, so
+nothing was left behind; that history stays in the mirror and is still shown.
+
+The shared tables are untouched and unread. They are the company's log, not
+ours, and other applications still write them. Also note that Postgres now
+carries its own copies of them, in the `balcorpdb`, `finance` and `scm`
+schemas -- this module deliberately reads none of those either. Our sessions
+are written here, so here is where they are read from.
 
 ── WHY IT IS NOT A WATERMARK ON login_at ────────────────────────────────────
 A session row keeps changing after it is written. `last_active_at` moves while
 somebody works, `logout_at`, `duration_minutes` and `end_reason` arrive when
 they leave, and `is_active` flips. "Everything newer than last time" would
-copy each session once, in its opening state, and never notice it ended —
+copy each session once, in its opening state, and never notice it ended --
 every session in the mirror would read as still open.
 
 So the question asked is "everything that CHANGED since last time", on
 `last_active_at`, and the watermark is rewound by a margin before each pass.
 The margin covers a row written while the previous pass was mid-flight, which
-would otherwise fall in the gap between the two runs and never be seen again.
+would otherwise fall in the gap between two runs and never be seen again.
 
 Page views are nearly append-only, but `time_spent_seconds` is written when
 the reader leaves the page rather than when they arrive, so those are re-read
 over a window too.
+
+A COPY, NEVER THE RECORD. mines_user_session and mines_page_view stay the
+place a session is written. The mirror can be dropped and rebuilt from them at
+any time, and on an empty database that is exactly what the first pass does --
+except for the MySQL-era history, which exists only here now.
 """
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
-
-# What the screen shows, and therefore all we copy. One application: a tuple
-# rather than a bare string because the queries below use IN, and because the
-# day another of ours needs reporting on, this is the only line that changes.
-APPS = ("MINES",)
 
 # How often a pass runs. The screen holds its assembled answer for sixty
 # seconds anyway, so a shorter cycle would buy nothing a reader could see.
 SYNC_SECONDS = 45
 
 # How far back each pass re-reads. Covers a row written while the previous
-# pass was mid-flight, and a clock difference between the two servers — the
-# minehub host has run minutes behind before now, and a margin measured in
-# seconds would silently drop rows when it does.
+# pass was mid-flight. Both tables are now in one database so there is no
+# longer a clock difference between two servers to absorb, but the margin is
+# kept: it is what makes the stale-session sweep below safe to scope.
 OVERLAP = timedelta(minutes=30)
 
-# The first pass on an empty mirror reads everything. 606 sessions and 2,428
-# page views is the whole history since the dashboard opened on 12 September,
-# so "everything" is a second's work — but it will not always be, hence the
-# batching below rather than one statement holding the lot in memory.
-BATCH = 5_000
-
-
-def _mysql_dt(v):
-    """MySQL hands back datetimes; be explicit about nulls rather than hopeful."""
-    return v if isinstance(v, datetime) else None
+#: The sources this module actually syncs, in the order a pass runs them.
+#:
+#: usage_sync_state still carries two rows for the retired MySQL sources,
+#: frozen at the last pass that read them. They are left alone -- deleting
+#: them would throw away the record of when the cut happened -- but freshness()
+#: must not see them, or the screen would report the mirror as permanently
+#: days old on the strength of a source nothing reads.
+SOURCES = ("mines_user_session", "mines_page_view")
 
 
 def _since(pg: Session, source_table: str, full: bool) -> datetime:
@@ -102,119 +111,9 @@ def _mark(pg: Session, source_table: str, watermark: datetime | None,
     """), {"t": source_table, "w": watermark, "n": rows, "e": error})
 
 
-def _sync_sessions(db: Session, pg: Session, full: bool) -> int:
-    since = _since(pg, "digital_apps_user_sessions", full)
-    rows = db.execute(text("""
-        SELECT session_id, app_source, emp_id, emp_name, role, department,
-               login_at, last_active_at, logout_at, duration_minutes,
-               is_active, end_reason, ip_address, device_type, browser, os
-          FROM digital_apps_user_sessions
-         WHERE app_source IN :apps AND last_active_at >= :since
-         ORDER BY last_active_at
-    """).bindparams(bindparam("apps", expanding=True)),
-        {"apps": list(APPS), "since": since}).mappings().all()
-
-    high = None
-    for i in range(0, len(rows), BATCH):
-        chunk = [dict(r) for r in rows[i:i + BATCH]]
-        for r in chunk:
-            r["is_active"] = bool(r["is_active"])
-        pg.execute(text("""
-            INSERT INTO usage_session (
-                session_id, app_source, emp_id, emp_name, role, department,
-                login_at, last_active_at, logout_at, duration_minutes,
-                is_active, end_reason, ip_address, device_type, browser, os,
-                synced_at)
-            VALUES (:session_id, :app_source, :emp_id, :emp_name, :role,
-                    :department, :login_at, :last_active_at, :logout_at,
-                    :duration_minutes, :is_active, :end_reason, :ip_address,
-                    :device_type, :browser, :os, now())
-            ON CONFLICT (session_id) DO UPDATE SET
-                emp_name = EXCLUDED.emp_name, role = EXCLUDED.role,
-                department = EXCLUDED.department,
-                last_active_at = EXCLUDED.last_active_at,
-                logout_at = EXCLUDED.logout_at,
-                duration_minutes = EXCLUDED.duration_minutes,
-                is_active = EXCLUDED.is_active,
-                end_reason = EXCLUDED.end_reason,
-                ip_address = EXCLUDED.ip_address,
-                device_type = EXCLUDED.device_type,
-                browser = EXCLUDED.browser, os = EXCLUDED.os,
-                synced_at = now()
-        """), chunk)
-    if rows:
-        high = _mysql_dt(rows[-1]["last_active_at"])
-
-    # A session the source has ended while we were not looking, whose
-    # last_active_at is older than the window we re-read. Rare, but a mirror
-    # that reports somebody as still signed in three days later is worse than
-    # one that is a minute behind.
-    stale = pg.execute(text("""
-        SELECT session_id FROM usage_session
-         WHERE is_active AND last_active_at < :cut"""),
-        {"cut": datetime.now() - OVERLAP}).scalars().all()
-    if stale:
-        live = {r[0] for r in db.execute(text("""
-            SELECT session_id FROM digital_apps_user_sessions
-             WHERE is_active = 1 AND session_id IN :ids
-        """).bindparams(bindparam("ids", expanding=True)),
-            {"ids": list(stale)}).all()}
-        ended = [s for s in stale if s not in live]
-        if ended:
-            pg.execute(text("""
-                UPDATE usage_session SET is_active = false, synced_at = now()
-                 WHERE session_id = ANY(:ids)"""), {"ids": ended})
-
-    _mark(pg, "digital_apps_user_sessions", high, len(rows), None)
-    return len(rows)
-
-
-def _sync_page_views(db: Session, pg: Session, full: bool) -> int:
-    since = _since(pg, "digital_apps_page_views", full)
-    rows = db.execute(text("""
-        SELECT id AS page_view_id, session_id, app_source, emp_id, page_path,
-               referrer_path, viewed_at, time_spent_seconds
-          FROM digital_apps_page_views
-         WHERE app_source IN :apps AND viewed_at >= :since
-         ORDER BY viewed_at
-    """).bindparams(bindparam("apps", expanding=True)),
-        {"apps": list(APPS), "since": since}).mappings().all()
-
-    for i in range(0, len(rows), BATCH):
-        chunk = [dict(r) for r in rows[i:i + BATCH]]
-        pg.execute(text("""
-            INSERT INTO usage_page_view (
-                page_view_id, session_id, app_source, emp_id, page_path,
-                referrer_path, viewed_at, time_spent_seconds, synced_at)
-            VALUES (:page_view_id, :session_id, :app_source, :emp_id,
-                    :page_path, :referrer_path, :viewed_at,
-                    :time_spent_seconds, now())
-            ON CONFLICT (page_view_id) DO UPDATE SET
-                -- The only field that changes after the fact: it is written
-                -- when the reader leaves the page, not when they arrive.
-                time_spent_seconds = EXCLUDED.time_spent_seconds,
-                synced_at = now()
-        """), chunk)
-
-    high = _mysql_dt(rows[-1]["viewed_at"]) if rows else None
-    _mark(pg, "digital_apps_page_views", high, len(rows), None)
-    return len(rows)
-
-
-# ── MINES' OWN TABLES, NOW THAT IT NO LONGER WRITES MySQL ───────────────────
-# Login moved to Postgres and writes minehub.mines_user_session. The Usage
-# page reads usage_session, which this module fills from MySQL -- so from the
-# moment of the cut the page stopped seeing Mines logins. 34 sessions and 154
-# page views had already fallen into that gap before it was noticed.
-#
-# The MySQL sources stay: digital_apps_* still carries history, and other
-# applications still write it. These two are additional, not a replacement.
-#
-# Both tables are in THIS database, so the copy is one INSERT ... SELECT with
-# no round trip through Python.
-
-
-def _sync_mines_sessions(db: Session, pg: Session, full: bool) -> int:
+def _sync_sessions(pg: Session, full: bool) -> int:
+    """Both tables are in THIS database, so the copy is one INSERT ... SELECT
+    with no round trip through Python."""
     since = _since(pg, "mines_user_session", full)
     res = pg.execute(text("""
         INSERT INTO usage_session (
@@ -245,11 +144,36 @@ def _sync_mines_sessions(db: Session, pg: Session, full: bool) -> int:
         "SELECT MAX(last_active_at) FROM mines_user_session "
         "WHERE last_active_at >= :since"), {"since": since}).scalar()
     n = res.rowcount or 0
+
+    # ── A SESSION THAT ENDED OUTSIDE THE WINDOW ─────────────────────────────
+    # Signing out sets is_active, logout_at and end_reason, and deliberately
+    # does NOT touch last_active_at -- 468 rows today have logout_at later
+    # than last_active_at. So a session that is signed out more than OVERLAP
+    # after its last page falls outside the re-read above and would stay
+    # is_active in the mirror for good. A mirror that reports somebody as
+    # still signed in three days later is worse than one a minute behind.
+    #
+    # The previous version of this sweep asked MySQL whether the session was
+    # still live, which could only ever answer for a session MySQL knew
+    # about. It asks the table the session is actually written in now.
+    pg.execute(text("""
+        UPDATE usage_session u
+           SET is_active = false,
+               logout_at = COALESCE(s.logout_at, u.logout_at),
+               end_reason = COALESCE(s.end_reason, u.end_reason),
+               duration_minutes = COALESCE(s.duration_minutes, u.duration_minutes),
+               synced_at = now()
+          FROM mines_user_session s
+         WHERE s.session_id = u.session_id
+           AND u.is_active AND NOT s.is_active
+           AND u.last_active_at < :cut
+    """), {"cut": datetime.now() - OVERLAP})
+
     _mark(pg, "mines_user_session", high, n, None)
     return n
 
 
-def _sync_mines_page_views(db: Session, pg: Session, full: bool) -> int:
+def _sync_page_views(pg: Session, full: bool) -> int:
     """Copied under a NEGATED id, which is not a trick but a necessity.
 
     usage_page_view keys on page_view_id, and it already holds MySQL's row
@@ -260,7 +184,8 @@ def _sync_mines_page_views(db: Session, pg: Session, full: bool) -> int:
 
     Negating keeps the two spaces disjoint for good -- MySQL's ids are always
     positive -- and has the useful side effect that the sign says where a row
-    came from.
+    came from. That still matters now the MySQL read is gone: those 5,389
+    positive rows are the only copy of that history left.
     """
     since = _since(pg, "mines_page_view", full)
     res = pg.execute(text("""
@@ -283,7 +208,7 @@ def _sync_mines_page_views(db: Session, pg: Session, full: bool) -> int:
     return n
 
 
-def run_once(db: Session, pg: Session, full: bool = False) -> dict:
+def run_once(pg: Session, full: bool = False) -> dict:
     """One pass. Commits, and says what it carried.
 
     `full` re-reads everything, which is what an empty mirror gets and what a
@@ -296,12 +221,10 @@ def run_once(db: Session, pg: Session, full: bool = False) -> dict:
     empty = pg.execute(text("SELECT NOT EXISTS (SELECT 1 FROM usage_session)")).scalar()
     full = bool(full or empty)
 
-    for name, fn, key in (("digital_apps_user_sessions", _sync_sessions, "sessions"),
-                          ("digital_apps_page_views", _sync_page_views, "page_views"),
-                          ("mines_user_session", _sync_mines_sessions, "sessions"),
-                          ("mines_page_view", _sync_mines_page_views, "page_views")):
+    for name, fn, key in (("mines_user_session", _sync_sessions, "sessions"),
+                          ("mines_page_view", _sync_page_views, "page_views")):
         try:
-            out[key] += fn(db, pg, full)
+            out[key] += fn(pg, full)
             pg.commit()
         except Exception as exc:                        # noqa: BLE001
             pg.rollback()
@@ -320,10 +243,17 @@ def freshness(pg: Session) -> dict:
 
     A figure whose age cannot be established is a figure nobody can defend,
     and this one is by design a little behind.
+
+    Only the sources still being read are considered -- see SOURCES. The two
+    retired MySQL rows are frozen at the pass that last read them, and taking
+    the oldest across every row in the table would report the mirror as days
+    stale forever.
     """
     rows = pg.execute(text("""
         SELECT source_table, watermark, last_run_at, last_rows, last_error
-          FROM usage_sync_state""")).mappings().all()
+          FROM usage_sync_state
+         WHERE source_table = ANY(:src)"""),
+        {"src": list(SOURCES)}).mappings().all()
     if not rows:
         return {"ready": False, "seconds_old": None, "error": None}
     oldest = min((r["last_run_at"] for r in rows if r["last_run_at"]), default=None)

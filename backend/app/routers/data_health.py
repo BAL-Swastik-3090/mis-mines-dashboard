@@ -54,7 +54,9 @@ def _minehub() -> Session | None:
 #: uncached it would add three seconds to every navigation to answer a question
 #: whose answer changes a handful of times a day.
 _TTL = 600
-_KEY = "mines:data-health:v1"
+#: v2 adds `integrity`. The key is versioned so a deploy cannot serve a
+#: ten-minute tail of cached payloads that lack the new section.
+_KEY = "mines:data-health:v2"
 
 
 @router.get("")

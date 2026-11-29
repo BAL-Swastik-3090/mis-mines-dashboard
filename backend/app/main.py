@@ -155,23 +155,27 @@ async def _flush_activity():
 
 
 async def _usage_mirror():
-    """Keep our copy of the sign-in log current.
+    """Keep the usage screen's copy of the sign-in log current.
 
-    The usage screen used to read two tables in balcorpdb that every
-    application in the company writes to, scanning 128,725 rows to find the
-    606 that are ours because nothing there is indexed by app_source. That
-    index is not ours to add. The rows are mirrored into minehub instead,
-    where they are indexed properly and the screen never touches a shared
-    server to draw a chart.
+    The screen reads usage_session and usage_page_view in minehub, which are
+    indexed on (app_source, date) because that is the shape of every question
+    it asks. This fills them from mines_user_session and mines_page_view --
+    the tables auth.py writes on every sign-in and every page opened.
+
+    IT NO LONGER TOUCHES MySQL. The mirror was built because the screen used
+    to read the shared company log in balcorpdb, scanning everybody's rows to
+    find ours. Sign-in moved to Postgres and that log stopped carrying us --
+    the last MINES row it took was 23 November 2026 -- so the two MySQL reads
+    were removed on 28 November. Both tables are now in one database, which
+    is why no MySQL session is opened here any more.
 
     Every pass is wrapped. A mirror that stops is a screen quietly showing
     last week, so a failed pass is logged loudly and the next one still runs;
     the screen reads how old the copy is and says so.
 
-    The work is blocking database I/O on two hosts, so it runs in a worker
-    thread rather than on the event loop.
+    The work is blocking database I/O, so it runs in a worker thread rather
+    than on the event loop.
     """
-    from app.database import SessionLocal
     from app.minehub_db import SessionLocal as MineHubSession
     from app.services import usage_sync
 
@@ -181,8 +185,8 @@ async def _usage_mirror():
             def go() -> dict:
                 if MineHubSession is None:
                     return {"errors": ["minehub is not configured"]}
-                with SessionLocal() as db, MineHubSession() as pg:
-                    return usage_sync.run_once(db, pg)
+                with MineHubSession() as pg:
+                    return usage_sync.run_once(pg)
             out = await run_in_threadpool(go)
             if out.get("errors"):
                 logger.warning("usage mirror: %s", "; ".join(out["errors"]))

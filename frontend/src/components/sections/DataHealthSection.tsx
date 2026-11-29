@@ -26,7 +26,9 @@ import { canOpen } from "@/contexts/pageAccess";
 
 import api from "@/lib/api";
 import { useDataHealth } from "@/hooks/useDataHealth";
-import type { DataHealthFeed, DataHealthStatus } from "@/types";
+import type {
+  DataHealthFeed, DataHealthIntegrity, DataHealthStatus,
+} from "@/types";
 
 const SEVERITY: Record<DataHealthStatus, number> = {
   ok: 0, unknown: 1, warn: 2, stale: 3,
@@ -55,6 +57,18 @@ const TONE: Record<DataHealthStatus, {
     row: "", icon: CheckCircle2, iconClass: "text-emerald-600",
     word: "Current",
   },
+};
+
+/** TONE's words are about CURRENCY — "Current", "Late", "Behind" — and none
+ *  of them describes a correctness finding. A reversed delivery that is still
+ *  being counted is not "late"; it is wrong, and it will still be wrong
+ *  tomorrow. So the integrity rows borrow TONE's colours and bring their own
+ *  vocabulary. */
+const INTEGRITY_WORD: Record<DataHealthStatus, string> = {
+  ok: "Clear",
+  warn: "Needs checking",
+  stale: "Needs checking",
+  unknown: "Not checked",
 };
 
 /** Sidebar labels, so this page names a section the way the menu does. */
@@ -184,6 +198,12 @@ export default function DataHealthSection() {
     (b.days_behind ?? 0) - (a.days_behind ?? 0) ||
     a.label.localeCompare(b.label));
 
+  // Defensive `?? []`: a payload cached before this section existed would
+  // otherwise take the whole page down with it. The server's cache key was
+  // bumped for exactly this reason, so it should never fire — but a blank
+  // Data Health page is a bad way to find out it did.
+  const integrity = data.integrity ?? [];
+
   const s = data.summary;
   const needing = s.stale + s.warn + s.unknown;
 
@@ -238,6 +258,17 @@ export default function DataHealthSection() {
               <span className="font-bold">{s.total}</span> feeds need attention
               {s.stale > 0 && <> — <span className="font-bold">{s.stale}</span> more
                 than a day behind</>}.
+            </>
+          )}
+          {/* Counted separately and said separately. Rolling an integrity
+              finding into the feed tally would claim a feed is behind when
+              it is perfectly current and merely wrong. */}
+          {(s.integrity_warn ?? 0) > 0 && (
+            <>
+              {" "}Also{" "}
+              <span className="font-bold text-amber-700">{s.integrity_warn}</span>
+              {" "}integrity check
+              {s.integrity_warn === 1 ? "" : "s"} needing somebody — see below.
             </>
           )}
         </p>
@@ -330,6 +361,120 @@ export default function DataHealthSection() {
           </table>
         </div>
       </section>
+
+      {/* Integrity — is the data RIGHT, not is it RECENT */}
+      {integrity.length > 0 && (
+        <section className="bg-white border border-border rounded-lg shadow-sm">
+          <div className="px-4 pt-3 pb-2.5 border-b border-border-light">
+            <h3 className="font-condensed font-bold text-[13px] text-navy
+                           tracking-widest uppercase">
+              Data integrity
+            </h3>
+            <p className="text-[11px] font-mono text-txt-light mt-1">
+              A feed can be completely up to date and still be counting
+              something that no longer exists. These ask whether the data is
+              right, not whether it is recent.
+            </p>
+          </div>
+          <ul className="divide-y divide-border-light">
+            {integrity.map((c: DataHealthIntegrity) => {
+              const t = TONE[c.status];
+              const Icon = t.icon;
+              return (
+                <li key={c.key} className={`px-4 py-3 ${t.row}`}>
+                  <div className="flex items-start gap-2">
+                    <Icon size={13}
+                          className={`${t.iconClass} mt-0.5 shrink-0`} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-bold text-[12px]
+                                         text-txt-primary">
+                          {c.label}
+                        </span>
+                        <span className={`inline-block rounded-sm border
+                                          px-1.5 py-0.5 text-[10px] font-bold
+                                          tracking-wide ${t.chip}`}>
+                          {INTEGRITY_WORD[c.status]}
+                        </span>
+                      </div>
+                      <p className="text-[12px] font-mono text-txt-muted mt-1
+                                    leading-relaxed">
+                        {c.detail}
+                      </p>
+                      <p className="text-[10px] font-mono text-txt-light mt-1
+                                    leading-relaxed max-w-[680px]">
+                        {c.note}
+                      </p>
+
+                      {/* The offending records, named. A count alone tells
+                          nobody which truck to go and look for. */}
+                      {c.items.length > 0 && (
+                        <div className="mt-2 overflow-x-auto">
+                          <table className="text-[11px] font-mono
+                                            border-collapse">
+                            <thead>
+                              <tr className="text-txt-light">
+                                <th className="text-left pr-4 pb-1 font-semibold">
+                                  Gate-in date
+                                </th>
+                                <th className="text-left pr-4 pb-1 font-semibold">
+                                  Gate-in
+                                </th>
+                                <th className="text-left pr-4 pb-1 font-semibold">
+                                  Vehicle
+                                </th>
+                                <th className="text-left pr-4 pb-1 font-semibold">
+                                  Delivery
+                                </th>
+                                <th className="text-right pr-4 pb-1 font-semibold">
+                                  MT
+                                </th>
+                                <th className="text-left pb-1 font-semibold">
+                                  Stack
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody className="text-txt-muted">
+                              {c.items.map((it) => (
+                                <tr key={`${it.gate_in}-${it.delivery_no}`}>
+                                  <td className="pr-4 py-0.5 whitespace-nowrap">
+                                    {fmt(it.date)}
+                                  </td>
+                                  <td className="pr-4 py-0.5 whitespace-nowrap">
+                                    {it.gate_in}
+                                  </td>
+                                  <td className="pr-4 py-0.5 whitespace-nowrap">
+                                    {it.vehicle}
+                                  </td>
+                                  <td className="pr-4 py-0.5 whitespace-nowrap">
+                                    {it.delivery_no}
+                                  </td>
+                                  <td className="pr-4 py-0.5 text-right
+                                                 whitespace-nowrap">
+                                    {it.tonnage.toFixed(3)}
+                                  </td>
+                                  <td className="py-0.5 whitespace-nowrap">
+                                    {it.batch ?? "—"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      <div className="text-[10px] font-mono text-txt-light mt-1.5">
+                        Bears on:{" "}
+                        {c.sections.map((x) => SECTION_LABEL[x] ?? x).join(", ")}
+                      </div>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       {/* Not watched, and why */}
       {Object.keys(data.unmonitored).length > 0 && (
