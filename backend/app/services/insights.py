@@ -36,7 +36,7 @@ from openai import AsyncOpenAI
 from ..config import get_settings
 from ..schemas.insights import RealityCheckRow, RealityCheckResponse, InsightsResponse
 from app.services.despatch import MINES_HAULIER_PARAMS
-from app.services.sap_source import sap_one
+from app.services.sap_source import one_row_per_truck, sap_one
 from app.services.plan_source import plan_one, plan_rows
 
 
@@ -291,7 +291,7 @@ def _despatch_mtd_actual(db: Session, from_date: date, to_date: date) -> float |
     transporter.
     """
     try:
-        row = sap_one(db, text("""
+        row = sap_one(db, text(f"""
             SELECT COALESCE(SUM(z.NETWEIGHT), 0) AS actual
             FROM (
                 SELECT DELIVERYNO,
@@ -300,6 +300,7 @@ def _despatch_mtd_actual(db: Session, from_date: date, to_date: date) -> float |
                 WHERE  GATEINDATE BETWEEN :f AND :t
                   AND  CUSTOMERNO IN ('BAL', 'JABAMOYEE')
                   AND  (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
+                  AND  {_ONE_TRUCK}
                 GROUP  BY DELIVERYNO
             ) z
         """), {"f": from_date, "t": to_date, **MINES_HAULIER_PARAMS})
@@ -696,7 +697,7 @@ def _despatch_split_mtd(db: Session, from_date: date, to_date: date) -> dict:
     Despatch dashboard section's own numbers.
     """
     try:
-        row = sap_one(db, text("""
+        row = sap_one(db, text(f"""
             SELECT
                 COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'BAL'       THEN z.NETWEIGHT END), 0) AS bal,
                 COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'JABAMOYEE' THEN z.NETWEIGHT END), 0) AS suk,
@@ -709,6 +710,7 @@ def _despatch_split_mtd(db: Session, from_date: date, to_date: date) -> dict:
                 WHERE GATEINDATE BETWEEN :f AND :t
                   AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
                   AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
+                  AND {_ONE_TRUCK}
                 GROUP BY DELIVERYNO
             ) z
         """), {"f": from_date, "t": to_date, **MINES_HAULIER_PARAMS})

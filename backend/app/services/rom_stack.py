@@ -52,6 +52,12 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.rom_entry import ratio
+from app.services.sap_source import one_row_per_truck
+
+#: This one runs on the MineHub session directly rather than through
+#: sap_session, so the search path does not reach the feed and the
+#: subquery has to name the schema the way the FROM clause does.
+_ONE_TRUCK = one_row_per_truck("sap_odata_api.zsd_outbound_despatch")
 
 # THE SIX THE MINE NAMED (24 Nov 2026). Shifting material is a shift value
 # rather than a flag beside A/B/C because that is how their sheet reads and
@@ -308,7 +314,7 @@ def despatch_for(pg: Session, keys: list[str]) -> dict[str, dict]:
     """
     if not keys:
         return {}
-    rows = pg.execute(text("""
+    rows = pg.execute(text(f"""
         SELECT left(batch, 3) || right(batch, 4) AS k,
                min(batch)                        AS batch,
                count(*)                          AS trips,
@@ -319,6 +325,7 @@ def despatch_for(pg: Session, keys: list[str]) -> dict[str, dict]:
          WHERE customerno = 'BAL'
            AND batch IS NOT NULL AND batch <> ''
            AND left(batch, 3) || right(batch, 4) = ANY(:keys)
+           AND {_ONE_TRUCK}
          GROUP BY 1
     """), {"keys": keys}).mappings()
     return {r["k"]: {

@@ -1106,6 +1106,10 @@ export interface AmiraStage {
   key:   string;
   label: string;
   available: boolean;
+  /** Shown for context, not part of this chain's arithmetic — Block Model and
+   *  ROM in the COB chain, shared with Ore because the two products do not
+   *  exist separately until after ROM. */
+  context?: boolean;
   ore_qty:       number | null;
   cr2o3:         number | null;
   moisture:      number | null;
@@ -1128,11 +1132,31 @@ export interface AmiraTotal {
   contribution_loss: number | null;
 }
 
+/** One balance, end to end. There are two: ore (HG and MG together) and COB
+ *  concentrate. They are separate products with separate tonnages, assays and
+ *  losses, and summing them is what this screen used to do by accident — the
+ *  quality service reads inspection plants 1200 and 1210 together, so a month
+ *  of concentrate sat inside the ore chain's loss. */
+export interface AmiraChain {
+  key:   string;
+  label: string;
+  /** What the chain covers, printed under its heading. */
+  note:  string;
+  stages: AmiraStage[];
+  total:  AmiraTotal;
+  /** The stages in THIS chain that have no source yet, by label. */
+  pending_stages: string[];
+}
+
 export interface AmiraResponse {
   from_date: string;
   to_date:   string;
+  /** The ORE chain, kept at the top level for callers written against the
+   *  single-chain shape. Identical to chains[0]. */
   stages:    AmiraStage[];
   total:     AmiraTotal;
+  /** Both balances, ore first. One table per chain. */
+  chains:    AmiraChain[];
   cr2o3_to_cr:       number;
   nsr_per_mt_fecr:           number;
   variable_cost_per_mt_fecr: number;
@@ -2078,16 +2102,59 @@ export interface DataHealthSection {
   stale_count: number;
 }
 
+/** One row of a data-integrity finding — the gate record still being
+ *  counted as a truck. */
+export interface DataHealthIntegrityItem {
+  date: string | null;
+  gate_in: string;
+  vehicle: string;
+  delivery_no: string;
+  tonnage: number;
+  batch: string | null;
+}
+
+/** A CORRECTNESS check, as against a freshness one.
+ *
+ *  A feed can be perfectly up to date and still be counting a delivery that
+ *  SAP reversed two years ago, so these are reported beside the freshness
+ *  table rather than folded into it — a section must not go amber on its
+ *  freshness because of something that is not about freshness at all. */
+export interface DataHealthIntegrity {
+  key: string;
+  label: string;
+  /** AppPage ids whose figures this check bears on. */
+  sections: string[];
+  status: DataHealthStatus;
+  /** Findings inside the reporting window. */
+  count: number | null;
+  /** Findings older than the window. Counted and named, never alerted on:
+   *  nothing can be done about them — the feed never deletes a row — and a
+   *  permanently red line is a line everyone learns to ignore. */
+  older_count?: number;
+  tonnage: number | null;
+  detail: string;
+  note: string;
+  items: DataHealthIntegrityItem[];
+}
+
 export interface DataHealthResponse {
   as_of: string;
   /** The day a daily feed is expected to hold: yesterday. */
   expected_date: string;
   feeds: DataHealthFeed[];
   sections: Record<string, DataHealthSection>;
+  /** Correctness checks. Separate from `feeds` on purpose — see
+   *  DataHealthIntegrity. */
+  integrity: DataHealthIntegrity[];
   /** Sections deliberately not watched, and why. Absence of monitoring is not
    *  a clean bill of health, so the reason is carried rather than implied. */
   unmonitored: Record<string, string>;
-  summary: { total: number; ok: number; warn: number; stale: number; unknown: number };
+  summary: {
+    total: number; ok: number; warn: number; stale: number; unknown: number;
+    /** Integrity findings needing somebody — counted apart from the feed
+     *  statuses so neither total can be mistaken for the other. */
+    integrity_warn: number;
+  };
   cached?: boolean;
 }
 

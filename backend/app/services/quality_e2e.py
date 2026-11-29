@@ -50,7 +50,14 @@ from typing import Any, Iterable
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 from app.services.sap_source import (is_postgres as _is_postgres,
-                                     sap_one, sap_rows)
+                                     one_row_per_truck, sap_one, sap_rows)
+
+#: A reversed-and-reposted delivery is two gate rows for one truck. It
+#: matters more here than anywhere else: this screen compares the gate
+#: record against the mine's lab lot for lot, so ONE phantom truck is
+#: enough to make a complete assay look incomplete and blank the column.
+#: 24 November 2026 was exactly that -- 79 gate rows against 78 lots.
+_ONE_TRUCK = one_row_per_truck()
 
 # THE TWO DESTINATIONS, AND WHY EACH IS A PAIR.
 #
@@ -190,6 +197,7 @@ def _despatches(db: Session, customer: str, frm: date, to: date,
          WHERE CUSTOMERNO = :cust
            AND BATCH IS NOT NULL AND BATCH <> ''
            AND BATCH {_re} '{STACK_SHAPE}'
+           AND {_ONE_TRUCK}
            {clause}
          GROUP BY BATCH, GATEINDATE
          ORDER BY GATEINDATE, BATCH
@@ -282,6 +290,11 @@ def _consign(lots: list[dict], by: tuple[str, ...]) -> list[dict]:
             "trips": len(members),
             "first": min(m["lot"] for m in members),
             "material": members[0]["material"],
+            # WHICH lots, not just how many. A consignment that matches a group
+            # SPENDS that group's lots, and the partial fill below may only use
+            # what is left -- otherwise a stack that ships to both plants on one
+            # day would hand the same assay to both.
+            "lots": [m["lot"] for m in members],
             # The individual truck sizes, so a consignment that is only PART
             # of this group can be recognised -- see _match_by_qty attempt 4.
             # Sorted for a stable search order, never for meaning.
@@ -304,6 +317,7 @@ def _merge_groups(members: tuple[dict, ...]) -> dict:
         "trips": sum(g["trips"] for g in members),
         "first": min(g["first"] for g in members),
         "material": members[0]["material"],
+        "lots": [lot for g in members for lot in g.get("lots", [])],
         **{p: _wavg([(g[p], g["qty"]) for g in members]) for p in PARAMS},
     }
 
@@ -470,9 +484,72 @@ def _summarise(lots: list[dict]) -> dict:
     }
 
 
+# -- A PARTLY ASSAYED CONSIGNMENT -------------------------------------------
+#
+# _match_by_qty answers "which assay group IS this consignment", and when the
+# lab has filed only some of the trucks the answer is rightly none: 20 lots
+# cannot equal a 60-truck despatch, no combination of groups can reach 60
+# trips, and the subset rule needs a group LARGER than the consignment, not
+# smaller. The row then rendered blank although 20 real assays existed.
+#
+# The mine asked for those 20 to be shown, averaged over whatever has been
+# filed. This does that -- under one restriction, which is what keeps it from
+# repeating the "borrowed figure" mistake the module was built to avoid.
+#
+# -- LOTS ARE SPENT, AND ONLY WHAT IS LEFT MAY BE USED ----------------------
+# An inspection lot says nothing about where its truck went. On 26 November
+# 2026 stack K263004357 shipped 92 trucks to Balasore and 17 to Jabamoyee on
+# the SAME DAY, and the lab had filed exactly 17 lots. Those 17 match the
+# Jabamoyee consignment to the kilogram. Averaging "whatever has been filed"
+# into the Balasore row would have put Jabamoyee's 41.36% against 92 trucks
+# that had not been sampled at all.
+#
+# So a consignment that matches a group spends that group's lots, and only
+# genuinely unclaimed lots are available here -- counted across BOTH
+# destinations, because the competing consignment may be the other plant's.
+#
+# -- AND ONLY WHEN THERE IS ONE CLAIMANT ------------------------------------
+# If two consignments of a stack are unassayed and some lots are spare, there
+# is no fact anywhere that says whose they are. Splitting them by truck count
+# would be a guess wearing a decimal point. Both stay blank, which is the same
+# answer this module gives everywhere else it cannot tell.
+def _fill_partial(rows: list[dict], mine_by_batch: dict[str, list[dict]],
+                  claimed: dict[str, set]) -> None:
+    """Fill blank mine assays from the lots nothing else has claimed.
+
+    Mutates `rows`. A filled row carries mines["partial"], which is how every
+    reader downstream -- the screen, the footer weighting, AMIRA -- knows the
+    figure speaks for part of the consignment and not all of it.
+    """
+    blanks: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        if all(r["mines"].get(p) is None for p in PARAMS):
+            blanks[r["batch"]].append(r)
+
+    for batch, waiting in blanks.items():
+        if len(waiting) != 1:
+            continue                      # nothing says whose the lots are
+        spare = [l for l in mine_by_batch.get(batch, [])
+                 if l["lot"] not in claimed.get(batch, set())]
+        if not spare:
+            continue
+        row = waiting[0]
+        got = _summarise(spare)
+        for p in PARAMS:
+            row["mines"][p] = got[p]
+        row["mines"]["partial"] = {"lots": got["trips"], "qty": got["qty"]}
+
+
 def _destination_rows(db: Session, key: str, customer: str, plant_code: str,
-                      frm: date, to: date) -> list[dict]:
-    """Every consignment sent to one plant, with both labs' assays."""
+                      frm: date, to: date) -> tuple[
+                          list[dict], dict[str, list[dict]], dict[str, set]]:
+    """Every consignment sent to one plant, with both labs' assays.
+
+    Returns the rows, the mine lots per stack, and the lot numbers already
+    spoken for by a matched consignment -- the last two so the caller can fill
+    a blank row from what is left over, once BOTH destinations have had their
+    turn. See _fill_partial.
+    """
     window = _despatches(db, customer, frm, to)
     batches = sorted({d["batch"] for d in window})
     # The whole despatch history of each stack, so plant lots line up.
@@ -486,6 +563,7 @@ def _destination_rows(db: Session, key: str, customer: str, plant_code: str,
         by_batch[d["batch"]].append(d)
 
     rows: list[dict] = []
+    claimed: dict[str, set] = defaultdict(set)
     for batch, days in by_batch.items():
         days.sort(key=lambda d: d["date"])
         # Mine: the assay tuple itself is the consignment, tied to a day by qty.
@@ -503,6 +581,8 @@ def _destination_rows(db: Session, key: str, customer: str, plant_code: str,
             # 68-truck, 802.62 MT despatch. A borrowed figure is worse than a
             # blank, because a blank says so.
             m = _match_by_qty(mine_groups, d["qty"], d["trips"])
+            if m is not None:
+                claimed[batch].update(m.get("lots", ()))
             lots = plant_for.get(i)
             p = _summarise(lots) if lots else None
             material = (m or p or {}).get("material")
@@ -524,7 +604,7 @@ def _destination_rows(db: Session, key: str, customer: str, plant_code: str,
                 "plant": {"trips": d["trips"], "qty": d["qty"],
                           **{k: (p or {}).get(k) for k in PARAMS}},
             })
-    return rows
+    return rows, mine, claimed
 
 
 def get_quality_e2e(db: Session, frm: date, to: date) -> dict:
@@ -536,15 +616,34 @@ def get_quality_e2e(db: Session, frm: date, to: date) -> dict:
     other plant's rows.
     """
     rows: list[dict] = []
+    mine_by_batch: dict[str, list[dict]] = {}
+    claimed: dict[str, set] = defaultdict(set)
     for key, customer, plant_code in DESTINATIONS:
-        rows += _destination_rows(db, key, customer, plant_code, frm, to)
+        got, mine, spent = _destination_rows(db, key, customer, plant_code,
+                                             frm, to)
+        rows += got
+        mine_by_batch.update(mine)
+        for b, lots in spent.items():
+            claimed[b].update(lots)
+
+    # AFTER both destinations, never during. A stack that ships to Balasore and
+    # Jabamoyee on one day has its lots claimed by whichever consignment they
+    # actually match, and that may be the destination handled second.
+    _fill_partial(rows, mine_by_batch, claimed)
 
     for r in rows:
+        partial = r["mines"].get("partial")
         r["variance"] = {
             "qty": round(r["plant"]["qty"] - r["mines"]["qty"], 2),
             "trips": r["plant"]["trips"] - r["mines"]["trips"],
+            # NO ASSAY VARIANCE AGAINST A PARTIAL MINE FIGURE. The plant half
+            # is the whole consignment; the mine half is the trucks the lab
+            # has reached. Subtracting one from the other produces a number
+            # that looks like a grade difference and is mostly a sampling
+            # difference -- and this column is the one the mine acts on.
             **{
-                k: (None if r["mines"][k] is None or r["plant"][k] is None
+                k: (None if partial
+                    or r["mines"][k] is None or r["plant"][k] is None
                     else round(r["plant"][k] - r["mines"][k], 2))
                 for k in PARAMS
             },
@@ -562,6 +661,37 @@ def get_quality_e2e(db: Session, frm: date, to: date) -> dict:
     }
 
 
+#: The grade GRADES gives a consignment of beneficiated concentrate. It is the
+#: COB plant's product, not a band of mine ore, and the two must not be summed:
+#: see totals_by_stream below.
+COB_GRADE = "COB"
+
+
+def totals_by_stream(rows: list[dict]) -> dict[str, dict]:
+    """The same footer totals, split into mine ore and COB concentrate.
+
+    WHY THIS EXISTS. Inspection plant 1210 is the COB plant, and scoping the
+    quality chain to 1200 alone was a real defect -- every tonne of concentrate
+    went unassayed. Including it was right for this screen, which reports what
+    left the mine. It was wrong for anything that reconciles ORE, because the
+    two products then arrive summed: on April 2026 the combined figure is
+    14,482.75 MT at 44.27%, where the mine's own workbook puts ore at 13,038.11
+    at 44.97% and concentrate separately at 1,456.49 at 37.57%.
+
+    AMIRA reads this rather than totals["ALL"], and the difference is not
+    cosmetic -- it was 324 MT of contained chromium on one month, which is the
+    whole of that month's COB despatch sitting inside the ore chain's loss.
+
+    Takes the rows get_quality_e2e already built. Nothing is re-queried and the
+    shape of either total is unchanged, so this cannot drift from the footer
+    the screen prints.
+    """
+    return {
+        "ore": _totals([r for r in rows if r.get("grade") != COB_GRADE]),
+        "cob": _totals([r for r in rows if r.get("grade") == COB_GRADE]),
+    }
+
+
 def _totals(rows: list[dict]) -> dict:
     """The weighted-average footer, computed the way the mine computes it."""
     if not rows:
@@ -571,10 +701,17 @@ def _totals(rows: list[dict]) -> dict:
         "mines_qty": round(sum(r["mines"]["qty"] for r in rows), 2),
         "plant_qty": round(sum(r["plant"]["qty"] for r in rows), 2),
     }
+    # WEIGHTED BY WHAT WAS MEASURED, NOT BY WHAT LEFT THE GATE. A partly
+    # assayed consignment carries the tonnage of the trucks the lab reached;
+    # weighting its 20-truck average by all 60 trucks' tonnage would let a
+    # third of a consignment speak for the whole of it in the footer, and in
+    # AMIRA's chromium balance behind it.
     for side in ("mines", "plant"):
         for p in PARAMS:
-            out[f"{side}_{p}"] = _wavg(
-                [(r[side][p], r[side]["qty"]) for r in rows])
+            out[f"{side}_{p}"] = _wavg([
+                (r[side][p],
+                 (r[side].get("partial") or {}).get("qty", r[side]["qty"]))
+                for r in rows])
     for p in PARAMS:
         a, b = out[f"mines_{p}"], out[f"plant_{p}"]
         out[f"var_{p}"] = None if a is None or b is None else round(b - a, 2)
@@ -610,18 +747,50 @@ def mine_assay_by_consignment(
     honest answer.
     """
     out: dict[tuple[str, date, str], dict] = {}
+    mine_by_batch: dict[str, list[dict]] = {}
+    claimed: dict[str, set] = defaultdict(set)
+    unmatched: list[tuple[tuple[str, date, str], dict]] = []
+
+    # SAME TWO PHASES AS get_quality_e2e, AND FOR THE SAME REASON. This
+    # function exists so the Executive Summary shows what the End-to-End
+    # Quality screen shows; filling a partial assay in one and not the other
+    # would put the two back out of step, which is the defect its docstring
+    # above records.
     for key, customer, _plant in DESTINATIONS:
         days = _despatches(db, customer, frm, to)
         batches = sorted({d["batch"] for d in days})
         mine = _mine_lots(db, batches)
+        mine_by_batch.update(mine)
         groups = {b: _consign(mine.get(b, []), PARAMS) for b in batches}
         for d in days:
             m = _match_by_qty(groups.get(d["batch"], []), d["qty"], d["trips"])
+            ident = (key, d["date"], d["batch"])
             if m is None:
+                unmatched.append((ident, d))
                 continue
-            out[(key, d["date"], d["batch"])] = {
+            claimed[d["batch"]].update(m.get("lots", ()))
+            out[ident] = {
                 "qty": m["qty"], "trips": m["trips"],
                 "material": m["material"],
                 **{p: m[p] for p in PARAMS},
             }
+
+    by_batch: dict[str, list] = defaultdict(list)
+    for ident, d in unmatched:
+        by_batch[ident[2]].append((ident, d))
+    for batch, waiting in by_batch.items():
+        if len(waiting) != 1:
+            continue
+        spare = [l for l in mine_by_batch.get(batch, [])
+                 if l["lot"] not in claimed.get(batch, set())]
+        if not spare:
+            continue
+        ident, _d = waiting[0]
+        got = _summarise(spare)
+        out[ident] = {
+            "qty": got["qty"], "trips": got["trips"],
+            "material": got["material"],
+            **{p: got[p] for p in PARAMS},
+            "partial": {"lots": got["trips"], "qty": got["qty"]},
+        }
     return out

@@ -157,6 +157,87 @@ def sap_rows(db: Session, sql, params: dict | None = None) -> list:
         return sap.execute(sql, params or {}).fetchall()
 
 
+# -- ONE ROW PER TRUCK -------------------------------------------------------
+#
+# A truck is one gate-in: one (GATEINDATE, GATEINNO, VEHICLENO). The feed can
+# nevertheless hold TWO rows for it, because a delivery reversed in SAP and
+# posted again arrives as a second row and the first one never leaves.
+#
+# NOTHING MARKS THE DEAD ONE. goods_mnt_status is 'C' on all 85,090 delivery
+# headers, msg is null on every one of them, and ZREMARKS is blank on all
+# 85,107 gate rows -- the feed carries no cancellation flag of any kind. The
+# gate table is loaded append-only (0 of 65,398 documents have ever received a
+# second sync), so a row that lands here stays for good: four documents SAP
+# itself deleted are still present, one of them since June 2024. Deleting the
+# row in SAP does not help and never will.
+#
+# Nor is it an accident of loading. The table's primary key is
+# (GATEINNO, DELIVERYNO, GATEOUTNO) -- a second delivery number under one
+# gate-in is something the schema permits by design. It will happen again.
+#
+# 24 November 2026 is the worked example. Truck OR04D4955 crossed ONCE, at
+# 08:27:30 under GE/2627/00080024, and the feed holds it twice: delivery
+# 830057630 at 11.910 MT and, an hour later, 830057670 at 11.900 after a
+# re-weigh. Taken as given the day reads 79 trips and 930.05 MT. One row per
+# truck gives 78 and 918.14 -- the mine lab's own total for that batch, to the
+# kilogram, across 78 inspection lots.
+#
+# -- VEHICLE IS TESTED INSIDE THE GATE-IN, NEVER ON ITS OWN ------------------
+# This is the one way the rule goes catastrophically wrong, and it reads
+# perfectly reasonably: "same vehicle twice in a day, keep the last". Trucks
+# run several trips a day. Applied per (date, vehicle) it deletes 6,905 trips
+# and 112,404.66 MT -- 9% of every tonne this platform has ever reported. On
+# 24 November OD05Y6229 crossed at 18:58 and again at 19:01 under two
+# DIFFERENT gate-ins: two real loads, same truck, same day. Only the gate-in
+# number tells that apart from the duplicate above.
+#
+# The vehicle test changes nothing today -- all four duplicate groups in the
+# feed are a single vehicle at a single time -- and is here so that a gate-in
+# number reused for another truck can never cost a real trip.
+#
+# -- "LAST" IS THE HIGHEST DELIVERY NUMBER, AND HAS TO BE --------------------
+# Not the later time: both rows carry the SAME GATEINTIME, 08:27:30. Not the
+# newer row either -- Postgres has no ID and no SYNC_TIMESTAMP on this table,
+# only MySQL does, and a read lands on whichever of the two sap_session picks.
+# The delivery number is the one ordering BOTH engines can express.
+#
+# Compared AS TEXT deliberately. Every real delivery number is nine characters
+# and the degraded ones are '0' or blank, so text order IS numeric order here
+# ('830057670' > '830057630', and '830057630' > '0'), while a numeric cast
+# would have to be spelled DECIMAL on one engine and numeric on the other.
+# Degraded rows must lose: on 7 July 2024 the leftover row carries 0.000 MT
+# against a real 12.997, and keeping that one would destroy a genuine
+# despatch.
+#
+# -- WHAT THIS DOES NOT CATCH -----------------------------------------------
+# A delivery reversed and NEVER re-posted leaves ONE row with nothing to
+# compare against. 15 July 2024, delivery 830007030, 11.940 MT, is still
+# counted today. It cannot be found in this table at all -- only by asking the
+# delivery header whether the document still exists, which is what the
+# despatch integrity check in data_health.py does.
+def one_row_per_truck(table: str = "zsd_outbound_despatch") -> str:
+    """A WHERE-clause predicate keeping only the live row for each truck.
+
+    `table` names the table the SUBQUERY reads, and nothing else. The outer
+    reference is always the exposed name `zsd_outbound_despatch`, which is
+    what an unqualified `FROM zsd_outbound_despatch` and a schema-qualified
+    `FROM sap_odata_api.zsd_outbound_despatch` both expose -- so a caller
+    running outside sap_session, where the search path does not reach the
+    feed, qualifies the schema here and changes nothing else.
+
+    Written to be dropped into an existing WHERE with an AND in front of it,
+    because the alternative -- rewriting eight queries into window-function
+    CTEs -- is eight chances to move a line that was correct.
+    """
+    return f"""NOT EXISTS (
+                SELECT 1 FROM {table} sup
+                 WHERE sup.GATEINDATE = zsd_outbound_despatch.GATEINDATE
+                   AND sup.GATEINNO   = zsd_outbound_despatch.GATEINNO
+                   AND sup.VEHICLENO  = zsd_outbound_despatch.VEHICLENO
+                   AND TRIM(COALESCE(sup.DELIVERYNO, '')) >
+                       TRIM(COALESCE(zsd_outbound_despatch.DELIVERYNO, '')))"""
+
+
 def is_postgres(db: Session) -> bool:
     """Whether a SAP read from this session would land on the feed.
 

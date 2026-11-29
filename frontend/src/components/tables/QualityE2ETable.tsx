@@ -41,6 +41,14 @@ interface Side {
   cr2o3: number | null;
   feo: number | null;
   cr_fe: number | null;
+  /** Present on the mines side when the lab has filed only SOME of the
+   *  consignment's trucks. The assay is then the weighted average of the
+   *  lots filed, `lots` of `trips` of them, covering `qty` MT of the
+   *  despatched `qty`. Absent means the assay covers the whole consignment.
+   *
+   *  It must be shown. A figure drawn from 20 trucks looks exactly like one
+   *  drawn from 78 in a table cell, and the mine acts on these numbers. */
+  partial?: { lots: number; qty: number } | null;
 }
 interface Row {
   date: string;
@@ -242,6 +250,10 @@ export default function QualityE2ETable() {
       qty: rs.reduce((n, r) => n + (r.mines.qty || 0), 0),
       flagged: out.length,
       unassayed: rs.filter((r) => r.mines.cr2o3 == null).length,
+      // Counted apart from `unassayed`: a part-assayed consignment HAS a
+      // figure on screen, so calling it unassayed would contradict the row
+      // the reader is looking at -- but it is not a finished assay either.
+      partly: rs.filter((r) => r.mines.partial != null).length,
     };
   }), [everything, dests, tol]);
 
@@ -422,6 +434,10 @@ export default function QualityE2ETable() {
 
   const download = () => {
     const head = ["Date", "Stack", "Destination", "Grade", "Trips", "Qty MT",
+      // A spreadsheet is read away from this screen, where the amber chip
+      // cannot follow it. Without this column a partial assay leaves here
+      // indistinguishable from a complete one.
+      "Mines trucks assayed", "Mines tonnage assayed",
       ...PARAMS.map((pp) => `Mines ${HEADS[pp]}`),
       ...PARAMS.map((pp) => `Plant ${HEADS[pp]}`),
       ...PARAMS.map((pp) => `Var ${HEADS[pp]}`), "Out of tolerance on"];
@@ -429,6 +445,10 @@ export default function QualityE2ETable() {
       r.date, r.batch,
       dests.find((d) => d.key === r.destination)?.label ?? r.destination,
       r.grade ?? "", r.mines.trips, r.mines.qty,
+      r.mines.partial ? r.mines.partial.lots
+        : (r.mines.cr2o3 == null ? 0 : r.mines.trips),
+      r.mines.partial ? r.mines.partial.qty
+        : (r.mines.cr2o3 == null ? 0 : r.mines.qty),
       ...PARAMS.map((pp) => r.mines[pp] ?? ""),
       ...PARAMS.map((pp) => r.plant[pp] ?? ""),
       ...PARAMS.map((pp) => r.variance[pp] ?? ""),
@@ -475,6 +495,7 @@ export default function QualityE2ETable() {
             const qty = s ? s.qty : byDest.reduce((n, x) => n + x.qty, 0);
             const flag = s ? s.flagged : byDest.reduce((n, x) => n + x.flagged, 0);
             const blank = s ? s.unassayed : byDest.reduce((n, x) => n + x.unassayed, 0);
+            const partly = s ? s.partly : byDest.reduce((n, x) => n + x.partly, 0);
             return (
               <button key={d.key} type="button" onClick={() => setDest(d.key)}
                 aria-pressed={on}
@@ -507,6 +528,11 @@ export default function QualityE2ETable() {
                   {blank > 0 && (
                     <span className={on ? "text-white/60" : "text-txt-light"}>
                       · {blank} unassayed
+                    </span>
+                  )}
+                  {partly > 0 && (
+                    <span className={on ? "text-amber-200" : "text-amber-700"}>
+                      · {partly} part-assayed
                     </span>
                   )}
                 </div>
@@ -912,6 +938,25 @@ export default function QualityE2ETable() {
                       <span className="font-mono font-bold text-navy">
                         {formatIndian(r.mines.qty, 2)}
                       </span>
+                      {/* The assay beside this tonnage may not be the whole
+                          consignment's. Saying so here, on the row, is the
+                          only place a reader will see it. */}
+                      {r.mines.partial && (
+                        <span
+                          title={`The lab has filed ${r.mines.partial.lots} of `
+                            + `${r.mines.trips} trucks `
+                            + `(${formatIndian(r.mines.partial.qty, 2)} MT). `
+                            + `The grades shown are the average of those lots. `
+                            + `The variance is left blank because the plant `
+                            + `figure covers the whole consignment and the two `
+                            + `are not comparable.`}
+                          className="block mt-0.5 rounded-sm border
+                                     border-amber-300 bg-amber-50 px-1
+                                     text-[9px] font-bold tracking-wide
+                                     text-amber-800 cursor-help">
+                          {r.mines.partial.lots}/{r.mines.trips} assayed
+                        </span>
+                      )}
                     </td>
 
                     {PARAMS.map((p, i) => (

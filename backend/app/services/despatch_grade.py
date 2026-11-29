@@ -90,7 +90,12 @@ CUSTOMER_LABELS = {"BAL": "Balasore Plant", "JABAMOYEE": "Sukinda Plant"}
 # trips and mines despatch used WB-8 through 1-12 March, so neither test is
 # sufficient by itself. See despatch.MINES_HAULIER_SQL for the full measurement.
 from app.services.despatch import MINES_HAULIER_PARAMS, MINES_HAULIER_SQL
-from app.services.sap_source import sap_session
+from app.services.sap_source import one_row_per_truck, sap_session
+
+#: One gate-in is one truck; a reversed-and-reposted delivery is two rows.
+#: See sap_source.one_row_per_truck for why, and for the 9%-of-tonnage
+#: mistake that lies next to it.
+_ONE_TRUCK = one_row_per_truck()
 
 # ── NUMBERS OUT OF TEXT COLUMNS, IN SQL BOTH ENGINES ACCEPT ─────────────────
 # NETWEIGHT is VARCHAR on MySQL and TEXT in the feed; BAGCOUNT is BIGINT on
@@ -329,6 +334,7 @@ def _despatch_rows(db: Session, fd: date, td: date) -> list:
         WHERE GATEINDATE BETWEEN :fd AND :td
           AND CUSTOMERNO IN ({ph})
           AND {MINES_HAULIER_SQL}
+          AND {_ONE_TRUCK}
     """)
     with sap_session(db) as sap:
         return sap.execute(sql, params).fetchall()
@@ -358,6 +364,7 @@ def _excluded_rows(db: Session, fd: date, td: date) -> dict:
         WHERE GATEINDATE BETWEEN :fd AND :td
           AND CUSTOMERNO IN ({ph})
           AND NOT {MINES_HAULIER_SQL}
+          AND {_ONE_TRUCK}
         GROUP BY TRANSPORTER
         ORDER BY wt DESC
     """)

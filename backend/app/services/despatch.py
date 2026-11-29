@@ -74,7 +74,7 @@ MINES_HAULIER_SQL = "(COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '
 MINES_HAULIER_PARAMS = {"wb": "WEIGH BRIDGE - 4", "hauler": "SHREE GANESH%"}
 from datetime import date, timedelta
 from sqlalchemy.orm import Session
-from app.services.sap_source import sap_one, sap_rows
+from app.services.sap_source import one_row_per_truck, sap_one, sap_rows
 from sqlalchemy import text
 from app.services.plan_source import plan_one, plan_rows
 
@@ -129,7 +129,9 @@ def get_td_plan(db: Session, td_date: date) -> dict:
 
 # ── Actual queries (single table: zsd_outbound_despatch) ─────
 
-_ACTUAL_SQL = """
+_ONE_TRUCK = one_row_per_truck()
+
+_ACTUAL_SQL = f"""
     SELECT
         z.GATEINDATE                                                          AS dt,
         COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'BAL'       THEN z.NETWEIGHT END), 0) AS bal_actual,
@@ -144,6 +146,7 @@ _ACTUAL_SQL = """
         WHERE GATEINDATE BETWEEN :f AND :t
           AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
           AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
+          AND {_ONE_TRUCK}
         GROUP BY DELIVERYNO
     ) z
     GROUP BY z.GATEINDATE
@@ -168,7 +171,7 @@ def get_actuals_daywise(db: Session, from_date: date, to_date: date) -> dict:
 
 def get_actuals_summary(db: Session, from_date: date, to_date: date) -> dict:
     """MTD or single-day actual totals."""
-    sql = text("""
+    sql = text(f"""
         SELECT
             COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'BAL'       THEN z.NETWEIGHT END), 0) AS bal_actual,
             COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'JABAMOYEE' THEN z.NETWEIGHT END), 0) AS suk_actual,
@@ -181,6 +184,7 @@ def get_actuals_summary(db: Session, from_date: date, to_date: date) -> dict:
             WHERE GATEINDATE BETWEEN :f AND :t
               AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
               AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
+              AND {_ONE_TRUCK}
             GROUP BY DELIVERYNO
         ) z
     """)
