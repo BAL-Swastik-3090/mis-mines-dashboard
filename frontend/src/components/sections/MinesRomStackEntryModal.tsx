@@ -97,10 +97,20 @@ type Despatch = {
 type StackResponse = {
   created_on: string; stack_no: string; stack_key: string;
   exists: boolean;
-  stack: { stack_id: number; despatch_batch: string | null; note: string | null } | null;
+  stack: {
+    stack_id: number; despatch_batch: string | null; note: string | null;
+    // Since migration 140. A COB stack carries its four figures here because
+    // it has no lines to carry them -- it is the plant's product, not an
+    // assembly of ROM parcels.
+    material_type: string; is_cob: boolean;
+    qty_mt: number | null; cr2o3_pct: number | null;
+    feo_pct: number | null; moisture_pct: number | null;
+  } | null;
   lines: ApiLine[];
   summary: {
-    lines: number; qty_mt: number; cr2o3_pct: number | null;
+    // null, not 0, for a COB stack: it has none by rule, and "0 lines" sends
+    // somebody looking for the ones that were never meant to be there.
+    lines: number | null; qty_mt: number | null; cr2o3_pct: number | null;
     feo_pct: number | null; moisture_pct: number | null; ratio: number | null;
     block_cr2o3_pct: number | null; shifting_lines: number; amended_lines: number;
   };
@@ -262,6 +272,25 @@ export default function MinesRomStackEntryModal({
   const [stackNo, setStackNo] = useState("");
   const [rows, setRows] = useState<Draft[]>([]);
 
+  // ── which material, and the figures the COB shape carries ────────────────
+  // NOT DERIVED FROM THE ASSAY. COB 4441 runs at 37.47% Cr2O3, which a grade
+  // rule bands as low-grade ore; COB is what the plant made, not where the
+  // stack sits on the scale. It is picked here or the server refuses the save.
+  const [material, setMaterial] = useState("MG");
+  const [cobQty, setCobQty] = useState("");
+  const [cobCr, setCobCr] = useState("");
+  const [cobFeo, setCobFeo] = useState("");
+  const [cobMoist, setCobMoist] = useState("");
+  const isCob = material === "COB";
+  // The mine quotes it on every stack and the database stores it on none:
+  // it follows from the two assays, and a stored derivation is a third
+  // number free to disagree with the two it came from. See migration 135.
+  const cobRatio = (() => {
+    const c = num(cobCr), f = num(cobFeo);
+    if (c === null || f === null || f <= 0) return null;
+    return (c * 0.6843) / (f * 0.7773);
+  })();
+
   // ── the picker ────────────────────────────────────────────────────────────
   const [pickDate, setPickDate] = useState(todayISO);
   const [pickShift, setPickShift] = useState<string>("A");
@@ -282,6 +311,8 @@ export default function MinesRomStackEntryModal({
     setNewLocFor(null);
     setNewLoc("");
     setPicked(new Set());
+    setMaterial("MG");
+    setCobQty(""); setCobCr(""); setCobFeo(""); setCobMoist("");
     // Reopening is a fresh start, so the next stack genuinely loads.
     loadedFor.current = null;
   }, [open]);
@@ -340,6 +371,18 @@ export default function MinesRomStackEntryModal({
     // A stack that does not exist yet opens empty rather than with a blank
     // line: the way in is the picker, not a row.
     setRows(stackQ.data.lines.map(toDraft));
+    // An existing stack's material comes back with it and cannot be changed
+    // -- the two shapes hold their figures in different places, so switching
+    // would orphan whichever set the stack is carrying. The server refuses it
+    // too; the select is disabled here so nobody gets as far as being told.
+    const s = stackQ.data.stack;
+    if (s) {
+      setMaterial(s.material_type);
+      setCobQty(s.qty_mt === null ? "" : String(s.qty_mt));
+      setCobCr(s.cr2o3_pct === null ? "" : String(s.cr2o3_pct));
+      setCobFeo(s.feo_pct === null ? "" : String(s.feo_pct));
+      setCobMoist(s.moisture_pct === null ? "" : String(s.moisture_pct));
+    }
   }, [open, stackQ.data]);
 
   const set = (key: string, field: keyof Draft, v: string) =>
@@ -435,6 +478,21 @@ export default function MinesRomStackEntryModal({
       return "A stack number is one to four digits — the last four of the "
         + "despatch batch.";
     if (createdOn > maxDay) return "A stack cannot be created in the future.";
+    if (isCob) {
+      // The three the table insists on, and the fourth it does not. Without
+      // moisture the accounting can show this stack's tonnage and grade but
+      // not the chromium in it, so the stage carries no loss -- said on the
+      // panel rather than refused, because the tonnage and grade are real.
+      if (!filled(cobQty)) return "The stack quantity is needed.";
+      if (!filled(cobCr) || !filled(cobFeo))
+        return "Cr\u2082O\u2083% and FeO% are both needed.";
+      if ((num(cobQty) ?? 0) <= 0)
+        return "The quantity must be more than nought.";
+      if (bad(cobCr, 100)) return "Cr\u2082O\u2083% must be 0\u2013100.";
+      if (bad(cobFeo, 100)) return "FeO% must be 0\u2013100.";
+      if (bad(cobMoist, 100)) return "Moisture must be 0\u2013100.";
+      return null;
+    }
     if (!rows.length) return "Nothing has been added to this stack yet.";
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
@@ -467,7 +525,8 @@ export default function MinesRomStackEntryModal({
           + `Leave both empty to clear it.`;
     }
     return null;
-  }, [rows, stackNo, tailReady, createdOn, maxDay]);
+  }, [rows, stackNo, tailReady, createdOn, maxDay, isCob,
+      cobQty, cobCr, cobFeo, cobMoist]);
 
   // ── saving ────────────────────────────────────────────────────────────────
   const submit = useCallback(async () => {
@@ -478,6 +537,7 @@ export default function MinesRomStackEntryModal({
       const res = await api.put("/rom-stack", {
         created_on: createdOn,
         stack_no: stackNo.trim(),
+        material_type: material,
         // `note` is deliberately NOT sent. The box was taken off the form at
         // the mine's instruction (25 Nov 2026) and the column is still there,
         // so omitting the field leaves whatever a stack already holds alone --
@@ -486,6 +546,19 @@ export default function MinesRomStackEntryModal({
         // first by comparing against the sample and resolves the second from
         // SAP; a client that could assert either could hide a divergence the
         // flag exists to show.
+        // THE TWO SHAPES ARE MUTUALLY EXCLUSIVE and the server enforces it
+        // both ways: a COB stack with lines is refused, and an ore stack
+        // carrying a header tonnage is refused, because a second place to
+        // hold a figure is a second answer.
+        ...(isCob
+          ? {
+              qty_mt: num(cobQty),
+              cr2o3_pct: num(cobCr),
+              feo_pct: num(cobFeo),
+              moisture_pct: num(cobMoist),
+              lines: [],
+            }
+          : {
         lines: rows.map((r) => ({
           line_id: r.line_id,
           rom_id: r.rom_id,
@@ -499,6 +572,7 @@ export default function MinesRomStackEntryModal({
           moisture_pct: num(r.moisture_pct),
           qty_mt: num(r.qty_mt),
         })),
+            }),
       });
       await onSaved();
       // The one place a genuine reload is wanted: lines added just now have
@@ -514,7 +588,8 @@ export default function MinesRomStackEntryModal({
     } finally {
       setSaving(false);
     }
-  }, [rows, createdOn, stackNo, onSaved, stackQ]);
+  }, [rows, createdOn, stackNo, onSaved, stackQ, material, isCob,
+      cobQty, cobCr, cobFeo, cobMoist]);
 
   /* NEITHER OF THESE APPLIES INLINE, and both would be bugs there.
      Escape means "put back what I was covering", and inline there is nothing
@@ -586,6 +661,30 @@ export default function MinesRomStackEntryModal({
             />
           </div>
 
+          {/* ── which material ──────────────────────────────────────────
+              Sits with the date and the number because it decides the shape
+              of everything below it, not because it is a property of the ore.
+              Locked once the stack exists: an ore stack keeps its figures on
+              its lines and a COB stack on itself, so changing it would not
+              relabel the stack, it would orphan whichever set it holds. */}
+          <div>
+            <label htmlFor="stack-material" className={`${TH} block px-0 pb-1`}>
+              Material<Req />
+            </label>
+            <select
+              id="stack-material"
+              className={`${SEL} w-[200px]`}
+              value={material}
+              disabled={!mayEdit || Boolean(stackQ.data?.exists)}
+              onChange={(e) => setMaterial(e.target.value)}
+            >
+              <option value="HG">HG &mdash; High Grade Ore</option>
+              <option value="MG">MG &mdash; Medium Grade Ore</option>
+              <option value="LG">LG &mdash; Low Grade Ore</option>
+              <option value="COB">COB &mdash; Concentrate</option>
+            </select>
+          </div>
+
           {/* WHAT DESPATCH WILL BE MATCHED ON, shown as it is typed. The mine
               types the last four digits; the month letter and the two-digit
               year come off the creation date. Seeing it here is what stops a
@@ -631,6 +730,106 @@ export default function MinesRomStackEntryModal({
         )}
 
         <div className="px-4 py-3 space-y-3">
+          {isCob ? (
+          <>
+          {/* ── the COB stack's own figures ──────────────────────
+              There is no picker here and that is the point: concentrate did
+              not come out of the pit, so there is no production date, no
+              shift and no ROM parcel for a line to point at. The mine writes
+              one line of figures for the whole stack and this is it. */}
+          <div className="rounded border border-border-light bg-bg-soft">
+            <div className="px-3 py-2 border-b border-border-light flex items-center gap-2">
+              <span className={`${TH} px-0`}>Concentrate Stack</span>
+              <span className="text-[11px] text-txt-secondary">
+                the plant’s own product — one set of figures, no ROM lines
+              </span>
+            </div>
+
+            <div className="px-3 py-3 flex items-end gap-3 flex-wrap">
+              <div>
+                <label htmlFor="cob-qty" className={`${TH} block px-0 pb-1`}>
+                  Quantity (MT)<Req />
+                </label>
+                <input id="cob-qty" inputMode="decimal" placeholder="405.960"
+                       className={`${BOX} w-[120px] text-right`}
+                       value={cobQty} disabled={!mayEdit}
+                       onChange={(e) => setCobQty(e.target.value)} />
+              </div>
+              <div>
+                <label htmlFor="cob-cr" className={`${TH} block px-0 pb-1`}>
+                  Cr<sub>2</sub>O<sub>3</sub> %<Req />
+                </label>
+                <input id="cob-cr" inputMode="decimal" placeholder="37.47"
+                       className={`${BOX} w-[90px] text-right`}
+                       value={cobCr} disabled={!mayEdit}
+                       onChange={(e) => setCobCr(e.target.value)} />
+              </div>
+              <div>
+                <label htmlFor="cob-feo" className={`${TH} block px-0 pb-1`}>
+                  FeO %<Req />
+                </label>
+                <input id="cob-feo" inputMode="decimal" placeholder="26.55"
+                       className={`${BOX} w-[90px] text-right`}
+                       value={cobFeo} disabled={!mayEdit}
+                       onChange={(e) => setCobFeo(e.target.value)} />
+              </div>
+
+              {/* COMPUTED, NEVER STORED. */}
+              <div className="pb-0.5">
+                <span className={`${TH} block px-0 pb-1`}>Cr/Fe Ratio</span>
+                <span className="font-mono font-bold text-[15px] text-navy tabular-nums">
+                  {cobRatio === null ? "\u2014" : cobRatio.toFixed(3)}
+                </span>
+              </div>
+
+              <div>
+                <label htmlFor="cob-moist" className={`${TH} block px-0 pb-1`}>
+                  Moisture %
+                </label>
+                <input id="cob-moist" inputMode="decimal" placeholder="12.79"
+                       className={`${BOX} w-[90px] text-right`}
+                       value={cobMoist} disabled={!mayEdit}
+                       onChange={(e) => setCobMoist(e.target.value)} />
+              </div>
+            </div>
+
+            {/* NOT AN ERROR, AND NOT NOTHING. The save is allowed without it
+                because the tonnage and the grade are real on the day; the
+                consequence is named here rather than discovered on the
+                accounting screen a month later. */}
+            {!filled(cobMoist) && (
+              <div className="px-3 pb-3 -mt-1">
+                <p className="text-[11px] text-amber-700">
+                  <span className="font-semibold">Without moisture this stack
+                  carries no contained chromium.</span>{" "}
+                  AMIRA will show its tonnage and grade and leave the metal
+                  column empty, so the ROM Stack stage takes no part in the
+                  balance. Add the lab figure when it comes and the stage
+                  starts counting.
+                </p>
+              </div>
+            )}
+          </div>
+
+          <p className="text-[9px] text-txt-secondary leading-relaxed">
+            <span className="font-bold text-navy">A concentrate stack is
+            stacked, not assembled.</span>{" "}
+            It is the beneficiation plant’s product, so it has no ROM parcels
+            behind it — no production date, no shift, nothing to fetch — and
+            the four figures above are the whole stack rather than a line in
+            it. The <span className="font-semibold">Stack Creation Date</span>
+            {" "}still decides the despatch key’s month letter and year, and the
+            key is still matched to SAP on the month, the year and the last
+            four digits.{" "}
+            <span className="font-semibold">COB is recorded, never inferred</span>
+            {" "}— this stack runs at a grade a banding rule would read as
+            low-grade ore, which is why the material is picked above rather
+            than guessed from the assay. Cr/Fe ratio is computed from the two
+            assays and is never stored.
+          </p>
+          </>
+          ) : (
+          <>
           {/* ── the picker ────────────────────────────────────────────────
               A production date and a shift, and back come that shift's
               samples. This is the only way a ROM line gets onto a stack:
@@ -995,6 +1194,8 @@ export default function MinesRomStackEntryModal({
             sample is there to check it against, not to fill it in. Ratio and the
             Wet &amp; Avg. line are computed from the lines and are never stored.
           </p>
+          </>
+          )}
         </div>
 
         {/* ── footer ────────────────────────────────────────────────────── */}

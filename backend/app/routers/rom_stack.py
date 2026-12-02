@@ -131,7 +131,7 @@ def get_stack(request: Request,
         "exists": stack is not None,
         "stack": stack,
         "lines": lines,
-        "summary": st.summarise(lines),
+        "summary": st.summarise_stack(stack, lines),
         "despatch": st.despatch_for(pg, [key]).get(key),
         "shifts": list(st.SHIFTS),
         "may_edit": _may(request, EDIT),
@@ -271,11 +271,93 @@ def save_stack(request: Request, body: dict = Body(...),
     no = _tail(body.get("stack_no"))
     key = st.stack_key(created_on, no)
 
-    raw = body.get("lines")
-    if not isinstance(raw, list) or not raw:
-        raise HTTPException(400, "A stack needs at least one line.")
-    lines = [_clean_line(ln, i) for i, ln in enumerate(raw)]
     actor = _actor(request)
+
+    # -- which of the two shapes this is ------------------------------------
+    # Read BEFORE the lines are looked at, because it decides whether there
+    # are meant to be any. The stack is fetched here rather than further down
+    # for the same reason: a correction must not be able to change what
+    # material a stack is, and that cannot be checked without knowing what it
+    # already holds.
+    stack = pg.execute(text("""
+        SELECT stack_id, stack_key, created_on, stack_no, despatch_batch, note,
+               material_type, qty_mt, cr2o3_pct, feo_pct, moisture_pct
+          FROM minehub.mines_rom_stack WHERE stack_key = :k
+    """), {"k": key}).mappings().first()
+
+    material = str(body.get("material_type") or "").strip().upper() or None
+    if material is not None and material not in st.MATERIAL_TYPES:
+        raise HTTPException(
+            400, f"'{material}' is not a material type. It is one of "
+                 f"{', '.join(st.MATERIAL_TYPES)}.")
+    if stack is None:
+        if material is None:
+            # NOT GUESSED FROM THE ASSAY. That is exactly the inference
+            # migration 140 removed: COB 4441 assays 37.47%, which a grade
+            # rule bands as low-grade ore. COB is what the plant made, not
+            # where the stack sits on the grade scale, so it is typed or
+            # refused.
+            raise HTTPException(
+                400, "A stack has to say what material it is - HG, MG or LG "
+                     "for ore off the pit, COB for the plant's concentrate.")
+    else:
+        held = str(stack["material_type"])
+        if material is None:
+            material = held          # a correction need not resend it
+        elif material != held:
+            # The two shapes hold their figures in different places, so this
+            # is not a relabelling -- it would orphan whichever set the stack
+            # is carrying. Deleting and rebuilding says so out loud.
+            raise HTTPException(
+                400, f"Stack {key} was built as {held} and cannot be changed "
+                     f"to {material}. An ore stack keeps its figures on its "
+                     f"lines and a COB stack on itself, so the two are not "
+                     f"the same stack relabelled. Remove it and build it "
+                     f"again if it was filed under the wrong material.")
+    cob = st.is_cob(material)
+
+    raw = body.get("lines")
+    figures: dict[str, float | None] = {}
+    if cob:
+        # -- A COB STACK HAS NO LINES, AND THAT IS THE POINT ----------------
+        # It did not come out of the pit: there is no production date, no
+        # shift and no ROM parcel to point at, so there is nothing a line
+        # could carry. The four figures live on the header instead. See
+        # migration 140, which says this rule is enforced here because a
+        # CHECK constraint cannot count children.
+        if isinstance(raw, list) and raw:
+            raise HTTPException(
+                400, "A COB stack is the plant's own product and has no ROM "
+                     "parcels behind it - it carries its own figures instead "
+                     "of lines.")
+        lines = []
+        figures = {
+            "qty_mt": _num(body, "qty_mt", "quantity", "This stack",
+                           True, 0.001),
+            "cr2o3_pct": _num(body, "cr2o3_pct", "Cr2O3%", "This stack",
+                              True, 0, 100),
+            "feo_pct": _num(body, "feo_pct", "FeO%", "This stack",
+                            True, 0, 100),
+            # OPTIONAL TO THE TABLE, NEEDED BY THE ACCOUNTING. Without it
+            # AMIRA can show the stack's tonnage and grade but not the
+            # chromium in it, so the stage carries no loss and takes no part
+            # in the balance. Refusing the save would be worse -- the tonnage
+            # and the grade are real, and the mine does not always have the
+            # lab figure on the day the stack is built.
+            "moisture_pct": _num(body, "moisture_pct", "moisture",
+                                 "This stack", False, 0, 100),
+        }
+    else:
+        if not isinstance(raw, list) or not raw:
+            raise HTTPException(400, "A stack needs at least one line.")
+        # An ore stack's figures ARE its lines. A second place to hold a
+        # tonnage is a second answer, and the table refuses it too.
+        stray = [f for f in st.COB_FIELDS if body.get(f) not in (None, "")]
+        if stray:
+            raise HTTPException(
+                400, f"An ore stack takes its figures from its lines, so "
+                     f"{', '.join(stray)} cannot be set on the stack itself.")
+        lines = [_clean_line(ln, i) for i, ln in enumerate(raw)]
 
     # ── the samples the lines claim to have come off ────────────────────────
     # Read once, for two jobs: proving the link is true, and deciding which
@@ -312,10 +394,8 @@ def save_stack(request: Request, body: dict = Body(...),
                     "block_mrl", "block_cr2o3_pct"))
 
     # ── the stack itself ────────────────────────────────────────────────────
-    stack = pg.execute(text("""
-        SELECT stack_id, stack_key, created_on, stack_no, despatch_batch, note
-          FROM minehub.mines_rom_stack WHERE stack_key = :k
-    """), {"k": key}).mappings().first()
+    # Already read above, because the material it is decides what shape the
+    # rest of the body had to be.
     # ABSENT IS NOT NULL. The entry form stopped sending a note on 25 Nov
     # 2026 when the box came off it, and the column is still there -- so a
     # body with no "note" key leaves whatever the stack holds alone, while a
@@ -330,14 +410,23 @@ def save_stack(request: Request, body: dict = Body(...),
         if stack is None:
             stack_id = pg.execute(text("""
                 INSERT INTO minehub.mines_rom_stack
-                       (created_on, stack_no, note, entry_id, updated_by)
-                VALUES (:c, :n, :note, :a, :a)
+                       (created_on, stack_no, note, material_type,
+                        qty_mt, cr2o3_pct, feo_pct, moisture_pct,
+                        entry_id, updated_by)
+                VALUES (:c, :n, :note, :m,
+                        :qty_mt, :cr2o3_pct, :feo_pct, :moisture_pct,
+                        :a, :a)
              RETURNING stack_id
-            """), {"c": created_on, "n": no,
-                   "note": note if has_note else None, "a": actor}).scalar()
+            """), {"c": created_on, "n": no, "m": material,
+                   "note": note if has_note else None, "a": actor,
+                   # Null for an ore stack, which the table's CHECK requires:
+                   # its figures are on its lines and nowhere else.
+                   **{f: figures.get(f) for f in st.COB_FIELDS}}).scalar()
             st.log(pg, stack_id, key, "INSERT", "STACK", None,
                    {"created_on": created_on, "stack_no": no,
-                    "note": note if has_note else None}, actor)
+                    "material_type": material,
+                    "note": note if has_note else None,
+                    **{f: figures.get(f) for f in st.COB_FIELDS}}, actor)
         else:
             stack_id = stack["stack_id"]
             if has_note and st.changed(dict(stack), {"note": note}, ("note",)):
@@ -348,6 +437,24 @@ def save_stack(request: Request, body: dict = Body(...),
                 """), {"note": note, "a": actor, "id": stack_id})
                 st.log(pg, stack_id, key, "UPDATE", "STACK",
                        {"note": stack["note"]}, {"note": note}, actor)
+            # A COB stack's four figures are the only thing a correction can
+            # change about it, so they are logged the way an ore stack's lines
+            # are -- otherwise a regrade would leave no trace at all.
+            if cob:
+                was = {f: (float(stack[f]) if stack[f] is not None else None)
+                       for f in st.COB_FIELDS}
+                if st.changed(was, figures, st.COB_FIELDS):
+                    pg.execute(text("""
+                        UPDATE minehub.mines_rom_stack
+                           SET qty_mt = :qty_mt, cr2o3_pct = :cr2o3_pct,
+                               feo_pct = :feo_pct,
+                               moisture_pct = :moisture_pct,
+                               updated_by = :a, updated_at = now()
+                         WHERE stack_id = :id
+                    """), {**figures, "a": actor, "id": stack_id})
+                    st.log(pg, stack_id, key, "UPDATE", "STACK", was,
+                           dict(figures), actor)
+                    updated += 1
 
         before = {r["line_id"]: dict(r) for r in pg.execute(text("""
             SELECT line_id, rom_id, on_date, shift, location_id,

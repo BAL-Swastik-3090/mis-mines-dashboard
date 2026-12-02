@@ -82,6 +82,21 @@ LINE_FIELDS = ("rom_id", "on_date", "shift", "location_id",
                "cr2o3_pct", "feo_pct", "moisture_pct", "qty_mt")
 STACK_FIELDS = ("created_on", "stack_no", "despatch_batch", "note")
 
+# What a COB stack carries on its header in place of lines. Compared by the
+# audit log the same way LINE_FIELDS are, because for a COB stack these ARE
+# the figures -- there is no line whose change would otherwise record it.
+COB_FIELDS = ("qty_mt", "cr2o3_pct", "feo_pct", "moisture_pct")
+
+# The four values material_type may take. HG/MG/LG are the mine's own royalty
+# bands; COB is the beneficiation plant's product, which is a different
+# material and not a position on the grade scale. See migration 140.
+MATERIAL_TYPES = ("HG", "MG", "LG", "COB")
+
+
+def is_cob(material_type: str | None) -> bool:
+    """A COB stack is the one shape that carries figures instead of lines."""
+    return str(material_type or "").upper() == "COB"
+
 
 def is_shifting(shift: str) -> bool:
     """Shifting material has no ROM sample behind it and never can have.
@@ -125,7 +140,8 @@ def pad_no(raw: str | int) -> str:
 
 _STACK_SELECT = """
     SELECT s.stack_id, s.created_on, s.stack_no, s.stack_key,
-           s.despatch_batch, s.note,
+           s.despatch_batch, s.note, s.material_type,
+           s.qty_mt, s.cr2o3_pct, s.feo_pct, s.moisture_pct,
            s.entry_id, s.entry_date, s.updated_at, s.updated_by
       FROM minehub.mines_rom_stack s
 """
@@ -162,7 +178,41 @@ def _stack(r: Any) -> dict:
     d["stack_no"] = str(d["stack_no"]).strip()
     for k in ("entry_date", "updated_at"):
         d[k] = d[k].isoformat() if d[k] is not None else None
+    # A COB stack's figures live here rather than on lines it does not have.
+    # numeric comes back as Decimal, which JSON cannot carry.
+    for k in COB_FIELDS:
+        d[k] = float(d[k]) if d.get(k) is not None else None
+    d["is_cob"] = is_cob(d.get("material_type"))
     return d
+
+
+def summarise_stack(stack: dict | None, lines: list[dict]) -> dict:
+    """The line the screen shows above the figures, whichever shape it is.
+
+    An ore stack is an assembly, so its summary is the weighted mean of what
+    went into it. A COB stack is not: it has no lines to weight, and its own
+    four figures ARE the summary. Taking summarise() over its empty line list
+    would answer `0 MT, no assay` for a stack that plainly has both, which
+    reads as a stack somebody forgot to fill in.
+    """
+    if stack is not None and stack.get("is_cob"):
+        cr, fe = stack.get("cr2o3_pct"), stack.get("feo_pct")
+        return {
+            # Not nought and not one. A COB stack has no lines by rule, and
+            # saying "0 lines" invites somebody to go looking for them.
+            "lines": None,
+            "qty_mt": stack.get("qty_mt"),
+            "cr2o3_pct": cr,
+            "feo_pct": fe,
+            "moisture_pct": stack.get("moisture_pct"),
+            "ratio": ratio(cr, fe),
+            # Block model, shifting and amendment are all properties of a ROM
+            # parcel. A concentrate stack never had one.
+            "block_cr2o3_pct": None,
+            "shifting_lines": 0,
+            "amended_lines": 0,
+        }
+    return summarise(lines)
 
 
 def summarise(lines: list[dict]) -> dict:
@@ -244,7 +294,7 @@ def range_stacks(pg: Session, frm: date, to: date) -> list[dict]:
         by_stack.setdefault(r["stack_id"], []).append(_line(r))
     for s in stacks:
         s["lines"] = by_stack.get(s["stack_id"], [])
-        s["summary"] = summarise(s["lines"])
+        s["summary"] = summarise_stack(s, s["lines"])
     return stacks
 
 
