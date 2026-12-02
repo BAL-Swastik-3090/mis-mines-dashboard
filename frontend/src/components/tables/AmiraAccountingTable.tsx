@@ -37,26 +37,44 @@ import { useDateFilter } from "@/contexts/useDateFilter";
 import type { AmiraResponse, AmiraChain, AmiraStage } from "@/types";
 
 /**
- * WHETHER THE COB TABLE IS DRAWN. Hidden at the mine's instruction, 28 Nov 2026.
+ * WHETHER THE COB TABLE IS DRAWN. Hidden 28 Nov 2026, shown again 2 Dec 2026
+ * at the mine's instruction. All seven columns are sourced as of 2 Dec 2026.
  *
- * NOTHING ABOUT IT IS UNBUILT. The chain is wired end to end, reads its own
- * sources, and is covered by the validation suite -- 32 checks against SAP's
- * movements, SAP's inspection lots and the mine lab, all passing. The API
- * still returns it, so none of that stops being exercised while it is hidden;
- * only this screen stops drawing it.
+ * WHAT A COB STACK IS, because the name misleads and it cost a round trip.
+ * It is NOT the plant's concentrate. It is INCOMING material -- low-grade ore
+ * off the pit, stacked, and fed to beneficiation later -- so it belongs
+ * exactly where the mine's own layout puts it: third, between ROM and COB
+ * Feed. An earlier reading of this file had it the other way round and
+ * recommended moving the column after COB Production. That was wrong and the
+ * mine said so. The column stays where it is.
  *
- * WHY IT IS HIDDEN. One question is unsettled: where the COB stack belongs.
- * The mine's layout puts ROM Stack third, before COB Feed, but a COB stack is
- * the plant's CONCENTRATE -- stack 4441 assays 37.47% -- so it exists only
- * after the plant has run. Seeded where the column currently sits, the chain
- * would read 406 Mt at 37% -> feed 4,240 Mt at 19.5% -> production 1,766 Mt at
- * 37%: a vast gain followed by a vast loss, both meaningless.
+ * The stacks are typed COB on the stack itself (migration 140), never derived
+ * from the assay: 4441 runs at 37.47% Cr2O3, which a grade rule bands as
+ * low-grade ore, and the grade is not what makes it COB's -- its destination
+ * is. November 2026's five are seeded: 0453, 4169, 4309, 4441 and 4535,
+ * 1,611.750 MT at a weighted 37.37%.
  *
- * TO BRING IT BACK: set this true. If the column has moved by then, move
- * "rom_stack" after "cob_production" in COB_STAGES in services/amira.py and
- * leave COB_CHAIN_FROM naming whichever stage the balance should start at.
+ * MOISTURE IS BORROWED FROM THE ROM SAMPLING, and the cell says so. The mine
+ * supplied none for any of the five stacks, and it never does: an ore stack
+ * line INHERITS moisture from the ROM parcel behind it -- all 46 lines with a
+ * parcel carry one, all 19 without a parcel carry none -- and a COB stack has
+ * no parcel by rule, so there is nothing to inherit from. Since a COB stack
+ * is itself stacked ROM, the ROM sampled the day it was built is the same
+ * material, and that is what the ROM Stack column stands on (2 Dec 2026, at
+ * the mine's instruction). It is NOT written to the stack: the stack's own
+ * moisture column stays null until somebody measures it.
+ *
+ * READ THE TOTAL WITH CARE -- IT IS TWO ARTEFACTS NEARLY CANCELLING. November
+ * stacked 1,611.75 MT and the plant fed 4,666 MT, because it was eating heaps
+ * built in earlier months. That gap lands on COB Feed as a -132.71 Mt "gain",
+ * which is stock drawdown and not metal found, and it very nearly offsets the
+ * 123.12 Mt of real losses below it -- so the chain totals about -9.6 Mt and
+ * LOOKS balanced while being nothing of the kind. It is the same artefact the
+ * ore chain shows at Mines Despatch, and the same answer: an opening and
+ * closing stock column, which the mine's workbook keeps as COB Op Stock and
+ * COB Closing Stock. Until those exist, read the stage losses, not the Total.
  */
-const SHOW_COB_CHAIN = false;
+const SHOW_COB_CHAIN = true;
 
 /** The six measures, in the sheet's order, with how each one is written. */
 const MEASURES = [
@@ -157,11 +175,17 @@ function ChainCard({
                       not yet sourced
                     </div>
                   )}
-                  {/* A context column is NOT this chain's own, and there are two
-                      ways that happens: it sits before the chain starts, or it
-                      branches off it. Saying which is the difference between a
-                      reader seeing one mine measured once and a reader thinking
-                      COB lost the whole month's ore. */}
+                  {/* Block Model and ROM are ONE measurement feeding both
+                      chains -- the mine is measured once, not twice, and
+                      without this label a reader adding the two Totals would
+                      double-count it. Since 2 Dec 2026 a shared column is
+                      still differenced like any other (the mine asked for
+                      every COB cell filled), so this says where the figure
+                      comes from, not that it sits out of the sum. The ROM
+                      Stack loss beside it is therefore mostly the SPLIT --
+                      ore that went to the Ore chain, where it is counted as
+                      despatched. The plant's own performance starts at COB
+                      Feed. */}
                   {s.context && s.available && (
                     <div className="text-[8px] font-normal normal-case tracking-normal
                                     text-txt-light/60 mt-0.5">
@@ -225,6 +249,25 @@ function ChainCard({
                           dp={m.dp}
                           loss={isLoss}
                         />
+                        {/* A BORROWED FIGURE MUST NOT READ AS A MEASURED ONE.
+                            Every number in this table is measured except this
+                            one, and it feeds Net Chromium, the loss and the
+                            rupees beneath it -- so the cell says where it
+                            came from rather than leaving the reader to find
+                            out from the service. */}
+                        {m.key === "moisture" && (s.moisture_imputed ?? 0) > 0 && (
+                          <span
+                            className="block text-[9px] font-semibold text-amber-700 leading-tight"
+                            title={`${s.moisture_imputed} of ${s.stacks ?? "?"} `
+                                 + `stacks carry no moisture of their own; the `
+                                 + `ROM sampled on the day each was built is `
+                                 + `used instead. Not stored against the stack.`}
+                          >
+                            from ROM
+                            {(s.stacks ?? 0) > (s.moisture_imputed ?? 0)
+                              ? ` (${s.moisture_imputed}/${s.stacks})` : ""}
+                          </span>
+                        )}
                       </td>
                     ))}
                     {/* TOTALLED ONLY WHERE THE WORKBOOK TOTALS. Summary!J9 and

@@ -345,7 +345,32 @@ COB_BUILT = ("block_model", "rom", "rom_stack", "cob_feed",
 # Without this the arithmetic is not slightly off, it is absurd: with the
 # middle of the chain unsourced the baseline would carry from ROM straight to
 # COB Feed and report the whole mine's production as this chain's loss.
-COB_CHAIN_FROM = "rom_stack"
+# WHERE THE COB CHAIN STARTS COUNTING. None means "at the first stage", so
+# every column is differenced from the one before it, Block Model and ROM
+# included.
+#
+# IT WAS "rom_stack" UNTIL 2 DEC 2026, and the reason it was is still true:
+# the step out of ROM into the COB stream is a SPLIT, not a loss. November's
+# ROM held 5,597 Mt of contained chromium, of which 368 Mt was stacked for the
+# COB plant and the rest went to the ore chain -- where it is already counted,
+# despatched and sold. Differencing ROM against ROM Stack here books that
+# ~5,229 Mt as chromium the COB plant lost: Rs 39.2 crore in one cell, and the
+# same tonnage then appears as sold in the Ore table and as lost in this one.
+# The mine's own AMIRA workbook carries the COB Stack figures and leaves that
+# row's loss cells blank for exactly this reason.
+#
+# The mine was shown those figures and asked for the cells filled anyway, so
+# they are filled. READ THE COB TOTAL WITH THAT IN MIND: it is dominated by
+# the split, not by plant performance. The losses from COB Feed rightward are
+# the ones that measure the plant.
+#
+# To put it back, set this to "rom_stack" -- nothing else needs changing.
+COB_CHAIN_FROM = None
+
+# Shown as "shared with Ore" because they are -- the two products do not exist
+# separately until after ROM. This is now a LABEL ONLY and no longer decides
+# whether a stage counts; see _build_chain.
+COB_SHARED = ("block_model", "rom")
 
 # A NOTE FOR WHOEVER SOURCES THE REST. The ore chain measures every loss against
 # the last stage that carries a figure, and the COB chain in the workbook does
@@ -459,25 +484,68 @@ _STACK_SQL = text("""
              / NULLIF(SUM(l.qty_mt) FILTER (WHERE l.moisture_pct IS NOT NULL), 0)
                                                                   AS moisture,
            count(*)                                               AS lines,
-           count(*) FILTER (WHERE l.moisture_pct IS NULL)         AS no_moisture
+           count(*) FILTER (WHERE l.moisture_pct IS NULL)         AS no_moisture,
+           -- Never imputed on the ore side: a line either inherits its
+           -- parcel's moisture or has no parcel, and one that has none is
+           -- shifting material, which is not ROM and must not borrow ROM's.
+           0                                                      AS imputed
       FROM minehub.mines_rom_stack_line l
       JOIN minehub.mines_rom_stack s ON s.stack_id = l.stack_id
      WHERE s.created_on BETWEEN :frm AND :to
        AND s.material_type IN ('HG', 'MG')
     UNION ALL
-    -- COB: the plant's own product. It has no lines -- no production date, no
-    -- shift, no parcel -- so the stack itself carries the figures, and they
-    -- are summed and weighted across the stacks of the window.
+    -- COB: stacked ROM awaiting the plant. It has no lines -- no production
+    -- date, no shift, no parcel -- so the stack itself carries the figures,
+    -- and they are summed and weighted across the stacks of the window.
+    --
+    -- MOISTURE FALLS BACK TO THE DAY'S ROM SAMPLING, at the mine's
+    -- instruction (2 Dec 2026), and for the reason an ore stack never needs
+    -- to: an ore line INHERITS moisture from the ROM parcel behind it, and
+    -- does so on all 46 lines that have one, while all 19 without a parcel
+    -- have no moisture either. A COB stack has no parcel by rule, so there is
+    -- nothing to inherit from and the box is left empty at the stockpile.
+    -- Since a COB stack is itself stacked ROM, the ROM sampled the day it was
+    -- built is the same material, and that is the figure used.
+    --
+    -- IT IS AN IMPUTATION AND IT IS NOT STORED. The stack's own column stays
+    -- null until somebody measures it, exactly as the ratio is never stored;
+    -- a derived number written into the table is free to disagree with what
+    -- it came from, and worse, reads as a measurement. `imputed` counts the
+    -- stacks standing on it so the screen can say so.
+    --
+    -- THE SECOND FALLBACK IS NOT COSMETIC. Stack 4441 was built on 19 Nov,
+    -- which has no ROM parcels at all -- the confirmed no-production gap --
+    -- so the day gives nothing and the window's own ROM moisture stands in.
+    -- Without it a quarter of November's stacked tonnage would carry none.
     SELECT 'cob' AS stream,
            SUM(s.qty_mt)                                          AS ore_qty,
            SUM(s.cr2o3_pct * s.qty_mt) / NULLIF(SUM(s.qty_mt), 0) AS cr2o3,
-           SUM(s.moisture_pct * s.qty_mt)
-             FILTER (WHERE s.moisture_pct IS NOT NULL)
-             / NULLIF(SUM(s.qty_mt) FILTER (WHERE s.moisture_pct IS NOT NULL), 0)
-                                                                  AS moisture,
+           SUM(COALESCE(s.moisture_pct, d.day_m, w.win_m) * s.qty_mt)
+             FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m) IS NOT NULL)
+             / NULLIF(SUM(s.qty_mt)
+                 FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m)
+                               IS NOT NULL), 0)                   AS moisture,
            count(*)                                               AS lines,
-           count(*) FILTER (WHERE s.moisture_pct IS NULL)         AS no_moisture
+           count(*) FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m)
+                                  IS NULL)                        AS no_moisture,
+           count(*) FILTER (WHERE s.moisture_pct IS NULL
+                              AND COALESCE(d.day_m, w.win_m) IS NOT NULL)
+                                                                  AS imputed
       FROM minehub.mines_rom_stack s
+      -- The day the stack was built, weighted by parcel tonnage, which is how
+      -- every other weighted assay on this screen is taken.
+      LEFT JOIN LATERAL (
+          SELECT SUM(e.moisture_pct * e.qty_mt)
+                 / NULLIF(SUM(e.qty_mt), 0) AS day_m
+            FROM minehub.mines_rom_entry e
+           WHERE e.on_date = s.created_on
+      ) d ON TRUE
+      LEFT JOIN LATERAL (
+          SELECT SUM(e.moisture_pct * e.qty_mt)
+                 / NULLIF(SUM(e.qty_mt), 0) AS win_m
+            FROM minehub.mines_rom_entry e
+           WHERE e.on_date BETWEEN :frm AND :to
+      ) w ON TRUE
      WHERE s.created_on BETWEEN :frm AND :to
        AND s.material_type = 'COB'
 """)
@@ -533,10 +601,18 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
         if r["no_moisture"]:
             logger.info("ROM stack %s: %s of %s carry no moisture",
                         r["stream"], r["no_moisture"], r["lines"])
+        if r["imputed"]:
+            logger.info("ROM stack %s: %s of %s stand on the ROM sampling for "
+                        "moisture", r["stream"], r["imputed"], r["lines"])
         out[r["stream"]] = {
             "ore_qty":  float(r["ore_qty"]),
             "cr2o3":    float(r["cr2o3"]) if r["cr2o3"] is not None else None,
             "moisture": float(r["moisture"]) if r["moisture"] is not None else None,
+            # How many of the stacks behind this column took their moisture
+            # from the ROM sampling rather than from a measurement of their
+            # own. Carried through so the screen can mark the cell.
+            "moisture_imputed": int(r["imputed"]),
+            "stacks": int(r["lines"]),
         }
     return out
 
@@ -545,6 +621,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
                  built: tuple[str, ...],
                  figures: dict[str, dict[str, float | None]],
                  chain_from: str | None = None,
+                 shared: tuple[str, ...] = (),
                  ) -> tuple[list[dict[str, Any]], dict[str, float | None]]:
     """One chain: its stages in order, and the Total column beneath them.
 
@@ -557,6 +634,12 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
     with the shared Block Model and ROM, and the step out of ROM is a split
     rather than a loss. A chain without one measures from its first stage, as
     the ore chain always has.
+
+    SHARED SAYS WHERE A COLUMN COMES FROM; chain_from says whether it counts.
+    They used to be one flag, so a column could not be labelled "shared with
+    Ore" without also being left out of the sum. The mine asked for every COB
+    stage to be differenced while keeping those labels, so the two are now
+    separate and `shared` is a display marker only.
     """
     stages: list[dict[str, Any]] = []
     prev_net: float | None = None
@@ -566,7 +649,8 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
     for key, label in stage_defs:
         if not counting and key == chain_from:
             counting = True
-        context = not counting
+        # Excluded from the arithmetic -- a different thing from `shared`.
+        excluded = not counting
         available = key in built and bool(figures.get(key))
         f = figures.get(key, {}) if available else {}
         ore, cr, moist = f.get("ore_qty"), f.get("cr2o3"), f.get("moisture")
@@ -589,7 +673,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
         # out of stock, so its "loss" comes out NEGATIVE -- and that is stock
         # movement, not metal found. It stops being a stock artefact only when
         # ROM Stack and Closing Stock are sourced and the skip disappears.
-        loss = (None if context or prev_net is None or net is None
+        loss = (None if excluded or prev_net is None or net is None
                 else prev_net - net)
         loss_against = prev_label if loss is not None else None
 
@@ -597,11 +681,19 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
             "key": key,
             "label": label,
             "available": available,
-            # Shown, but not part of this chain's arithmetic. See chain_from.
-            "context": context,
+            # Shown with "shared with Ore" on the screen. Since 2 Dec 2026
+            # this is a LABEL and nothing more -- a shared column is still
+            # differenced from the one before it. `excluded` is what keeps a
+            # stage out of the sum, and no stage is excluded today.
+            "context": (key in shared) or excluded,
             "ore_qty":  _round(ore),
             "cr2o3":    _round(cr),
             "moisture": _round(moist),
+            # Set only by the ROM Stack stage, and only for stacks that had no
+            # moisture of their own. A reader must be able to tell a borrowed
+            # figure from a measured one without leaving the screen.
+            "moisture_imputed": f.get("moisture_imputed") or 0,
+            "stacks": f.get("stacks"),
             "net_chromium": _round(net),
             "chromium_loss": _round(loss),
             "contribution_loss": _round(_contribution(loss)),
@@ -610,7 +702,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
         # Only a stage that HAS a figure becomes the next one's baseline. An
         # unsourced stage is stepped over rather than resetting the chain, and
         # a context stage never becomes one at all.
-        if net is not None and not context:
+        if net is not None and not excluded:
             prev_net, prev_label = net, label
 
     # -- THE TOTAL COLUMN ----------------------------------------------------
@@ -672,7 +764,7 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
         COB_STAGES, COB_BUILT,
         {**mine, "rom_stack": stack.get("cob", {}),
          **_cob_plant(db, frm, to), **_ends(cob_tot)},
-        chain_from=COB_CHAIN_FROM)
+        chain_from=COB_CHAIN_FROM, shared=COB_SHARED)
 
     return {
         # NAMED from_date/to_date, NOT from/to. `from` is a Python keyword, so
@@ -709,7 +801,14 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
             {
                 "key": "cob",
                 "label": "COB",
-                "note": "Block Model and ROM shared with Ore; COB\u2019s own from the split onward.",
+                # The split is still a split; the table now books it as a
+                # loss because the mine asked for it. The note says so rather
+                # than letting the ROM Stack figure speak for itself.
+                "note": ("Block Model and ROM shared with Ore. Every stage is "
+                         "differenced from the one before it, so ROM Stack "
+                         "carries the ore that went to the Ore chain rather "
+                         "than to COB \u2014 read the plant\u2019s own performance "
+                         "from COB Feed rightward."),
                 "stages": cob_stages,
                 "total": cob_total,
                 "pending_stages": [x["label"] for x in cob_stages

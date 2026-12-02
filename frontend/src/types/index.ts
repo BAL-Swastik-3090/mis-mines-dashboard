@@ -1113,6 +1113,13 @@ export interface AmiraStage {
   ore_qty:       number | null;
   cr2o3:         number | null;
   moisture:      number | null;
+  /** ROM Stack only: how many of the stacks behind this column took their
+   *  moisture from the day's ROM sampling instead of a measurement of their
+   *  own, and how many stacks there are in all. An ore stack inherits
+   *  moisture from the ROM parcel behind it; a COB stack has no parcel, so
+   *  the figure is borrowed and the cell has to say so. */
+  moisture_imputed?: number;
+  stacks?:           number | null;
   net_chromium:  number | null;
   /** Against the last stage that carries a figure, which while the chain is
    *  part-sourced is not always the one immediately to the left. */
