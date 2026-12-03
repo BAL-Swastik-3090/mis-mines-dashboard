@@ -1139,7 +1139,7 @@ export interface AmiraTotal {
   contribution_loss: number | null;
 }
 
-/** One balance, end to end. There are two: ore (HG and MG together) and COB
+/** One balance, end to end. There are two: ore (HG, MG and LG together) and COB
  *  concentrate. They are separate products with separate tonnages, assays and
  *  losses, and summing them is what this screen used to do by accident — the
  *  quality service reads inspection plants 1200 and 1210 together, so a month

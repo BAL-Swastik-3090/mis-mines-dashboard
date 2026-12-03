@@ -510,7 +510,7 @@ _STACK_SQL = text("""
       FROM minehub.mines_rom_stack_line l
       JOIN minehub.mines_rom_stack s ON s.stack_id = l.stack_id
      WHERE s.created_on BETWEEN :frm AND :to
-       AND s.material_type IN ('HG', 'MG')
+       AND s.material_type IN ('HG', 'MG', 'LG')
     UNION ALL
     -- COB: stacked ROM awaiting the plant. It has no lines -- no production
     -- date, no shift, no parcel -- so the stack itself carries the figures,
@@ -580,11 +580,20 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
     banded as concentrate. COB is a PRODUCT, not a position on the grade
     scale, and is now recorded rather than guessed.
 
-    LG STACKS BELONG TO NEITHER CHAIN YET. The ore chain is HG and MG together
-    at the mine's instruction; low-grade ore stacked before it feeds the plant
-    is a third thing, and the chain it would belong to has no column for it.
-    A stack typed LG is therefore counted nowhere -- deliberately, and visibly,
-    rather than being folded into whichever neighbour is closest.
+    LG IS IN THE ORE CHAIN, and the reason is worth keeping because the
+    opposite was coded here first. "LG goes to COB" is a ROUTING RULE AT THE
+    PIT -- it decides which way a truck of low-grade material turns, and it
+    stops applying the moment that material is weighed onto a stack (the
+    mine, 3 Dec 2026). After that a stack is a stack. An LG stack is ore
+    stacked, is listed in the mine's own ROM STACK sheet alongside the HG and
+    MG blocks, and is counted in this chain with them.
+
+    Counting it nowhere -- which is what this did until 3 Dec 2026 -- lost
+    2,981.38 MT from August, 1,384.21 from September and 2,067.03 from
+    October, and made the ore chain's Mines Despatch read NEGATIVE for
+    November: more contained chromium was leaving than the chain had ever
+    recorded as stacked. A loss that cannot be negative going negative is the
+    tell that a stream is missing, not that despatch is wrong.
 
     Dated on the STACK's creation date, not on the production dates of the
     lines inside it: a stack built in November out of October's ROM belongs to
@@ -812,9 +821,10 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
             {
                 "key": "ore",
                 "label": "Ore",
-                # HG and MG together, at the mine's instruction. LG is not here
-                # either: it leaves this chain at the pit and starts the COB one.
-                "note": "HG and MG together. Excludes COB concentrate.",
+                # HG, MG and LG. The LG->COB routing is a pit rule and is
+                # spent once the material is weighed onto a stack, so an LG
+                # stack is ore stacked and belongs here (the mine, 3 Dec 2026).
+                "note": "HG, MG and LG together. Excludes COB concentrate.",
                 "stages": ore_stages,
                 "total": ore_total,
                 # WHAT IS EMPTY FOR THIS PERIOD, not what is unwired. ROM
