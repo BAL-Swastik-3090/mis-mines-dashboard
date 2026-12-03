@@ -84,9 +84,26 @@ class AmiraResponse(BaseModel):
     # The three terms behind Contribution Loss, published rather than reduced to
     # the single factor they currently multiply out to. When NSR moves, the
     # screen has to be able to show which input changed.
-    nsr_per_mt_fecr:           float
-    variable_cost_per_mt_fecr: float
-    contribution_per_mt_fecr:  float
-    fecr_cr_content:           float
+    #
+    # OPTIONAL SINCE MIGRATION 143, because they now come from an
+    # effective-dated table rather than from constants in the service. If no
+    # period can be read -- none filed, or minehub unreachable -- they are
+    # None and every Contribution Loss on the screen is blank, which is the
+    # deliberate choice: an unpriced loss is better than one priced at a
+    # number nobody can point at. Declared None-able so that state survives
+    # the response model instead of failing validation and turning a blank
+    # footnote into a 500.
+    nsr_per_mt_fecr:           float | None = None
+    variable_cost_per_mt_fecr: float | None = None
+    contribution_per_mt_fecr:  float | None = None
+    fecr_cr_content:           float | None = None
+    #: Which period priced this report, and whether it is current.
+    #  Without these two people run the same month a rate-change apart, get
+    #  different figures, and have nothing on the screen to explain it.
+    rate_effective_from: str | None = None
+    rate_source:         str | None = None
+    rate_available:      bool = False
+    rate_stale:          bool = False
+    rate_note:           str | None = None
     pending_stages:    list[str]
     plant_qty_mirrors_despatch: bool

@@ -360,6 +360,7 @@ PREFIX_PAGE: tuple[tuple[str, str | None], ...] = (
     ("/api/resource-reserve", None),
     ("/api/rom-entry", None),
     ("/api/rom-stack", None),
+    ("/api/fecr-rates", None),
     ("/api/desilting-plan", None),
     ("/api/equipment-plan", None),   # MUST stay above /api/equipment
     ("/api/shifting", None),

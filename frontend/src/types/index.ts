@@ -1165,10 +1165,24 @@ export interface AmiraResponse {
   /** Both balances, ore first. One table per chain. */
   chains:    AmiraChain[];
   cr2o3_to_cr:       number;
-  nsr_per_mt_fecr:           number;
-  variable_cost_per_mt_fecr: number;
-  contribution_per_mt_fecr:  number;
-  fecr_cr_content:           number;
+  /** The three terms behind Contribution Loss. NULLABLE since migration 143:
+   *  they come from an effective-dated table now, and if no period can be
+   *  read -- none filed, or minehub unreachable -- they are null and every
+   *  Contribution Loss on the screen is blank. Typed as null-able so the
+   *  screen has to decide what to print rather than defaulting to a number
+   *  that is nobody's. */
+  nsr_per_mt_fecr:           number | null;
+  variable_cost_per_mt_fecr: number | null;
+  contribution_per_mt_fecr:  number | null;
+  fecr_cr_content:           number | null;
+  /** Which period priced THIS report, and whether it is current. Two people
+   *  running the same month either side of a rate change get different
+   *  figures; this is what lets them see why. */
+  rate_effective_from: string | null;
+  rate_source:         string | null;
+  rate_available:      boolean;
+  rate_stale:          boolean;
+  rate_note:           string | null;
   pending_stages:    string[];
   /** Plant tonnage is currently the despatched tonnage, by the mine's
    *  instruction, until the plant-side gate record is identified. */

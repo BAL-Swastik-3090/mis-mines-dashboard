@@ -315,6 +315,19 @@ function ChainCard({
   );
 }
 
+/** "Nov 2026" from "2026-11-01".
+ *
+ *  Split by hand rather than through `new Date(iso)`, which reads a bare date
+ *  as UTC midnight and renders the month BEFORE in any zone behind it -- a
+ *  period that starts in November would read October on half the estate. */
+function monthLabel(iso: string | null): string {
+  if (!iso) return "\u2014";
+  const [y, m] = iso.split("-");
+  const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return names[Number(m) - 1] ? `${names[Number(m) - 1]} ${y}` : iso;
+}
+
 export default function AmiraAccountingTable() {
   const from = useDateFilter((x) => x.apiFrom);
   const to = useDateFilter((x) => x.apiTo);
@@ -388,17 +401,43 @@ export default function AmiraAccountingTable() {
           ORE × (1 − MOIST%) × Cr2O3% × {q.data?.cr2o3_to_cr ?? "0.68421"}
         </p>
         {/* The three terms, not the 0.75 they reduce to. When NSR moves, the
-            number that changed has to be visible on the screen that used it. */}
-        <p className="text-[9px] font-mono text-success/70 leading-tight">
-          <span className="font-semibold text-success/60">CONTRIBUTION · </span>
-          (Cr LOSS ÷ {q.data?.fecr_cr_content ?? 0.6}) × ₹
-          {(q.data?.contribution_per_mt_fecr ?? 45000).toLocaleString("en-IN")}/MT FeCr ÷ 10⁵
-        </p>
-        <p className="text-[9px] font-mono text-success/70 leading-tight">
-          <span className="font-semibold text-success/60">NSR · </span>
-          ₹{(q.data?.nsr_per_mt_fecr ?? 115000).toLocaleString("en-IN")} − VAR COST ₹
-          {(q.data?.variable_cost_per_mt_fecr ?? 70000).toLocaleString("en-IN")} · fixed for now
-        </p>
+            number that changed has to be visible on the screen that used it.
+
+            NO FALLBACKS ANY MORE, and that is the point of the change behind
+            them. These used to read `?? 115000`, which was honest while they
+            were constants in the service and became a lie the moment they
+            came from a table: with nothing filed the screen would print
+            ₹1,15,000 beside a column of blank cells, and the one person who
+            could tell it was wrong is the person it was hiding it from. */}
+        {q.data?.rate_available ? (
+          <>
+            <p className="text-[9px] font-mono text-success/70 leading-tight">
+              <span className="font-semibold text-success/60">CONTRIBUTION · </span>
+              (Cr LOSS ÷ {q.data.fecr_cr_content}) × ₹
+              {q.data.contribution_per_mt_fecr?.toLocaleString("en-IN")}/MT FeCr ÷ 10⁵
+            </p>
+            <p className="text-[9px] font-mono text-success/70 leading-tight">
+              <span className="font-semibold text-success/60">NSR · </span>
+              ₹{q.data.nsr_per_mt_fecr?.toLocaleString("en-IN")} − VAR COST ₹
+              {q.data.variable_cost_per_mt_fecr?.toLocaleString("en-IN")}
+              {" · "}
+              {/* WHICH PERIOD, not just which numbers. Two people running
+                  November either side of a rate being filed get different
+                  Contribution figures, and this is the only thing on the
+                  screen that explains it. */}
+              <span className={q.data.rate_stale ? "text-amber-600 font-semibold" : ""}>
+                {q.data.rate_stale ? "LAST KNOWN · " : ""}
+                from {monthLabel(q.data.rate_effective_from)}
+              </span>
+            </p>
+          </>
+        ) : (
+          <p className="text-[9px] font-mono text-amber-700 leading-tight">
+            <span className="font-semibold">CONTRIBUTION · </span>
+            no rate filed — the chromium losses stand, the rupee figures are
+            blank until a contribution rate is set
+          </p>
+        )}
         <p className="text-[9px] font-mono text-success/70 leading-tight">
           <span className="font-semibold text-success/60">DESPATCH &amp; RECEIPT · </span>SAP
         </p>

@@ -140,6 +140,11 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   "entry-shifting-actual": ["shifting.view", "shifting.edit"],
   "entry-shifting-plan":   ["shifting.view", "shifting.edit"],
   "entry-dewatering":      ["dewatering.view", "dewatering.edit"],
+  /* NOT an entry permission borrowed from a dashboard, and deliberately not
+     dashboard.amira either. Reading what a loss WAS worth is a different
+     right from deciding what it IS worth -- the 38 people who may read AMIRA
+     are not the people who should be able to reprice it. Migration 143. */
+  "entry-fecr-rate":       ["fecrrate.view", "fecrrate.edit"],
 
   "minehub": ["platform.registry.browse"],
   "manpower": ["platform.operators.view"],
@@ -322,6 +327,9 @@ const LANDING_RANK: Record<AppPage, number> = {
   "entry-shifting-actual": 107,
   "entry-shifting-plan": 108,
   "entry-dewatering": 109,
+  // Last of the eleven, matching its place on the rail: a rate is set a few
+  // times a year, not daily.
+  "entry-fecr-rate": 110,
 };
 
 const LANDING_ORDER = (Object.keys(LANDING_RANK) as AppPage[])

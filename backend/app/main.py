@@ -519,6 +519,12 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/api/rom-entry", ("rom.view", "rom.edit", "rom.block.edit",
                         "romstack.view", "romstack.edit")),
     ("/api/rom-stack", ("romstack.view", "romstack.edit")),
+    # The contribution rate. Its own pair rather than a dashboard's, because
+    # what it sets is commercial: NSR, variable cost and the ferro-chrome
+    # grade every rupee figure on AMIRA is calculated through. dashboard.amira
+    # is deliberately NOT here -- reading what the loss was worth is a
+    # different right from deciding what it is worth.
+    ("/api/fecr-rates", ("fecrrate.view", "fecrrate.edit")),
     ("/api/desilting-plan", ("desilting.view", "desilting.edit")),
     ("/api/equipment-plan", ("oeemaster.view", "oeemaster.edit")),
     ("/api/shifting", ("shifting.view", "shifting.edit")),
@@ -780,6 +786,7 @@ from app.routers import stock_entry
 from app.routers import resource_reserve
 from app.routers import rom_entry
 from app.routers import rom_stack
+from app.routers import fecr_rates
 from app.routers import desilting_plan
 from app.routers import plan_entry
 from app.routers import shifting
@@ -840,6 +847,7 @@ app.include_router(stock_entry.router)
 app.include_router(resource_reserve.router)
 app.include_router(rom_entry.router)
 app.include_router(rom_stack.router)
+app.include_router(fecr_rates.router)
 app.include_router(desilting_plan.router)
 app.include_router(plan_entry.router)
 app.include_router(shifting.router)

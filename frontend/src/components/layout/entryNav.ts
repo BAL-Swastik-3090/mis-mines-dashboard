@@ -1,5 +1,5 @@
 import {
-  Boxes, Droplet, Droplets, Hammer, Layers, Mountain,
+  Boxes, Droplet, Droplets, Hammer, IndianRupee, Layers, Mountain,
   PencilLine, Pickaxe, Shuffle,
 } from "lucide-react";
 import type { AppPage } from "@/contexts/useAppPage";
@@ -110,6 +110,18 @@ export const ENTRY_TABS: EntryTab[] = [
     title: "Enter Daily Dewatering Data",
     blurb: "One day of the dewatering sheet: twenty-one figures typed, six "
          + "computed from them.",
+  },
+  {
+    // LAST, AND NOT LIKE THE OTHERS. Every form above records something that
+    // happened on a day or in a month. This one sets a price that applies
+    // until the next one is filed, so it is "Set" rather than "Enter", and it
+    // is at the end because it is visited when a rate moves -- a few times a
+    // year -- rather than daily.
+    id: "entry-fecr-rate", label: "Contribution Rate", icon: IndianRupee,
+    title: "Set the Contribution Rate",
+    blurb: "What a tonne of lost chromium is worth: NSR, variable cost and "
+         + "the ferro-chrome grade AMIRA prices every loss through. Filed as "
+         + "a period, so past reports keep the rate they were run on.",
   },
 ];
 

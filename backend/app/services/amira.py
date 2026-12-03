@@ -67,6 +67,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.cob import get_cob_summary
+from app.services import fecr_rates
 from app.services.quality_e2e import get_quality_e2e, totals_by_stream
 
 logger = logging.getLogger(__name__)
@@ -94,12 +95,19 @@ CR2O3_TO_CR = 104.0 / 152.0
 # is a one-line change here rather than a hunt for a magic number. NSR is a
 # market price and will eventually want a source of its own, the way the IBM
 # rate got one in services/ibm_rates.py.
-NSR_PER_MT_FECR = 115_000.0           # Contribution!E1
-VARIABLE_COST_PER_MT_FECR = 70_000.0  # Contribution!E2
-CONTRIBUTION_PER_MT_FECR = NSR_PER_MT_FECR - VARIABLE_COST_PER_MT_FECR  # E3 = 45,000
-
-# Chromium content of high-carbon ferrochrome. The 0.6 divisor in the workbook.
-FECR_CR_CONTENT = 0.60
+# THESE THREE ARE NO LONGER CONSTANTS. They come from
+# minehub.mines_fecr_contribution_rate, effective-dated, through
+# services/fecr_rates.py -- the source the paragraph above said NSR would
+# eventually want. A report uses the period in force in the month it ends in,
+# so a past month reproduces instead of being silently repriced.
+#
+# NOTHING IS KEPT HERE AS A FALLBACK, deliberately. The values that used to
+# sit here are the seed row in migration 143, so the day it is applied every
+# figure on the screen is unchanged to the paisa. A second copy here would be
+# a number that can disagree with the table while looking authoritative --
+# which is precisely how the IBM rates in lcm.py went a month stale without
+# anybody noticing. If no period can be read, Contribution Loss is blank and
+# the screen says why.
 
 # Rs -> Rs. Lacs, the 10^5 in the formula.
 LAKH = 100_000.0
@@ -398,17 +406,27 @@ def _net_chromium(ore_qty: float | None,
     return ore_qty * (1.0 - moisture / 100.0) * (cr2o3 / 100.0) * CR2O3_TO_CR
 
 
-def _contribution(cr_loss: float | None) -> float | None:
+def _contribution(cr_loss: float | None,
+                  rate: dict[str, Any]) -> float | None:
     """Rs. Lacs of contribution forgone on `cr_loss` MT of chromium.
 
-    Summary!D10 verbatim: (loss / 0.6) x 45,000 / 10^5. Sign is carried through,
-    so a stage that GAINED chromium shows a negative contribution loss rather
-    than being clamped at zero — the workbook prints that as (55.07) and the
-    Total column depends on it being signed.
+    Summary!D10 verbatim: (loss / 0.6) x 45,000 / 10^5 — except that the 0.6
+    and the 45,000 are now the period's, not the file's. Sign is carried
+    through, so a stage that GAINED chromium shows a negative contribution
+    loss rather than being clamped at zero — the workbook prints that as
+    (55.07) and the Total column depends on it being signed.
+
+    NO RATE MEANS NO FIGURE. If no period could be read the cell is blank, the
+    same as a missing moisture leaves Net Chromium blank: an unpriced loss
+    priced at the last number somebody happened to hard-code is worse than one
+    the screen admits it cannot price.
     """
-    if cr_loss is None:
+    if cr_loss is None or not rate.get("available"):
         return None
-    return (cr_loss / FECR_CR_CONTENT) * CONTRIBUTION_PER_MT_FECR / LAKH
+    content = rate["fecr_cr_content"]
+    if not content:
+        return None
+    return (cr_loss / content) * rate["contribution_per_mt"] / LAKH
 
 
 def _round(v: float | None, places: int = 2) -> float | None:
@@ -622,6 +640,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
                  figures: dict[str, dict[str, float | None]],
                  chain_from: str | None = None,
                  shared: tuple[str, ...] = (),
+                 rate: dict[str, Any] | None = None,
                  ) -> tuple[list[dict[str, Any]], dict[str, float | None]]:
     """One chain: its stages in order, and the Total column beneath them.
 
@@ -641,6 +660,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
     stage to be differenced while keeping those labels, so the two are now
     separate and `shared` is a display marker only.
     """
+    rate = rate or {"available": False}
     stages: list[dict[str, Any]] = []
     prev_net: float | None = None
     prev_label: str | None = None
@@ -696,7 +716,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
             "stacks": f.get("stacks"),
             "net_chromium": _round(net),
             "chromium_loss": _round(loss),
-            "contribution_loss": _round(_contribution(loss)),
+            "contribution_loss": _round(_contribution(loss, rate)),
             "loss_against": loss_against,
         })
         # Only a stage that HAS a figure becomes the next one's baseline. An
@@ -757,14 +777,22 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
     # both, so they cannot disagree.
     mine = _mine_entry(frm, to)
     stack = _rom_stack(frm, to)
+
+    # ONE RATE FOR THE WHOLE REPORT, picked on the month it ENDS in, and both
+    # chains get the same object. Reading it per chain would be two round
+    # trips for one answer; reading it per stage would let a report span a
+    # rate change and print two prices in one row with nothing to say so.
+    rate = fecr_rates.rate_for(to)
+
     ore_stages, ore_total = _build_chain(
         STAGES, BUILT,
-        {**mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)})
+        {**mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)},
+        rate=rate)
     cob_stages, cob_total = _build_chain(
         COB_STAGES, COB_BUILT,
         {**mine, "rom_stack": stack.get("cob", {}),
          **_cob_plant(db, frm, to), **_ends(cob_tot)},
-        chain_from=COB_CHAIN_FROM, shared=COB_SHARED)
+        chain_from=COB_CHAIN_FROM, shared=COB_SHARED, rate=rate)
 
     return {
         # NAMED from_date/to_date, NOT from/to. `from` is a Python keyword, so
@@ -818,10 +846,25 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
         "cr2o3_to_cr": round(CR2O3_TO_CR, 5),
         # Published so the screen can show what the money is built from, and so
         # a changed NSR is visible rather than buried.
-        "nsr_per_mt_fecr": NSR_PER_MT_FECR,
-        "variable_cost_per_mt_fecr": VARIABLE_COST_PER_MT_FECR,
-        "contribution_per_mt_fecr": CONTRIBUTION_PER_MT_FECR,
-        "fecr_cr_content": FECR_CR_CONTENT,
+        #
+        # THE KEYS ARE UNCHANGED although the values now come from a table.
+        # The footnote strip on the screen already reads them, and renaming
+        # them would have been a silent blanking: the router declares
+        # response_model=AmiraResponse, which drops any field the schema does
+        # not name, so a renamed key reaches the browser as undefined with
+        # nothing failing in between.
+        "nsr_per_mt_fecr": rate["nsr_per_mt"],
+        "variable_cost_per_mt_fecr": rate["variable_cost_per_mt"],
+        "contribution_per_mt_fecr": rate["contribution_per_mt"],
+        "fecr_cr_content": rate["fecr_cr_content"],
+        # WHICH PERIOD PRICED THIS REPORT. Without it two people run the same
+        # month a rate-change apart, get different Contribution figures and
+        # have no way to see why.
+        "rate_effective_from": rate["effective_from"],
+        "rate_source": rate["source"],
+        "rate_available": rate["available"],
+        "rate_stale": rate["stale"],
+        "rate_note": rate["note"],
         "pending_stages": [x["label"] for x in ore_stages
                            if not x["available"]],
         # The plant tonnage is currently the despatched tonnage, by the mine's

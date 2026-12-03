@@ -58,6 +58,7 @@ import EquipmentPlanModal     from "@/components/sections/EquipmentPlanModal";
 import ShiftingActualModal    from "@/components/sections/ShiftingActualModal";
 import ShiftingPlanModal      from "@/components/sections/ShiftingPlanModal";
 import DewateringEntryModal   from "@/components/sections/DewateringEntryModal";
+import FecrRateEntryModal     from "@/components/sections/FecrRateEntryModal";
 
 export default function EntryHubSection({ form }: { form: AppPage }) {
   const tab = entryTab(form);
@@ -166,6 +167,15 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
     ]);
   }, [qc]);
 
+  // A RATE CHANGES A DASHBOARD, NOT A FORM. Nothing on this screen is read
+  // from ["amira"] -- the form keeps its own list -- but every Contribution
+  // Loss figure on the AMIRA section is calculated through what was just
+  // saved. Leaving that cache alone means somebody files November's NSR,
+  // walks to AMIRA and reads October's money with nothing to say why.
+  const afterFecrRate = useCallback(async () => {
+    await qc.invalidateQueries({ queryKey: ["amira"] });
+  }, [qc]);
+
   // KEYED ON THE DAY THAT WAS SAVED, not on the day this screen is showing.
   // Each prev-day query is keyed by the date it actually fetches, so whichever
   // of them holds savedDay is the one this invalidates — the same callback the
@@ -258,6 +268,9 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
       )}
       {form === "entry-dewatering" && (
         <DewateringEntryModal {...props} onSaved={afterDewatering} />
+      )}
+      {form === "entry-fecr-rate" && (
+        <FecrRateEntryModal {...props} onSaved={afterFecrRate} />
       )}
       </div>
     </section>
