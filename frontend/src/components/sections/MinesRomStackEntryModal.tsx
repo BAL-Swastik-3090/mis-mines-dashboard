@@ -891,14 +891,31 @@ export default function MinesRomStackEntryModal({
                   No ROM samples were filed for {dayLabel(pickDate)} shift {pickShift}.
                 </p>
               ) : (
+                <>
+                <p className="text-[10.5px] text-txt-muted mb-1.5 leading-snug">
+                  The day&apos;s own tonnage is not shown here. Type what actually
+                  went onto the stack — the weighbridge figure, not a trip count
+                  multiplied out.
+                </p>
                 <table className="w-full border-collapse">
                   <thead>
                     <tr>
                       <th className={`${TH} w-[1%]`} />
                       <th className={`${TH} text-left`}>Location</th>
-                      <th className={`${TH} text-right`}>ROM Qty</th>
+                      {/* NO ROM TONNAGE HERE, AND THAT IS THE POINT.
+                          This used to show the sample's ROM Qty and what was
+                          left of it. Both come from the Daywise ROM row's own
+                          qty_mt -- and 29 of November 2026's 71 ROM rows were
+                          typed as exactly trips x 10, a nominal ten tonnes a
+                          trip that is nobody's measurement. SAP's despatch
+                          runs at 11.75-11.85 MT a truck. A figure like that
+                          sitting in a column beside an empty quantity box is
+                          a figure somebody copies, and the error then travels
+                          into the stack, into AMIRA and into the money.
+                          `Already Stacked` stays because it is the sum of
+                          real stack lines, not a trips multiple, and it is
+                          what stops a parcel being counted onto two stacks. */}
                       <th className={`${TH} text-right`}>Already Stacked</th>
-                      <th className={`${TH} text-right`}>Remaining</th>
                       <th className={`${TH} text-right`}>Cr<sub>2</sub>O<sub>3</sub>%</th>
                       <th className={`${TH} text-right`}>FeO%</th>
                       <th className={`${TH} text-right`}>%Moist</th>
@@ -930,16 +947,14 @@ export default function MinesRomStackEntryModal({
                               </span>
                             )}
                           </td>
-                          <td className="py-1 text-right"><Fig v={s.qty_mt} dp={3} /></td>
-                          <td className="py-1 text-right"><Fig v={s.stacked_mt} dp={3} /></td>
+                          {/* How much of this parcel is already on stacks --
+                              all of them, not just this one. A sample is
+                              apportioned across stacks, so offering it again
+                              is right; offering it without saying how much
+                              has already gone is how it gets counted twice. */}
                           <td className="py-1 text-right">
-                            {/* What is LEFT of the sample across every stack,
-                                not just this one. A sample is apportioned, so
-                                offering it again is right -- offering it
-                                without saying how much has already gone is how
-                                it gets counted twice. */}
-                            <span className={s.remaining_mt <= 0 ? "text-danger" : ""}>
-                              <Fig v={s.remaining_mt} dp={3} strong />
+                            <span className={(s.stacked_mt ?? 0) > 0 ? "text-amber-700" : ""}>
+                              <Fig v={s.stacked_mt} dp={3} strong />
                             </span>
                           </td>
                           <td className="py-1 text-right"><Fig v={s.cr2o3_pct} /></td>
@@ -951,6 +966,7 @@ export default function MinesRomStackEntryModal({
                     })}
                   </tbody>
                 </table>
+                </>
               )}
             </div>
           </div>
