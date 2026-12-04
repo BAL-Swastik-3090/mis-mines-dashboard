@@ -644,12 +644,20 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
     return out
 
 
+#: Stages whose loss is a QUALITY VARIANCE rather than a drop in net chromium.
+#: The ore chain's, at the mine's instruction (4 Dec 2026) -- see the long
+#: note in _build_chain. The COB chain passes nothing and keeps the old rule
+#: at every stage, which the mine confirmed when it asked for this.
+ORE_QUALITY_VARIANCE: frozenset[str] = frozenset({"rom_stack", "mine_despatch"})
+
+
 def _build_chain(stage_defs: tuple[tuple[str, str], ...],
                  built: tuple[str, ...],
                  figures: dict[str, dict[str, float | None]],
                  chain_from: str | None = None,
                  shared: tuple[str, ...] = (),
                  rate: dict[str, Any] | None = None,
+                 quality_variance: frozenset[str] = frozenset(),
                  ) -> tuple[list[dict[str, Any]], dict[str, float | None]]:
     """One chain: its stages in order, and the Total column beneath them.
 
@@ -668,11 +676,55 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
     Ore" without also being left out of the sum. The mine asked for every COB
     stage to be differenced while keeping those labels, so the two are now
     separate and `shared` is a display marker only.
+
+    ── `quality_variance`: THE STAGES THAT CHARGE QUALITY AND NOT TONNAGE ───
+    Named stages measure their loss a different way (the mine, 4 Dec 2026):
+
+        loss = Qty(N) x (1 - Moist(N-1)) x Cr(N-1) x K      <- carried in
+             - Qty(N) x (1 - Moist(N))   x Cr(N)   x K      <- Net Chromium
+
+    BOTH TERMS CARRY THE STAGE'S OWN TONNAGE. Only the grade and the moisture
+    differ, so the tonnage factors out and what is left is a pure quality
+    variance:
+
+        loss = Qty(N) x K x [ (1-Moist(N-1))xCr(N-1) - (1-Moist(N))xCr(N) ]
+
+    WHAT IT STOPS CHARGING, which is the point of it. The ordinary rule
+    compares two stages' contained chromium, so tonnage that never arrives at
+    the next stage is charged as metal lost. November drops 433.26 MT between
+    ROM and ROM Stack and 1,469.92 MT between ROM Stack and Mines Despatch,
+    and under the old rule the chromium in those 1,903 MT is a loss. Under
+    this rule it is not counted at all: only the change in grade and moisture
+    on what DID arrive is charged.
+
+    IT WILL OFTEN BE NEGATIVE, and that is correct rather than a fault to
+    clamp. Grade rises down November's ore chain -- 44.94, then 45.20, then
+    45.71 -- so the variance is a GAIN at both stages (-6.56 and -39.93 MT).
+    The sign is carried through to the contribution exactly as a gain always
+    has been.
+
+    AND THE LOSSES NO LONGER TELESCOPE. Under the ordinary rule the stage
+    losses sum to the whole chain's drop: 85.39 + 112.44 + 364.33 + 2.65 is
+    564.81, which is Block Model's net chromium less Plant Receipt's, to the
+    penny. Mixing the two rules breaks that -- November now sums to 41.55,
+    which equals nothing in particular. The Total column came off the screen
+    on 3 Dec 2026 so no reader meets the sum, but it is still in the response
+    and anyone adding the stages up should know it is no longer an identity.
+
+    THE NEXT STAGE'S BASELINE IS UNAFFECTED. A stage still hands on its OWN
+    net chromium, never the carried-in figure, so Plant Receipt is measured
+    against Mines Despatch's real 4,887.40 and keeps the loss it always had.
+    That is what the mine's own sheet does: its G column carries no new
+    formula and its Plant Receipt figure does not move.
     """
     rate = rate or {"available": False}
     stages: list[dict[str, Any]] = []
     prev_net: float | None = None
     prev_label: str | None = None
+    # The previous stage's QUALITY, carried beside its net chromium because a
+    # quality-variance stage needs the grade and moisture, not the total.
+    prev_cr: float | None = None
+    prev_moist: float | None = None
     counting = chain_from is None
 
     for key, label in stage_defs:
@@ -702,8 +754,18 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
         # out of stock, so its "loss" comes out NEGATIVE -- and that is stock
         # movement, not metal found. It stops being a stock artefact only when
         # ROM Stack and Closing Stock are sourced and the skip disappears.
-        loss = (None if excluded or prev_net is None or net is None
-                else prev_net - net)
+        if excluded or prev_net is None or net is None:
+            loss = None
+        elif key in quality_variance:
+            # The stage's own tonnage at the previous stage's quality. If that
+            # cannot be formed the loss stays blank rather than quietly
+            # reverting to the other rule -- two rules in one column, with
+            # nothing on the screen saying which produced the figure, is
+            # worse than an empty cell.
+            carried_in = _net_chromium(ore, prev_cr, prev_moist)
+            loss = None if carried_in is None else carried_in - net
+        else:
+            loss = prev_net - net
         loss_against = prev_label if loss is not None else None
 
         stages.append({
@@ -733,6 +795,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
         # a context stage never becomes one at all.
         if net is not None and not excluded:
             prev_net, prev_label = net, label
+            prev_cr, prev_moist = cr, moist
 
     # -- THE TOTAL COLUMN ----------------------------------------------------
     # Summary!J9 is =SUM(C9:I9) and J10 is =SUM(C10:I10): the losses only. The
@@ -796,7 +859,11 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
     ore_stages, ore_total = _build_chain(
         STAGES, BUILT,
         {**mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)},
-        rate=rate)
+        rate=rate,
+        # ORE ONLY. ROM Stack and Mines Despatch charge the quality variance;
+        # ROM and Plant Receipt keep the ordinary rule, and the COB chain
+        # below passes nothing and keeps it throughout (the mine, 4 Dec 2026).
+        quality_variance=ORE_QUALITY_VARIANCE)
     cob_stages, cob_total = _build_chain(
         COB_STAGES, COB_BUILT,
         {**mine, "rom_stack": stack.get("cob", {}),
