@@ -90,7 +90,7 @@ CUSTOMER_LABELS = {"BAL": "Balasore Plant", "JABAMOYEE": "Sukinda Plant"}
 # trips and mines despatch used WB-8 through 1-12 March, so neither test is
 # sufficient by itself. See despatch.MINES_HAULIER_SQL for the full measurement.
 from app.services.despatch import MINES_HAULIER_PARAMS, MINES_HAULIER_SQL
-from app.services.sap_source import one_row_per_truck, sap_session
+from app.services.sap_source import DESPATCHED, one_row_per_truck, sap_session
 
 #: One gate-in is one truck; a reversed-and-reposted delivery is two rows.
 #: See sap_source.one_row_per_truck for why, and for the 9%-of-tonnage
@@ -325,13 +325,14 @@ def _despatch_rows(db: Session, fd: date, td: date) -> list:
     # October from either database.
     sql = text(f"""
         SELECT
-            GATEINDATE                            AS dt,
+            GATEOUTDATE                           AS dt,
             SALESNO                               AS po,
             BATCH                                 AS batch,
             CUSTOMERNO                            AS customer,
             COALESCE({_WEIGHT}, 0)                AS wt
         FROM zsd_outbound_despatch
-        WHERE GATEINDATE BETWEEN :fd AND :td
+        WHERE GATEOUTDATE BETWEEN :fd AND :td
+          AND {DESPATCHED}
           AND CUSTOMERNO IN ({ph})
           AND {MINES_HAULIER_SQL}
           AND {_ONE_TRUCK}
@@ -361,7 +362,8 @@ def _excluded_rows(db: Session, fd: date, td: date) -> dict:
                COALESCE(SUM({_WEIGHT}), 0)                           AS wt,
                SUM(CASE WHEN {_BAGS} > 0 THEN 1 ELSE 0 END)          AS bagged
         FROM zsd_outbound_despatch
-        WHERE GATEINDATE BETWEEN :fd AND :td
+        WHERE GATEOUTDATE BETWEEN :fd AND :td
+          AND {DESPATCHED}
           AND CUSTOMERNO IN ({ph})
           AND NOT {MINES_HAULIER_SQL}
           AND {_ONE_TRUCK}

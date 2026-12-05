@@ -18,11 +18,17 @@
  * Despatch where the mine's own sheet says 3,604.46; the 323.94 difference was
  * that month's COB despatch sitting inside the ore chain.
  *
- * THE EMPTY COLUMNS ARE DELIBERATE. Each chain draws every stage it has,
- * greyed where there is no source yet, because the chain starting at the block
- * model IS the point of the table; dropping the columns until they have data
- * would quietly change what the screen is about, and the day they arrive nobody
- * would recognise it as the same table.
+ * THE TWO TABLES HAVE DIFFERENT ROWS, and that is the mine's doing, not a
+ * drift. Ore is a five-stage chain from the block model to the furnace, read
+ * across. COB is a two-column balance -- fed, and produced -- with a Cr2O3 net
+ * and two loss rows instead of a chromium net and one. Each follows its own
+ * sheet. See ORE_MEASURES and COB_MEASURES.
+ *
+ * THE EMPTY COLUMNS ARE DELIBERATE on the ore side. It draws every stage it
+ * has, greyed where there is no source yet, because the chain starting at the
+ * block model IS the point of that table; dropping the columns until they have
+ * data would quietly change what the screen is about, and the day they arrive
+ * nobody would recognise it as the same table.
  *
  * UoM NOTE. The source sheet labels Cr2O3 and Moisture "Mt". They are
  * percentages — Net Chromium only reproduces the sheet's own figures when they
@@ -38,57 +44,44 @@ import { useDateFilter } from "@/contexts/useDateFilter";
 import type { AmiraResponse, AmiraChain, AmiraStage } from "@/types";
 
 /**
- * WHETHER THE COB TABLE IS DRAWN -- now the READER'S choice, not a deploy's.
+ * WHETHER THE COB TABLE IS DRAWN -- the READER'S choice, not a deploy's.
  * Hidden 28 Nov 2026, shown again 2 Dec 2026, and from 3 Dec 2026 there is a
  * Hide button on the COB card itself. It was a build-time constant before, so
  * taking COB off the screen for a week meant shipping a code change and
- * shipping another one to bring it back. All seven columns are sourced.
+ * shipping another one to bring it back.
  *
  * REMEMBERED PER BROWSER, not per user and not on the server. It is a view
  * preference, so it has no business in the database; and it is read in an
  * effect rather than during render because this is a server-rendered page and
  * reading localStorage while rendering gives a hydration mismatch.
  *
- * WHAT A COB STACK IS, because the name misleads and it cost a round trip.
- * It is NOT the plant's concentrate. It is INCOMING material -- low-grade ore
- * off the pit, stacked, and fed to beneficiation later -- so it belongs
- * exactly where the mine's own layout puts it: third, between ROM and COB
- * Feed. An earlier reading of this file had it the other way round and
- * recommended moving the column after COB Production. That was wrong and the
- * mine said so. The column stays where it is.
+ * WHAT THE COB TABLE IS NOW (4 Dec 2026). Two columns, Feed and Production,
+ * matching the mine's own COB sheet. It ran as a seven-stage chain until that
+ * date -- Block Model, ROM, ROM Stack, COB Feed, COB Production, Mines
+ * Despatch, Plant Receipt -- and the three stages before the plant were the
+ * problem: the step out of ROM into the COB stream is a SPLIT, not a loss, so
+ * differencing ROM against ROM Stack booked ore that went to the Ore chain and
+ * was SOLD as metal the COB plant had lost. November 2026 read 4,995.68 Mt in
+ * that one cell, Rs 24.98 crore, with a -132.52 Mt "gain" on COB Feed partly
+ * cancelling it. Neither cell exists now.
  *
- * The stacks are typed COB on the stack itself (migration 140), never derived
- * from the assay: 4441 runs at 37.47% Cr2O3, which a grade rule bands as
- * low-grade ore, and the grade is not what makes it COB's -- its destination
- * is. November 2026's five are seeded: 0453, 4169, 4309, 4441 and 4535,
- * 1,611.750 MT at a weighted 37.37%.
- *
- * MOISTURE IS BORROWED FROM THE ROM SAMPLING, and the cell says so. The mine
- * supplied none for any of the five stacks, and it never does: an ore stack
- * line INHERITS moisture from the ROM parcel behind it -- all 46 lines with a
- * parcel carry one, all 19 without a parcel carry none -- and a COB stack has
- * no parcel by rule, so there is nothing to inherit from. Since a COB stack
- * is itself stacked ROM, the ROM sampled the day it was built is the same
- * material, and that is what the ROM Stack column stands on (2 Dec 2026, at
- * the mine's instruction). It is NOT written to the stack: the stack's own
- * moisture column stays null until somebody measures it.
- *
- * THERE IS NO TOTAL COLUMN ANY MORE (3 Dec 2026, at the mine's instruction),
- * and this chain is the clearest reason why one was a liability. November
- * stacked 1,611.75 MT and the plant fed 4,666 MT, because it was eating heaps
- * built in earlier months. That gap lands on COB Feed as a -132.71 Mt "gain",
- * which is stock drawdown and not metal found, and it very nearly offsets the
- * 123.12 Mt of real losses below it -- so the chain totals about -9.6 Mt and
- * LOOKS balanced while being nothing of the kind. It is the same artefact the
- * ore chain shows at Mines Despatch, and the same answer: an opening and
- * closing stock column, which the mine's workbook keeps as COB Op Stock and
- * COB Closing Stock. Until those exist the stage losses are the only honest
- * reading, which is now the only reading the screen offers.
+ * WHAT IS NO LONGER ON THIS SCREEN, so nobody concludes it stopped being
+ * measured: the concentrate's own Mines Despatch and Plant Receipt (November,
+ * 1,849.94 Mt at 36.54%, losing 23.26 then 5.53 Mt of chromium). The
+ * End-to-End Quality section still carries both. The COB stack tonnage is
+ * still in minehub and still read by the service; it simply has no column
+ * here any more.
  */
 const COB_HIDDEN_KEY = "amira.cobChainHidden";
 
-/** The six measures, in the sheet's order, with how each one is written. */
-const MEASURES = [
+/** THE TWO TABLES DO NOT SHARE A ROW SET, and since 4 Dec 2026 they do not
+ *  pretend to. One list drove both until the mine replaced the COB chain with
+ *  the two-column balance its own COB sheet keeps, which carries a Cr2O3 net
+ *  and TWO loss rows where ore carries a chromium net and one.
+ *
+ *  Each list is its own sheet's order, so a row is where its reader expects
+ *  it rather than where the other product's reader expects it. */
+const ORE_MEASURES = [
   { key: "ore_qty",           label: "Ore Quantity",       uom: "Mt",        dp: 2 },
   { key: "cr2o3",             label: "Cr2O3",              uom: "%",         dp: 2 },
   { key: "moisture",          label: "Moisture",           uom: "%",         dp: 2 },
@@ -97,7 +90,30 @@ const MEASURES = [
   { key: "contribution_loss", label: "Contribution Loss",  uom: "Rs. Lacs",  dp: 2 },
 ] as const;
 
-type MeasureKey = (typeof MEASURES)[number]["key"];
+/** The mine's COB sheet, transposed: one feed and its two outputs.
+ *
+ *  THE SAME SIX ROWS AS ORE, and only the first label differs — "Quantity",
+ *  not "Ore Quantity", because tailings is residue rather than ore. Net
+ *  Chromium Qty is the ore table's figure by the ore table's formula, the
+ *  104/152 included (the mine, 5 Dec 2026).
+ *
+ *  A SEVENTH ROW, Chrome Loss, was built and removed on 5 Dec 2026. The
+ *  mine's sheet carries it as "Production Cr Net minus Feed Cr Net" — the
+ *  same gap in the opposite order — and once Cr Net was settled as contained
+ *  chromium it was Chromium Loss negated: two identical rows under different
+ *  names, which the mine said was causing confusion on the screen. */
+const COB_MEASURES = [
+  { key: "ore_qty",           label: "Quantity",           uom: "Mt",        dp: 2 },
+  { key: "cr2o3",             label: "Cr2O3",              uom: "%",         dp: 2 },
+  { key: "moisture",          label: "Moisture",           uom: "%",         dp: 2 },
+  { key: "net_chromium",      label: "Net Chromium Qty",   uom: "Mt",        dp: 2 },
+  { key: "chromium_loss",     label: "Chromium Loss",      uom: "Mt",        dp: 2 },
+  { key: "contribution_loss", label: "Contribution Loss",  uom: "Rs. Lacs",  dp: 2 },
+] as const;
+
+type MeasureKey =
+  | (typeof ORE_MEASURES)[number]["key"]
+  | (typeof COB_MEASURES)[number]["key"];
 
 /** A number, or an em dash where there is nothing to show.
  *
@@ -113,7 +129,7 @@ function Cell({ v, dp, loss }: { v: number | null; dp: number; loss?: boolean })
     const gain = v < 0;
     return (
       <span className={`font-mono font-semibold ${gain ? "text-success" : "text-[#c62828]"}`}>
-        {gain ? `(${formatIndian(Math.abs(v), dp)})` : formatIndian(v, dp)}
+        {v < 0 ? `(${formatIndian(Math.abs(v), dp)})` : formatIndian(v, dp)}
       </span>
     );
   }
@@ -138,6 +154,7 @@ function ChainCard({
 }) {
   const stages = chain.stages ?? [];
   const live = stages.filter((s) => s.available).length;
+  const measures = chain.key === "cob" ? COB_MEASURES : ORE_MEASURES;
 
   /* No heading is dressed any more. Mines Closing Stock and Production +
      Closing Stock carried an "as on" date until 28 Nov 2026, when the mine
@@ -240,8 +257,9 @@ function ChainCard({
                 </td>
               </tr>
             ) : (
-              MEASURES.map((m) => {
-                const isLoss = m.key === "chromium_loss" || m.key === "contribution_loss";
+              measures.map((m) => {
+                const isLoss = m.key === "chromium_loss"
+                            || m.key === "contribution_loss";
                 return (
                   <tr key={m.key} className="hover:bg-bg-section/40 transition-colors">
                     <td className="sticky left-0 z-10 bg-white px-3 py-2.5 font-condensed
@@ -267,7 +285,7 @@ function ChainCard({
                                         : s.context ? "bg-bg-section/15" : ""}`}
                       >
                         <Cell
-                          v={s[m.key as MeasureKey] as number | null}
+                          v={(s[m.key as MeasureKey] ?? null) as number | null}
                           dp={m.dp}
                           loss={isLoss}
                         />

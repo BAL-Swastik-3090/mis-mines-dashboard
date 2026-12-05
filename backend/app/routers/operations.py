@@ -1106,8 +1106,7 @@ def resolve_exception(ops_exception_id: int, request: Request, body: dict = Body
 # ── reconciliation ───────────────────────────────────────────────────────────
 @router.get("/reconcile")
 def reconcile(day: str | None = Query(None), plant_id: int | None = Query(None),
-              db: Session = Depends(get_minehub_db),
-              corp: Session = Depends(get_db)) -> dict:
+              db: Session = Depends(get_minehub_db)) -> dict:
     """Plan against deployment against what the machines actually did.
 
     The chain is only worth having if the end of it can be checked against the
@@ -1177,7 +1176,9 @@ def reconcile(day: str | None = Query(None), plant_id: int | None = Query(None),
     """), {"on": on}).mappings():
         holds.setdefault(row["asset_id"], []).append(dict(row))
 
-    seen = telematics.readings_for(corp, on)
+    # minehub, not the shared MySQL: the Technoton feed moved on 17 November
+    # 2026 and the MySQL copy has been frozen at that date ever since.
+    seen = telematics.readings_for(db, on)
     mapping = telematics.identity_map(db)
     by_asset = {asset_id: seen[name] for name, asset_id in mapping.items() if name in seen}
 
@@ -1220,11 +1221,10 @@ def reconcile(day: str | None = Query(None), plant_id: int | None = Query(None),
                     "detail": f"Deployment says {deployed_hours:.1f} h, telematics "
                               f"{reading['engine_hours']:.1f} h.",
                 })
-        if reading and reading["readings"] > 1:
-            findings.append({
-                "kind": "MULTIPLE_READINGS", "severity": "LOW",
-                "detail": f"{reading['readings']} readings today; the latest is shown.",
-            })
+        # MULTIPLE_READINGS used to go here. It warned that a machine-day had
+        # several disagreeing rows and the latest was being shown. That was a
+        # property of the old MySQL copy; minehub's daily table has one settled
+        # row per machine-day, so the finding could never fire again.
         if reading and reading["engine_hours"] > 0 and reading["idle_hours"] > reading["engine_hours"] * 0.6:
             findings.append({
                 "kind": "MOSTLY_IDLING", "severity": "LOW",

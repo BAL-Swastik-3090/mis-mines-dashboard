@@ -380,6 +380,12 @@ export default function DataHealthSection() {
             {integrity.map((c: DataHealthIntegrity) => {
               const t = TONE[c.status];
               const Icon = t.icon;
+              // Two findings carry items and they are not the same thing.
+              // One names a TRUCK the feed should not be counting; this one
+              // names a STACK the feed is missing a truck from, so it is
+              // counted rather than identified — the gate-in it
+              // should have had is precisely what does not exist.
+              const byStack = c.key === "despatch_missing_gate_rows";
               return (
                 <li key={c.key} className={`px-4 py-3 ${t.row}`}>
                   <div className="flex items-start gap-2">
@@ -414,48 +420,99 @@ export default function DataHealthSection() {
                                             border-collapse">
                             <thead>
                               <tr className="text-txt-light">
+                                {/* The date is the GATE-OUT, which is the
+                                    despatch; the column beside it is the
+                                    gate-in NUMBER, which identifies the
+                                    truck. Two different things. */}
                                 <th className="text-left pr-4 pb-1 font-semibold">
-                                  Gate-in date
+                                  Despatch date
                                 </th>
-                                <th className="text-left pr-4 pb-1 font-semibold">
-                                  Gate-in
-                                </th>
-                                <th className="text-left pr-4 pb-1 font-semibold">
-                                  Vehicle
-                                </th>
-                                <th className="text-left pr-4 pb-1 font-semibold">
-                                  Delivery
-                                </th>
-                                <th className="text-right pr-4 pb-1 font-semibold">
-                                  MT
-                                </th>
-                                <th className="text-left pb-1 font-semibold">
-                                  Stack
-                                </th>
+                                {byStack ? (
+                                  <>
+                                    <th className="text-left pr-4 pb-1 font-semibold">
+                                      Stack
+                                    </th>
+                                    <th className="text-right pr-4 pb-1 font-semibold">
+                                      Lab lots
+                                    </th>
+                                    <th className="text-right pr-4 pb-1 font-semibold">
+                                      Gate trips
+                                    </th>
+                                    <th className="text-right pr-4 pb-1 font-semibold">
+                                      Missing
+                                    </th>
+                                    <th className="text-right pb-1 font-semibold">
+                                      MT
+                                    </th>
+                                  </>
+                                ) : (
+                                  <>
+                                    <th className="text-left pr-4 pb-1 font-semibold">
+                                      Gate-in no.
+                                    </th>
+                                    <th className="text-left pr-4 pb-1 font-semibold">
+                                      Vehicle
+                                    </th>
+                                    <th className="text-left pr-4 pb-1 font-semibold">
+                                      Delivery
+                                    </th>
+                                    <th className="text-right pr-4 pb-1 font-semibold">
+                                      MT
+                                    </th>
+                                    <th className="text-left pb-1 font-semibold">
+                                      Stack
+                                    </th>
+                                  </>
+                                )}
                               </tr>
                             </thead>
                             <tbody className="text-txt-muted">
                               {c.items.map((it) => (
-                                <tr key={`${it.gate_in}-${it.delivery_no}`}>
+                                <tr key={byStack
+                                           ? `${it.batch}`
+                                           : `${it.gate_in}-${it.delivery_no}`}>
                                   <td className="pr-4 py-0.5 whitespace-nowrap">
                                     {fmt(it.date)}
                                   </td>
                                   <td className="pr-4 py-0.5 whitespace-nowrap">
-                                    {it.gate_in}
+                                    {byStack ? (it.batch ?? "—") : it.gate_in}
                                   </td>
-                                  <td className="pr-4 py-0.5 whitespace-nowrap">
-                                    {it.vehicle}
-                                  </td>
-                                  <td className="pr-4 py-0.5 whitespace-nowrap">
-                                    {it.delivery_no}
-                                  </td>
-                                  <td className="pr-4 py-0.5 text-right
-                                                 whitespace-nowrap">
-                                    {it.tonnage.toFixed(3)}
-                                  </td>
-                                  <td className="py-0.5 whitespace-nowrap">
-                                    {it.batch ?? "—"}
-                                  </td>
+                                  {byStack ? (
+                                    <>
+                                      <td className="pr-4 py-0.5 text-right
+                                                     whitespace-nowrap">
+                                        {it.lab_lots}
+                                      </td>
+                                      <td className="pr-4 py-0.5 text-right
+                                                     whitespace-nowrap">
+                                        {it.gate_trips}
+                                      </td>
+                                      <td className="pr-4 py-0.5 text-right
+                                                     whitespace-nowrap font-bold">
+                                        {it.missing_loads}
+                                      </td>
+                                      <td className="py-0.5 text-right
+                                                     whitespace-nowrap">
+                                        {it.tonnage.toFixed(3)}
+                                      </td>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <td className="pr-4 py-0.5 whitespace-nowrap">
+                                        {it.vehicle}
+                                      </td>
+                                      <td className="pr-4 py-0.5 whitespace-nowrap">
+                                        {it.delivery_no}
+                                      </td>
+                                      <td className="pr-4 py-0.5 text-right
+                                                     whitespace-nowrap">
+                                        {it.tonnage.toFixed(3)}
+                                      </td>
+                                      <td className="py-0.5 whitespace-nowrap">
+                                        {it.batch ?? "—"}
+                                      </td>
+                                    </>
+                                  )}
                                 </tr>
                               ))}
                             </tbody>

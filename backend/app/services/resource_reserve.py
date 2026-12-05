@@ -297,7 +297,36 @@ def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
     # started the day after the declaration came out 525 MG and 336 LG light,
     # which is 1 August's production — a whole day of ore quietly left in the
     # ground. Off by one here is never visible in the total; it just reads low.
-    frm = base_date
+    #
+    # THE OPENING ROW IS THE MONTH'S OPENING, not the survey's.
+    #
+    # The mine reads this table the way it reads every other one on the page:
+    # this month against this month. A survey is filed a few times a year, so
+    # anchoring the opening row to the survey meant that on 5 December the
+    # screen still opened at 1 November and reported 34 days of depletion as a
+    # single figure — November's production buried inside what reads as the
+    # December movement. The closing figure was right; the two rows either side
+    # of it described a period nobody was asking about.
+    #
+    # So the opening is rolled forward to the first of the month being viewed,
+    # by depleting the survey up to the end of the previous month. It is the
+    # same subtraction the closing row already does, stopped a month earlier —
+    # NOT a second source and not a stored figure, so a corrected survey or a
+    # late SAP posting still flows through to every month after it.
+    #
+    #   survey 01-11 ---- carried ---> opening 01-12 ---- depletion ---> as_on
+    #
+    # Within the survey's own month the two dates coincide and nothing changes:
+    # viewing any day of November still opens at the 1 November declaration.
+    # A survey filed mid-month wins over the month start, because a figure
+    # somebody has just surveyed beats one derived from an older one.
+    month_start = as_on.replace(day=1)
+    open_date: date = max(base_date, month_start)
+    rolled = open_date > base_date
+    carried = (depletion(db, base_date, open_date - timedelta(days=1))
+               if rolled else None)
+
+    frm = open_date
     to = as_on - timedelta(days=1)
     used = depletion(db, frm, to)
 
@@ -307,11 +336,17 @@ def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
         if d is None:
             continue
         out = used["grades"][g]["total"]
+        # The assay is held fixed as a band depletes (see the module
+        # docstring), so the carry-forward moves tonnage only.
+        open_t = d["tonnage"] - (carried["grades"][g]["total"] if carried else 0.0)
         opening.append({"grade": g, "label": LABELS[g],
-                        "tonnage": d["tonnage"], "cr2o3": d["cr2o3"]})
+                        "tonnage": open_t, "cr2o3": d["cr2o3"],
+                        "declared_tonnage": d["tonnage"],
+                        "carried": (carried["grades"][g]["total"]
+                                    if carried else 0.0)})
         closing.append({
             "grade": g, "label": LABELS[g],
-            "tonnage": d["tonnage"] - out,
+            "tonnage": open_t - out,
             # Held fixed by instruction — see the module docstring.
             "cr2o3": d["cr2o3"],
             "depleted": out,
@@ -328,6 +363,19 @@ def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
         "as_on": as_on.isoformat(),
         "filed": True,
         "declared_on": base_date.isoformat(),
+        # The date the opening row is stated at, and whether it had to be
+        # derived. The survey date stays beside it so the screen can say where
+        # a rolled-forward figure came from rather than present it as filed.
+        "opening_on": open_date.isoformat(),
+        "rolled_forward": rolled,
+        "carried": {
+            "from": base_date.isoformat(),
+            "to": (open_date - timedelta(days=1)).isoformat(),
+            "days": carried["days"],
+            "est_days": carried["est_days"],
+            "grades": carried["grades"],
+            "total": sum(v["total"] for v in carried["grades"].values()),
+        } if carried else None,
         "opening": opening,
         "closing": closing,
         "depletion": {

@@ -49,7 +49,8 @@ from typing import Any, Iterable
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
-from app.services.sap_source import (is_postgres as _is_postgres,
+from app.services.sap_source import (DESPATCHED,
+                                     is_postgres as _is_postgres,
                                      one_row_per_truck, sap_one, sap_rows)
 
 #: A reversed-and-reposted delivery is two gate rows for one truck. It
@@ -173,9 +174,9 @@ def _despatches(db: Session, customer: str, frm: date, to: date,
     """
     if batches is not None and not batches:
         return []
-    clause = ("AND BATCH IN :batches AND GATEINDATE BETWEEN :frm AND :to"
+    clause = ("AND BATCH IN :batches AND GATEOUTDATE BETWEEN :frm AND :to"
               if batches is not None
-              else "AND GATEINDATE BETWEEN :frm AND :to")
+              else "AND GATEOUTDATE BETWEEN :frm AND :to")
     if batches is not None:
         # Widen, don't remove, the window. A stack is despatched over days, not
         # months, so a pad covers the whole of one — while keeping the scan off
@@ -191,16 +192,17 @@ def _despatches(db: Session, customer: str, frm: date, to: date,
     # going through sap_rows().
     _re = "~" if _is_postgres(db) else "REGEXP"
     sql = text(f"""
-        SELECT BATCH AS batch, GATEINDATE AS d, COUNT(*) AS trips,
+        SELECT BATCH AS batch, GATEOUTDATE AS d, COUNT(*) AS trips,
                SUM(CAST(NULLIF(TRIM(NETWEIGHT),'') AS DECIMAL(14,3))) AS qty
           FROM zsd_outbound_despatch
          WHERE CUSTOMERNO = :cust
            AND BATCH IS NOT NULL AND BATCH <> ''
            AND BATCH {_re} '{STACK_SHAPE}'
            AND {_ONE_TRUCK}
+           AND {DESPATCHED}
            {clause}
-         GROUP BY BATCH, GATEINDATE
-         ORDER BY GATEINDATE, BATCH
+         GROUP BY BATCH, GATEOUTDATE
+         ORDER BY GATEOUTDATE, BATCH
     """)
     params: dict[str, Any] = {"cust": customer}
     if batches is not None:

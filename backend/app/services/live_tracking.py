@@ -81,9 +81,31 @@ def _clean_name(vehicle_desc: str) -> str:
     return name
 
 
-# Latest record per vehicle for today — using MAX(row_id) to get most recent sync
+# The latest reading each machine has sent today, from the MINUTE feed.
+#
+# WHY THE MINUTE TABLE AND NOT THE DAILY ONE. This screen answers "what is it
+# doing right now". The settled daily row is written once the day is over, so
+# it cannot. The minute table carries a row per machine per minute and
+# DISTINCT ON takes the newest of them — which also means `last_seen` is a real
+# time of day rather than the one stamp a day the old query could offer.
+#
+# TWO BUGS DIED HERE, BOTH PREDATING THE MOVE TO MINEHUB:
+#
+#   `WHERE report_date = CURDATE()` matched NOTHING, ever. report_date is a
+#   DATETIME stamped 23:45:59; CURDATE() is a DATE, which MySQL promotes to
+#   midnight before comparing. 23:45:59 never equals 00:00:00, so this screen
+#   returned an empty fleet every day from the day it was written. Measured
+#   against the live MySQL table on 3 December 2026: 0 rows matched, where
+#   DATE(report_date) matched 28.
+#
+#   MAX(row_id) picked the highest insert id rather than the latest reading.
+#   Those are the same thing only while rows arrive in order. trip_date DESC
+#   asks the question that was meant.
+#
+# The half-open range on report_date is what keeps the index usable — a
+# cast or a function on the column would not.
 _QUERY = """
-SELECT
+SELECT DISTINCT ON (v.vehicle_desc)
     v.vehicle_desc,
     v.engine_hours,
     v.avg_speed,
@@ -97,24 +119,25 @@ SELECT
     v.total_drains,
     v.filled,
     v.drained,
-    v.tripDate
+    v.trip_date
 FROM {table} v
-INNER JOIN (
-    SELECT vehicle_desc, MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE report_date = CURDATE()
-    GROUP BY vehicle_desc
-) latest ON v.vehicle_desc = latest.vehicle_desc AND v.row_id = latest.latest_id
-ORDER BY v.vehicle_desc
+WHERE v.report_date >= CURRENT_DATE
+  AND v.report_date <  CURRENT_DATE + 1
+ORDER BY v.vehicle_desc, v.trip_date DESC
 """
 
 
 def get_live_tracking(db: Session) -> dict:
+    """The fleet as the boxes on it last reported.
+
+    Takes the minehub session. The Technoton feed moved there on 17 November
+    2026 and the MySQL copy froze at that date.
+    """
     vehicles = []
 
     for table, source in [
-        ("mines_technoton_man_utilization", "man"),
-        ("mines_technoton_rest_equipment_utilization", "equipment"),
+        ("minehub.technoton_man_utilization", "man"),
+        ("minehub.technoton_rest_equipment_utilization", "equipment"),
     ]:
         rows = db.execute(text(_QUERY.format(table=table))).fetchall()
         for row in rows:

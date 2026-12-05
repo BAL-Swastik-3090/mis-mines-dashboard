@@ -60,6 +60,7 @@ async def _daily_insights_digest():
     8 AM review sees an instant result instead of a 25-second LLM wait.
     """
     from app.database import SessionLocal
+    from app.minehub_db import SessionLocal as MinehubSession
     from app.services.insights import generate_insights
 
     while True:
@@ -77,9 +78,12 @@ async def _daily_insights_digest():
             # Context manager rather than try/finally: the previous form assigned
             # db inside the try, so a failure in SessionLocal() left db undefined
             # and the cleanup raised NameError instead of releasing anything.
-            with SessionLocal() as db:
+            # Two sessions since 3 December 2026: most of the prompt is built
+            # from the shared MySQL, the excavator sensor count from minehub.
+            # Both in the same `with`, so neither leaks if the other raises.
+            with SessionLocal() as db, MinehubSession() as mh:
                 result = await generate_insights(
-                    db,
+                    db, mh,
                     today.replace(day=1),
                     today,
                     use_cache=False,  # always regenerate at 7 AM

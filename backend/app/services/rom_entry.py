@@ -62,6 +62,19 @@ FE_IN_FEO = 0.7773
 
 SHIFTS = ("A", "B", "C")
 
+# WHERE THE PARCEL WENT, in the mine's own two words (4 Dec 2026). FINES is
+# ore and is the default; COB is the diversion to the beneficiation plant,
+# decided when the lab comes back low and the material is never despatched as
+# ore at all.
+#
+# NOT the HG/MG/LG/COB of mines_rom_stack.material_type, and the overlap on
+# the word COB is the trap. That one bands a STACK -- a grade class plus a
+# product. This one routes a PARCEL. A FINES parcel becomes an HG, MG or LG
+# stack according to what it assays; the two axes cross rather than substitute.
+# See migration 145.
+DESTINATIONS = ("FINES", "COB")
+DEFAULT_DESTINATION = "FINES"
+
 # What a production save is allowed to write. The block columns are not here,
 # and that is the enforcement, not a comment about intent.
 # moisture_source is in here because it is AUDITED, not because the form
@@ -69,8 +82,14 @@ SHIFTS = ("A", "B", "C")
 # from, and a seeded 'SAP ROM1 DAY' figure that the mine later overtypes has
 # to become 'MEASURED' in the same breath. That flip is a provenance change
 # and belongs in the log beside the figure that caused it.
+#
+# destination is in here because it is the one field a person changes DAYS
+# after the row was filed -- the assay comes back low and the parcel is
+# re-routed -- so the log is the only record of when ore stopped being ore,
+# and AMIRA's Ore chain moves underneath a figure somebody already read.
 ROM_FIELDS = ("shift", "location_id", "trips", "qty_mt",
-              "moisture_pct", "moisture_source", "cr2o3_pct", "feo_pct")
+              "moisture_pct", "moisture_source", "cr2o3_pct", "feo_pct",
+              "destination")
 BLOCK_FIELDS = ("block_mrl", "block_cr2o3_pct")
 
 
@@ -109,7 +128,7 @@ _SELECT = """
     SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
            l.is_active AS location_active,
            e.trips, e.qty_mt, e.moisture_pct, e.moisture_source,
-           e.cr2o3_pct, e.feo_pct,
+           e.cr2o3_pct, e.feo_pct, e.destination,
            e.block_mrl, e.block_cr2o3_pct,
            e.block_entry_id, e.block_entry_date,
            e.rom_entry_id, e.rom_entry_date, e.updated_at, e.updated_by

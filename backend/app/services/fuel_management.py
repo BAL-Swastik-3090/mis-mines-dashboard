@@ -9,7 +9,39 @@ from app.services.live_tracking import (
     _clean_name,
 )
 
-# Latest record per vehicle for a specific date using MAX(row_id)
+# ── Where the Technoton feed lives ───────────────────────────────────────────
+# It moved from MySQL to Postgres `minehub` on 17 November 2026: a scheduled job
+# had written ONE summary row per vehicle per day into MySQL every morning at
+# 05:30 until 11 Nov, somebody caught it up by hand at 11:16 on 17 Nov, and it
+# was never run again. The MySQL copy has been frozen at 17 Nov ever since while
+# the screen went on calling it live.
+#
+# minehub carries the feed twice:
+#   *_daily  one row per vehicle per day, keyed UNIQUE on (report_date,
+#            vehicle_desc) -- the same figures the MySQL row held, Technoton's
+#            own settled daily report.
+#   bare     one row per vehicle per MINUTE, the running state through the day.
+#
+# Everything day-shaped reads the daily tables, which is why the MAX(row_id)
+# self-join every query used to carry is gone: that join existed to pick one row
+# out of many, and the daily table's unique key already guarantees one. Only the
+# intraday chart reads the minute tables, and it finally has something to draw.
+_DAILY_TABLES = [
+    "minehub.technoton_man_utilization_daily",
+    "minehub.technoton_rest_equipment_utilization_daily",
+]
+
+_MINUTE_TABLES = [
+    "minehub.technoton_man_utilization",
+    "minehub.technoton_rest_equipment_utilization",
+]
+
+# `engine_hours` and `parkings` are text, 'H:MM:SS'. MySQL read them with
+# TIME_TO_SEC(); Postgres needs an interval cast, and NULLIF guards the empty
+# string, which '' ::interval would raise on.
+_HOURS = "EXTRACT(EPOCH FROM NULLIF({col}, '')::interval) / 3600.0"
+
+# One row per vehicle for a specific date.
 _VEHICLES_QUERY = """
 SELECT
     v.vehicle_desc,
@@ -22,85 +54,62 @@ SELECT
     v.total_drains,
     v.filled,
     v.drained,
-    v.tripDate
+    v.trip_date
 FROM {table} v
-INNER JOIN (
-    SELECT vehicle_desc, MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE report_date >= :day_start AND report_date < :day_next
-    GROUP BY vehicle_desc
-) latest ON v.vehicle_desc = latest.vehicle_desc AND v.row_id = latest.latest_id
+WHERE v.report_date >= :day_start AND v.report_date < :day_next
 ORDER BY v.vehicle_desc
 """
 
 # End-of-day cumulative consumption per vehicle per day, grouped by calendar day
 _TREND_QUERY = """
 SELECT
-    DATE(v.report_date)            AS report_day,
+    v.report_date::date            AS report_day,
     SUM(v.fuel_consumed)           AS total_consumed_l,
     COUNT(DISTINCT v.vehicle_desc) AS vehicle_count
 FROM {table} v
-INNER JOIN (
-    SELECT vehicle_desc, MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE report_date >= :range_start AND report_date < :range_next
-    GROUP BY vehicle_desc, DATE(report_date)
-) rd ON v.vehicle_desc = rd.vehicle_desc AND v.row_id = rd.latest_id
-GROUP BY DATE(v.report_date)
+WHERE v.report_date >= :range_start AND v.report_date < :range_next
+GROUP BY v.report_date::date
 """
 
 
-_TELEMATICS_TABLES = [
-    "mines_technoton_man_utilization",
-    "mines_technoton_rest_equipment_utilization",
-]
+_TELEMATICS_TABLES = _DAILY_TABLES
 
 # ── Fuel Summary (historical, date-range driven) ──────────────────────────────
-# Both queries below reduce to the end-of-day row per vehicle per day
-# (MAX(row_id)) before aggregating, mirroring _TREND_QUERY. Technoton values are
-# cumulative within a day, so summing raw rows would multiply-count.
+# Both queries below aggregate the daily tables, which already hold exactly one
+# row per vehicle per day. Technoton's figures are cumulative WITHIN a day, so
+# summing the minute tables here would multiply-count by 1440.
 
 # Day-wise fleet totals across the range
 _SUMMARY_DAILY_QUERY = """
 SELECT
-    DATE(v.report_date)                       AS report_day,
-    SUM(v.fuel_consumed)                      AS consumed_l,
-    SUM(v.filled)                             AS filled_l,
-    SUM(v.drained)                            AS drained_l,
-    SUM(v.total_drains)                       AS drain_events,
-    SUM(v.total_fillings)                     AS fill_events,
-    SUM(v.distance)                           AS distance_km,
-    SUM(TIME_TO_SEC(v.engine_hours) / 3600.0) AS engine_hours,
-    COUNT(DISTINCT v.vehicle_desc)            AS vehicles_reporting
+    v.report_date::date             AS report_day,
+    SUM(v.fuel_consumed)            AS consumed_l,
+    SUM(v.filled)                   AS filled_l,
+    SUM(v.drained)                  AS drained_l,
+    SUM(v.total_drains)             AS drain_events,
+    SUM(v.total_fillings)           AS fill_events,
+    SUM(v.distance)                 AS distance_km,
+    SUM({engine_hours})             AS engine_hours,
+    COUNT(DISTINCT v.vehicle_desc)  AS vehicles_reporting
 FROM {table} v
-INNER JOIN (
-    SELECT vehicle_desc, MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE report_date >= :range_start AND report_date < :range_next
-    GROUP BY vehicle_desc, DATE(report_date)
-) rd ON v.vehicle_desc = rd.vehicle_desc AND v.row_id = rd.latest_id
-GROUP BY DATE(v.report_date)
+WHERE v.report_date >= :range_start AND v.report_date < :range_next
+GROUP BY v.report_date::date
 """
 
 # Per-vehicle totals across the whole range
 _SUMMARY_VEHICLE_QUERY = """
 SELECT
-    v.vehicle_desc                            AS vehicle_desc,
-    SUM(v.fuel_consumed)                      AS consumed_l,
-    SUM(v.filled)                             AS filled_l,
-    SUM(v.drained)                            AS drained_l,
-    SUM(v.total_drains)                       AS drain_events,
-    SUM(v.total_fillings)                     AS fill_events,
-    SUM(v.distance)                           AS distance_km,
-    SUM(TIME_TO_SEC(v.engine_hours) / 3600.0) AS engine_hours,
-    COUNT(DISTINCT DATE(v.report_date))       AS days_reported
+    v.vehicle_desc                      AS vehicle_desc,
+    SUM(v.fuel_consumed)                AS consumed_l,
+    SUM(v.filled)                       AS filled_l,
+    SUM(v.drained)                      AS drained_l,
+    SUM(v.total_drains)                 AS drain_events,
+    SUM(v.total_fillings)               AS fill_events,
+    SUM(v.distance)                     AS distance_km,
+    SUM({engine_hours})                 AS engine_hours,
+    COUNT(DISTINCT v.report_date::date) AS days_reported
 FROM {table} v
-INNER JOIN (
-    SELECT vehicle_desc, MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE report_date >= :range_start AND report_date < :range_next
-    GROUP BY vehicle_desc, DATE(report_date)
-) rd ON v.vehicle_desc = rd.vehicle_desc AND v.row_id = rd.latest_id
+WHERE v.report_date >= :range_start AND v.report_date < :range_next
 GROUP BY v.vehicle_desc
 """
 
@@ -178,8 +187,8 @@ def _fetch_vehicles(db: Session, target_date: date) -> list:
     day_start, day_next = _day_bounds(target_date)
     vehicles = []
     for table, source in [
-        ("mines_technoton_man_utilization", "man"),
-        ("mines_technoton_rest_equipment_utilization", "equipment"),
+        (_DAILY_TABLES[0], "man"),
+        (_DAILY_TABLES[1], "equipment"),
     ]:
         rows = db.execute(
             text(_VEHICLES_QUERY.format(table=table)),
@@ -279,10 +288,7 @@ def _fetch_trend(db: Session, start_date: date, end_date: date) -> list:
     range_next  = (end_date + timedelta(days=1)).isoformat()
     combined: dict = {}
 
-    for table in [
-        "mines_technoton_man_utilization",
-        "mines_technoton_rest_equipment_utilization",
-    ]:
+    for table in _DAILY_TABLES:
         rows = db.execute(
             text(_TREND_QUERY.format(table=table)),
             {"range_start": range_start, "range_next": range_next},
@@ -323,14 +329,8 @@ SELECT
     v.total_fillings,
     v.total_drains
 FROM {table} v
-INNER JOIN (
-    SELECT MAX(row_id) AS latest_id
-    FROM {table}
-    WHERE vehicle_desc = :vehicle_desc
-      AND report_date >= :range_start AND report_date < :range_next
-    GROUP BY DATE(report_date)
-) latest ON v.row_id = latest.latest_id
 WHERE v.vehicle_desc = :vehicle_desc
+  AND v.report_date >= :range_start AND v.report_date < :range_next
 ORDER BY v.report_date
 """
 
@@ -343,10 +343,7 @@ def get_vehicle_history(db: Session, vehicle_desc: str, days: int = 7) -> dict |
     history: dict = {}
     found_table: str | None = None
 
-    for table in [
-        "mines_technoton_man_utilization",
-        "mines_technoton_rest_equipment_utilization",
-    ]:
+    for table in _DAILY_TABLES:
         rows = db.execute(
             text(_VEHICLE_HISTORY_QUERY.format(table=table)),
             {
@@ -400,9 +397,16 @@ def get_vehicle_history(db: Session, vehicle_desc: str, days: int = 7) -> dict |
     }
 
 
+# The one query that reads the MINUTE tables rather than the daily ones.
+#
+# On MySQL this returned a single row -- that table held one row per day -- so
+# the "intraday" chart has been drawing one point since it was built. minehub
+# holds 1440 rows a day, which is the whole point, but shipping all of them
+# makes a needlessly large response for a line chart a few hundred pixels wide.
+# Every 5th minute is 288 points, finer than the chart can resolve.
 _VEHICLE_INTRADAY_QUERY = """
 SELECT
-    v.tripDate,
+    v.trip_date,
     v.fuel_consumed,
     v.lph,
     v.final_fuel_level,
@@ -410,7 +414,8 @@ SELECT
 FROM {table} v
 WHERE v.vehicle_desc = :vehicle_desc
   AND v.report_date >= :day_start AND v.report_date < :day_next
-ORDER BY v.tripDate ASC
+  AND EXTRACT(MINUTE FROM v.trip_date)::int % 5 = 0
+ORDER BY v.trip_date ASC
 """
 
 
@@ -422,10 +427,7 @@ def get_vehicle_intraday(db: Session, vehicle_desc: str) -> dict | None:
     rows_found = []
     source_table = None
 
-    for table in [
-        "mines_technoton_man_utilization",
-        "mines_technoton_rest_equipment_utilization",
-    ]:
+    for table in _MINUTE_TABLES:
         rows = db.execute(
             text(_VEHICLE_INTRADAY_QUERY.format(table=table)),
             {"vehicle_desc": vehicle_desc, "day_start": day_start, "day_next": day_next},
@@ -442,7 +444,7 @@ def get_vehicle_intraday(db: Session, vehicle_desc: str) -> dict | None:
     readings = []
     for row in rows_found:
         trip_date, fuel_consumed, lph, final_fuel_level, engine_hours = row
-        # Extract HH:MM from tripDate (datetime or string)
+        # Extract HH:MM from trip_date (datetime or string)
         if hasattr(trip_date, "strftime"):
             time_str = trip_date.strftime("%H:%M")
         elif trip_date and "T" in str(trip_date):
@@ -549,7 +551,8 @@ def get_fuel_summary(db: Session, from_date: date, to_date: date) -> dict:
     # ── Day-wise, merged across both tables ───────────────────────────────
     daily_map: dict = {}
     for table in _TELEMATICS_TABLES:
-        for r in db.execute(text(_SUMMARY_DAILY_QUERY.format(table=table)), params).fetchall():
+        for r in db.execute(text(_SUMMARY_DAILY_QUERY.format(
+            table=table, engine_hours=_HOURS.format(col='v.engine_hours'))), params).fetchall():
             d = _as_date(r.report_day)
             if d is None:
                 continue
@@ -585,10 +588,11 @@ def get_fuel_summary(db: Session, from_date: date, to_date: date) -> dict:
     # ── Per-vehicle over the whole range ──────────────────────────────────
     vehicles = []
     for table, source in [
-        ("mines_technoton_man_utilization", "man"),
-        ("mines_technoton_rest_equipment_utilization", "equipment"),
+        (_DAILY_TABLES[0], "man"),
+        (_DAILY_TABLES[1], "equipment"),
     ]:
-        for r in db.execute(text(_SUMMARY_VEHICLE_QUERY.format(table=table)), params).fetchall():
+        for r in db.execute(text(_SUMMARY_VEHICLE_QUERY.format(
+            table=table, engine_hours=_HOURS.format(col='v.engine_hours'))), params).fetchall():
             consumed = float(r.consumed_l   or 0)
             eng_hrs  = float(r.engine_hours or 0)
             dist     = float(r.distance_km  or 0)

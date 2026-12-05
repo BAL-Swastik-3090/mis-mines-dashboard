@@ -62,10 +62,15 @@ VIEW = ("dashboard.fuel", "fuel.record", "fuel.manage")
 RECORD = ("fuel.record", "fuel.manage")
 MANAGE = ("fuel.manage",)
 
-# The sensor feed, in the shared database. Two tables because the vendor split
-# the MAN trucks from everything else; to us they are one list.
-SENSOR_TABLES = ("mines_technoton_man_utilization",
-                 "mines_technoton_rest_equipment_utilization")
+# The sensor feed, in minehub. Two tables because the vendor split the MAN
+# trucks from everything else; to us they are one list. These are the settled
+# daily rows, one per machine per day, which is all this screen needs and is
+# 18,000 rows against the minute stream's 3 million.
+#
+# It moved here from the shared MySQL on 17 November 2026. The MySQL copy
+# froze at that date and is being retired with the rest of balcorpdb.
+SENSOR_TABLES = ("minehub.technoton_man_utilization_daily",
+                 "minehub.technoton_rest_equipment_utilization_daily")
 
 
 def _require(request: Request, perms: tuple[str, ...], what: str) -> None:
@@ -89,6 +94,18 @@ def _f(v) -> float:
         return round(float(v), 3) if v is not None else 0.0
     except (TypeError, ValueError):
         return 0.0
+
+
+def _as_day(v) -> date | None:
+    """A calendar date, from whatever the driver handed back.
+
+    isinstance(v, date) is NOT the test: datetime subclasses date, so a
+    timestamp passes it untouched and `date - datetime` then raises. The feed
+    stamps report_date at 23:45:59, so every value here is a datetime.
+    """
+    if v is None:
+        return None
+    return v.date() if isinstance(v, datetime) else v
 
 
 def _window(day_from: date | None, day_to: date | None) -> tuple[date, date]:
@@ -192,8 +209,7 @@ def masters(request: Request, pg: Session = Depends(get_minehub_db)) -> dict:
 def overview(request: Request,
              day_from: date | None = Query(None),
              day_to: date | None = Query(None),
-             pg: Session = Depends(get_minehub_db),
-             db: Session = Depends(get_db)) -> dict:
+             pg: Session = Depends(get_minehub_db)) -> dict:
     """Per issuing point: what was booked, what the meter says, and the gap.
 
     The gap is the whole point. Everything else on this response exists to let
@@ -321,26 +337,76 @@ def overview(request: Request,
 
     # The sensor feed's own silence. A machine whose sensor stopped reporting
     # is not a machine that stopped working, and the difference matters.
+    #
+    # JUDGED ON THE CHANNEL, NOT ON THE ROW. This asked for MAX(report_date)
+    # per vehicle until 3 December 2026, which cannot answer the question it
+    # was asked: the feed writes a dense grid, a row for every machine every
+    # day whether or not the box on it is alive. MAN12's sensor has been dead
+    # for months and it still filed 916 rows today, every one of them zero. So
+    # MAX(report_date) was today for all 42 machines, the list was empty, and
+    # the only thing that could ever populate it was the whole feed stopping --
+    # which is exactly what happened in November, when it filled up with all 42
+    # at once and said nothing useful about any of them.
+    #
+    # The last day a machine reported fuel is the honest answer, and it is the
+    # same test services/equipment.py has always used for its own sensor-health
+    # column, so the two screens now agree.
+    #
+    # TWO CHANNELS, BECAUSE THEY FAIL SEPARATELY AND ARE DIFFERENT REPAIR JOBS.
+    # A box can be dead, or its fuel wire can be dead while the engine channel
+    # still reports. Five machines are in the second state right now -- MAN14,
+    # MAN49, MAN52, MAN80 and the JCB telehandler all ran today and none has
+    # sent a fuel level in over 300 of the last 429 days. They are the `-----`
+    # rows on the mine's own fuel sheet. Judged on arrival they looked fine;
+    # judged on the fuel channel they are the machines whose issues nobody can
+    # reconcile, which is what this screen exists for.
+    #
+    # A machine that has NEVER reported fuel and never reported running is not
+    # silent, it is unsensored -- MAN12 and MAN41 have 429 rows each and have
+    # never once reported on any channel. Those belong to the coverage counts
+    # above, not here, so they are skipped.
+    #
+    # One limit worth knowing: the daily tables carry a fixed roster of 28 + 14.
+    # A machine the roster does not name never appears here, however long it has
+    # been quiet -- BAL_ATLAS Capco Drill 1, silent since 23 September 2026, is
+    # in the minute feed and not in these tables. That needs the ingest changed,
+    # not this query.
     silent: list[dict] = []
     try:
         for tbl in SENSOR_TABLES:
-            for s in db.execute(text(f"""
-                SELECT vehicle_desc, MAX(report_date) AS last_seen
+            for s in pg.execute(text(f"""
+                SELECT vehicle_desc,
+                       MAX(CASE WHEN fuel_consumed <> 0 OR final_fuel_level > 0
+                                THEN report_date END) AS last_fuel,
+                       MAX(CASE WHEN EXTRACT(EPOCH FROM
+                                    NULLIF(engine_hours, '')::interval) > 0
+                                THEN report_date END) AS last_run
                   FROM {tbl} GROUP BY vehicle_desc
             """)).mappings():
-                last = s["last_seen"]
-                if not last:
+                last_fuel = _as_day(s["last_fuel"])
+                last_run = _as_day(s["last_run"])
+                if last_fuel is None and last_run is None:
+                    continue                    # unsensored, not silent
+                days = None if last_fuel is None else (date.today() - last_fuel).days
+                if days is not None and days < 2:
                     continue
-                d = last.date() if isinstance(last, datetime) else last
-                days = (date.today() - d).days
-                if days >= 2:
-                    silent.append({"sensor_name": s["vehicle_desc"],
-                                   "last_seen": d.isoformat(), "days": days})
+                # Still running means the box is alive and the fuel wire is not.
+                running = last_run is not None and (date.today() - last_run).days < 2
+                silent.append({
+                    "sensor_name": s["vehicle_desc"],
+                    "last_seen": last_fuel.isoformat() if last_fuel else None,
+                    "days": days,
+                    "channel": "fuel" if running else "box",
+                    "last_run": last_run.isoformat() if last_run else None,
+                })
     except Exception:                                   # noqa: BLE001
         # The sensor tables are somebody else's. If they are unreachable the
         # rest of this screen is still correct, and saying so beats a 500.
         silent = []
-    silent.sort(key=lambda x: -x["days"])
+    # Never-reported-fuel first, then longest silence. A machine that has run
+    # all year without once sending a level is the worst case here, and sorting
+    # on days alone would drop it off the bottom for want of a date.
+    silent.sort(key=lambda x: (x["days"] is not None, -(x["days"] or 0)))
 
     open_exceptions = pg.execute(text("""
         SELECT kind, COUNT(*) FROM fuel_exception

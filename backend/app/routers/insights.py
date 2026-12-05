@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from datetime import date
 
 from ..database import get_db
+from ..minehub_db import get_minehub_db
 from ..services import insights as svc
 from ..services import whywhy as ww_svc
 from ..schemas.insights import RealityCheckResponse, InsightsResponse
@@ -39,11 +40,12 @@ async def generate_insights(
     to_date:       date = None,
     force_refresh: bool = Query(default=False, description="Bypass cache and regenerate"),
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
     """AI-generated operational insights via BAL-AI (Qwen). Serves cached result if available."""
     try:
         return await svc.generate_insights(
-            db,
+            db, mh,
             from_date or _mstart(),
             to_date   or _today(),
             use_cache=not force_refresh,
@@ -63,6 +65,7 @@ def why_why_analysis(
     from_date: date = None,
     to_date:   date = None,
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
     """Why-Why analysis points — pure DB computation, no LLM.
 
@@ -75,7 +78,7 @@ def why_why_analysis(
     Deliberately separate from the narrative endpoint: this is fast and always
     succeeds, so the charts render even when the LLM gateway is down.
     """
-    return ww_svc.compute_whywhy(db, from_date, to_date)
+    return ww_svc.compute_whywhy(db, mh, from_date, to_date)
 
 
 @router.get("/why-why/register", tags=["Insights"])
@@ -148,6 +151,7 @@ async def generate_insights_stream(
     to_date:   date = None,
     force_refresh: bool = Query(default=False, description="Bypass cache and regenerate"),
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
     """AI insights as Server-Sent Events — the path the UI uses.
 
@@ -166,7 +170,7 @@ async def generate_insights_stream(
     behaviour being designed out.
     """
     return StreamingResponse(
-        svc.stream_insights(db, from_date or _mstart(), to_date or _today(),
+        svc.stream_insights(db, mh, from_date or _mstart(), to_date or _today(),
                             use_cache=not force_refresh),
         media_type="text/event-stream",
         headers={

@@ -121,23 +121,24 @@ def _sap_name(display: str) -> str:
     return f"MAN-{display[3:]} (TIPPER)"
 
 
-# Engine hours, from the LAST snapshot filed for each vehicle each day. The
-# Technoton rows are cumulative within a day, so summing them all would count
-# the same hours repeatedly — this is the same guard _last_snap_tipper uses in
-# services/equipment.py, and the reason the two screens agree.
+# Engine hours, one settled row per vehicle per day, from minehub.
+#
+# The Technoton minute feed is cumulative within a day, so summing its rows
+# would count the same hours 1440 times over. Against MySQL that was guarded by
+# joining back on MAX(tripDate) to keep one row per machine-day. The _daily
+# table IS one row per machine-day — its primary key is (report_date,
+# vehicle_desc) — so the guard is the table now, and the join is gone.
+#
+# This is the same source and the same shape _last_snap_tipper uses in
+# services/equipment.py, which is why the two screens agree on a machine's
+# hours. They have to be ported together or they stop agreeing.
 _ENGINE_SQL = text("""
     SELECT t.vehicle_desc AS veh,
-           ROUND(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 2) AS eng
-    FROM   mines_technoton_man_utilization t
-    JOIN (
-        SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-        FROM   mines_technoton_man_utilization
-        WHERE  report_date >= :f AND report_date < :t_next
-          AND  vehicle_desc LIKE 'MAN%'
-        GROUP BY vehicle_desc, report_date
-    ) s ON t.vehicle_desc = s.vehicle_desc
-       AND t.report_date  = s.report_date
-       AND t.tripDate     = s.mx
+           ROUND(SUM(EXTRACT(EPOCH FROM
+                NULLIF(t.engine_hours, '')::interval) / 3600.0)::numeric, 2) AS eng
+    FROM   minehub.technoton_man_utilization_daily t
+    WHERE  t.report_date >= :f AND t.report_date < :t_next
+      AND  t.vehicle_desc LIKE 'MAN%'
     GROUP BY t.vehicle_desc
 """)
 
@@ -262,8 +263,14 @@ def _roll_up(rows: list[dict], generation: str) -> dict:
     }
 
 
-def get_tipper_oee(db: Session, from_date: date, to_date: date) -> dict:
-    """Both tipper tables and their roll-ups, for the selected range."""
+def get_tipper_oee(db: Session, mh: Session,
+                   from_date: date, to_date: date) -> dict:
+    """Both tipper tables and their roll-ups, for the selected range.
+
+    Two sessions: `db` is the shared MySQL, which still holds the mine's
+    own shift log and the SAP breakdown notifications; `mh` is minehub,
+    where the Technoton engine hours moved on 17 November 2026.
+    """
     days = (to_date - from_date).days + 1
     god  = max(days, 0) * 24.0
 
@@ -313,7 +320,7 @@ def get_tipper_oee(db: Session, from_date: date, to_date: date) -> dict:
         return eng * TRIPS_PER_ENGINE_HOUR
 
     engine = {r.veh: _f(r.eng)
-              for r in db.execute(_ENGINE_SQL,
+              for r in mh.execute(_ENGINE_SQL,
                                   {"f": from_date,
                                    "t_next": date.fromordinal(to_date.toordinal() + 1)})}
 

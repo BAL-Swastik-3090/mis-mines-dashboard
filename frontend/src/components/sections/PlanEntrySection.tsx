@@ -41,10 +41,12 @@ import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from "react";
 import {
-  ClipboardPaste, History, Loader2, RotateCcw, Save, Trash2,
+  AlertTriangle, ClipboardPaste, Download, History, Loader2, RotateCcw,
+  Save, Trash2, Upload, XCircle,
 } from "lucide-react";
 import {
-  usePlanEntry, type PlanColumn, type PlanKind, type PlanRow,
+  usePlanEntry, type PlanColumn, type PlanKind, type PlanProblem,
+  type PlanRow, type PlanUpload,
 } from "@/hooks/usePlanEntry";
 import { Alert, Button, Card, Chip } from "@/components/minehub/ui";
 import Dialog from "@/components/minehub/Dialog";
@@ -118,6 +120,18 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [focus, setFocus] = useState<{ row: number; col: number } | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  /** What the server says is wrong with the rows as they stand right now.
+   *
+   *  NOT COMPUTED HERE. The rules live on the server, where the save path
+   *  uses the very same function, so what the grid marks in red is by
+   *  construction what File would refuse. A second copy of the rules in
+   *  TypeScript is a copy that drifts, and the drift only shows up as a save
+   *  rejecting a row the screen called good. */
+  const [problems, setProblems] = useState<PlanProblem[]>([]);
+  const [showProblems, setShowProblems] = useState(false);
+  const [preview, setPreview] = useState<PlanUpload | null>(null);
 
   /**
    * How far down the second header row sits.
@@ -132,10 +146,12 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
   const bandRowRef = useRef<HTMLTableRowElement>(null);
   const [bandHeight, setBandHeight] = useState(0);
 
-  const { data, isLoading, error: loadError, history, save, removeDay } =
-    usePlanEntry(kind, month);
+  const { data, isLoading, error: loadError, history, save, removeDay,
+          check, upload, downloadTemplate } = usePlanEntry(kind, month);
 
-  useEffect(() => { setEdits({}); setFocus(null); }, [month, kind]);
+  useEffect(() => {
+    setEdits({}); setFocus(null); setProblems([]); setPreview(null);
+  }, [month, kind]);
 
   // Re-measured whenever the grid's shape changes: hiding the computed block
   // or switching plan can rewrap a heading and change the row's height.
@@ -187,6 +203,56 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
     () => Object.values(edits).reduce((n, r) => n + Object.keys(r).length, 0),
     [edits],
   );
+
+  /** The edits as the save path will receive them. */
+  const payload = useMemo(() => Object.entries(edits).map(([k, changed]) => {
+    const parts = k.split("|");
+    const rec: Record<string, unknown> = {};
+    keys.forEach((kc, i) => { rec[kc] = parts[i]; });
+    return { ...rec, ...changed };
+  }), [edits, keys]);
+
+  /** Ask the server what is wrong, a beat after typing stops.
+   *
+   *  DEBOUNCED, because this fires on every keystroke otherwise and the
+   *  grid is a month of them. Six hundred milliseconds is long enough that
+   *  tabbing across a row is one request and short enough that the mark
+   *  appears while the person is still looking at the cell. */
+  const checkRef = useRef(check);
+  checkRef.current = check;
+  useEffect(() => {
+    if (!payload.length) { setProblems([]); return; }
+    const t = setTimeout(() => {
+      checkRef.current.mutateAsync(payload)
+        .then((res) => setProblems(res.problems))
+        // A failed check must never block filing: it is an aid, not a gate.
+        // The save does the same checks server-side and refuses for real.
+        .catch(() => setProblems([]));
+    }, 600);
+    return () => clearTimeout(t);
+  }, [payload]);
+
+  /** problems indexed by the row they are about, then the column.
+   *
+   *  `row` on a problem is the 1-based position in the PAYLOAD, which is the
+   *  list of edited rows -- not the position in the grid. Mapping back through
+   *  the payload's own key is the only way to land the mark on the right cell;
+   *  using the index directly put the mark on whichever row happened to sit
+   *  there, which is worse than no mark at all. */
+  const problemAt = useMemo(() => {
+    const m: Record<string, Record<string, PlanProblem>> = {};
+    problems.forEach((p) => {
+      if (!p.row || !p.column) return;
+      const rec = payload[p.row - 1];
+      if (!rec) return;
+      const k = keys.map((kc) => String(rec[kc])).join("|");
+      (m[k] ||= {})[p.column] = p;
+    });
+    return m;
+  }, [problems, payload, keys]);
+
+  const errorCount = problems.filter((p) => p.level === "error").length;
+  const warnCount = problems.filter((p) => p.level === "warning").length;
 
   const valueOf = useCallback((r: PlanRow, col: string): string => {
     const k = cellKey(r, keys);
@@ -267,23 +333,59 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
     );
   }, [focus, rows, cols, keys, data?.may_edit]);
 
-  const onSave = async () => {
-    const payload = Object.entries(edits).map(([k, changed]) => {
-      const parts = k.split("|");
-      const rec: Record<string, unknown> = {};
-      keys.forEach((kc, i) => { rec[kc] = parts[i]; });
-      return { ...rec, ...changed };
-    });
-    if (!payload.length) return;
+  const fileRows = async (rows: Record<string, unknown>[]) => {
+    if (!rows.length) return;
     setError(null);
     try {
-      const res = await save.mutateAsync(payload);
+      const res = await save.mutateAsync(rows);
       setEdits({});
+      setProblems([]);
+      setPreview(null);
       setNotice(`Filed ${res.saved} day${res.saved === 1 ? "" : "s"}, `
         + `${res.fields_changed} figure${res.fields_changed === 1 ? "" : "s"} changed.`);
     } catch (e: unknown) {
-      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      setError(typeof d === "string" ? d : "That could not be filed.");
+      // The save refuses with 422 and EVERY problem, not the first. Show them
+      // in the panel rather than flattening the list into one line, which is
+      // what the old handler did with `detail` when it was a string.
+      const d = (e as {
+        response?: { data?: { detail?: string | { message?: string;
+                                                  problems?: PlanProblem[] } } };
+      })?.response?.data?.detail;
+      if (d && typeof d === "object") {
+        setProblems(d.problems ?? []);
+        setShowProblems(true);
+        setError(d.message ?? "That could not be filed.");
+      } else {
+        setError(typeof d === "string" ? d : "That could not be filed.");
+      }
+    }
+  };
+
+  const onSave = () => fileRows(payload);
+
+  const onPickFile = async (f: File | null) => {
+    if (!f) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await upload.mutateAsync(f);
+      setPreview(res);
+      setProblems(res.problems);
+    } catch (e: unknown) {
+      const d = (e as {
+        response?: { data?: { detail?: string | { message?: string;
+                                                  problems?: string[] } } };
+      })?.response?.data?.detail;
+      if (d && typeof d === "object") {
+        setError(`${d.message ?? "That file could not be read."} `
+          + (d.problems ?? []).slice(0, 3).join(" "));
+      } else {
+        setError(typeof d === "string" ? d : "That file could not be read.");
+      }
+    } finally {
+      // Let the same file be chosen again after a correction; without this
+      // the input holds the old selection and nothing happens on re-pick.
+      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
@@ -364,7 +466,41 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
             Computed
           </label>
 
+          {errorCount > 0 && (
+            <button type="button" onClick={() => setShowProblems(true)}
+                    className="inline-flex items-center gap-1 text-[11.5px]
+                               text-red-700 dark:text-red-400 hover:underline">
+              <XCircle className="w-3.5 h-3.5" />
+              {errorCount} to fix
+            </button>
+          )}
+          {warnCount > 0 && (
+            <button type="button" onClick={() => setShowProblems(true)}
+                    className="inline-flex items-center gap-1 text-[11.5px]
+                               text-amber-700 dark:text-amber-400 hover:underline">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              {warnCount} to check
+            </button>
+          )}
+
           <span className="ml-auto flex items-center gap-2">
+            {/* UPLOAD AND TEMPLATE sit together: the template is what makes
+                the upload usable, and separating them leaves somebody with a
+                file picker and no idea what shape the file should be. */}
+            <input ref={fileRef} type="file" accept=".xlsx,.xlsm"
+                   className="hidden"
+                   onChange={(e) => void onPickFile(e.target.files?.[0] ?? null)} />
+            <Button size="sm" variant="secondary"
+                    onClick={() => void downloadTemplate()}>
+              <Download className="w-3.5 h-3.5" /> Template
+            </Button>
+            <Button size="sm" variant="secondary"
+                    disabled={!data?.may_edit || upload.isPending}
+                    onClick={() => fileRef.current?.click()}>
+              {upload.isPending
+                ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                : <Upload className="w-3.5 h-3.5" />} Upload
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setShowHistory(true)}>
               <History className="w-3.5 h-3.5" /> History
             </Button>
@@ -373,9 +509,18 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
                 <RotateCcw className="w-3.5 h-3.5" /> Discard
               </Button>
             )}
+            {/* An ERROR disables Save, because the database would refuse it
+                anyway and a rejected save is a worse way to find out. A
+                WARNING does not: HG+MG+LG equals Ore on 4,142 of 4,151 filed
+                rows and the other nine are real, so the mine is told and
+                then trusted. */}
             <Button
               size="sm"
-              disabled={!touched || save.isPending || !data?.may_edit}
+              disabled={!touched || save.isPending || !data?.may_edit
+                        || errorCount > 0}
+              title={errorCount > 0
+                ? `Fix ${errorCount} problem${errorCount === 1 ? "" : "s"} first`
+                : undefined}
               onClick={() => void onSave()}
             >
               {save.isPending
@@ -395,6 +540,25 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
           </div>
         )}
         {error && <div className="px-5 pt-3"><Alert tone="error">{error}</Alert></div>}
+
+        {/* ── WHAT IS NOT FILED YET ────────────────────────────────────────
+            A month looks complete when the grid is full of rows, and the
+            rows it does not have are invisible by definition. Naming the
+            missing days is the only way a half-filed month announces itself
+            — and a plan missing a day reports that day as nil, not as
+            unknown, everywhere downstream. */}
+        {data && data.days_missing.length > 0 && (
+          <div className="px-5 pt-3">
+            <Alert tone="warning">
+              {data.days_filed} of {data.days_in_month} days filed.
+              {" "}No plan yet for{" "}
+              {data.days_missing.length <= 8
+                ? data.days_missing.map((d) => dayLabel(d)).join(", ")
+                : `${data.days_missing.slice(0, 8).map((d) => dayLabel(d)).join(", ")} `
+                  + `and ${data.days_missing.length - 8} more`}.
+            </Alert>
+          </div>
+        )}
 
         {/* FLUSH TO THE BOTTOM OF THE CARD. The grid is the screen; a band of
             card padding under the last row is a band of nothing, and the
@@ -530,17 +694,28 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
                         const ci = colIndex[c.name];
                         const changed = edits[k]?.[c.name] !== undefined;
                         const b = band(gi);
+                        // The server's verdict on THIS cell. title= carries
+                        // the sentence, so the reason is on the cell itself
+                        // rather than only in a panel somewhere else.
+                        const bad = problemAt[k]?.[c.name];
                         return (
                           <td key={c.name}
+                              title={bad?.message}
                               className={`border-b border-border-light p-0
                                           ${changed ? "" : b.cell}
-                                          ${i === 0 ? `border-l-2 ${b.rule}` : ""}`}>
+                                          ${i === 0 ? `border-l-2 ${b.rule}` : ""}
+                                          ${bad?.level === "error"
+                                            ? "ring-2 ring-inset ring-rose/70 bg-rose/10"
+                                            : bad?.level === "warning"
+                                            ? "ring-2 ring-inset ring-amber/70 bg-amber/10"
+                                            : ""}`}>
                             <input
                               value={valueOf(r, c.name)}
                               onFocus={() => setFocus({ row: ri, col: ci })}
                               onChange={(e) => setCell(r, c.name, e.target.value)}
                               readOnly={!data?.may_edit}
                               inputMode={c.kind === "number" ? "decimal" : undefined}
+                              aria-invalid={bad?.level === "error" || undefined}
                               className={`px-2 py-1.5 bg-transparent tabular-nums
                                 ${c.kind === "number" ? "text-right w-[92px]" : "text-left w-[160px]"}
                                 ${changed ? "bg-amber/30 font-bold text-navy" : ""}
@@ -579,6 +754,48 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
                 </tr>
               )}
             </tbody>
+
+            {/* ── THE MONTH'S TOTAL ────────────────────────────────────────
+                Summed by the DATABASE over the rows it just returned, not by
+                the browser over the rows it happens to be drawing. The mine
+                checks a filed month against the total on its own sheet, and
+                two different additions of the same column is exactly the
+                disagreement this screen exists to end. Sticky to the bottom
+                so it stays in view while scrolling a month.
+                It shows what is FILED. Unsaved edits are not in it, which is
+                why the Save count sits in the toolbar beside it. */}
+            {rows.length > 0 && data && (
+              <tfoot className="sticky bottom-0 z-20">
+                <tr className="bg-navy text-white">
+                  <td className="sticky left-0 z-10 bg-navy px-3 py-1.5
+                                 font-semibold whitespace-nowrap text-[11.5px]">
+                    Month total
+                  </td>
+                  {keys.slice(1).map((kc) => (
+                    <td key={kc} className="bg-navy" />
+                  ))}
+                  {groups.flatMap((g, gi) =>
+                    g.cols.map((c, i) => (
+                      <td key={c.name}
+                          className={`px-2 py-1.5 text-right tabular-nums
+                                      whitespace-nowrap text-[11.5px]
+                                      ${i === 0 ? "border-l-2 border-l-white/30" : ""}`}>
+                        {c.kind === "text" ? "" : fmt(data.totals?.[c.name])}
+                      </td>
+                    )))}
+                  {genGroups.flatMap((g) =>
+                    g.cols.map((c, i) => (
+                      <td key={c}
+                          className={`px-2 py-1.5 text-right tabular-nums
+                                      whitespace-nowrap text-[11.5px] text-white/80
+                                      ${i === 0 ? "border-l-2 border-l-white/30" : ""}`}>
+                        {fmt(data.totals?.[c])}
+                      </td>
+                    )))}
+                  {data.may_delete && <td className="bg-navy" />}
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
 
@@ -642,6 +859,114 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
           What it said is kept in the history. Correcting a figure is usually
           what is wanted instead.
         </p>
+      </Dialog>
+
+      {/* ── EVERY PROBLEM, NOT THE FIRST ───────────────────────────────────
+          A person correcting a month wants the list in front of them, not a
+          dialog thirty times over. Errors first, because those are the ones
+          holding up the save. */}
+      <Dialog
+        open={showProblems}
+        title={errorCount > 0
+          ? `${errorCount} to fix${warnCount ? `, ${warnCount} to check` : ""}`
+          : `${warnCount} to check`}
+        confirmLabel="Close"
+        onConfirm={() => setShowProblems(false)}
+        onCancel={() => setShowProblems(false)}
+      >
+        <ul className="max-h-[50vh] overflow-auto text-[12.5px] space-y-1.5">
+          {[...problems]
+            .sort((a, b) => (a.level === b.level ? 0 : a.level === "error" ? -1 : 1))
+            .map((p, i) => (
+              <li key={i} className="flex gap-2 items-start">
+                {p.level === "error"
+                  ? <XCircle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-rose" />
+                  : <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber" />}
+                <span>
+                  {p.row ? (
+                    <span className="font-mono text-[11.5px] text-txt-muted mr-1.5">
+                      row {p.row}
+                    </span>
+                  ) : null}
+                  {p.message}
+                </span>
+              </li>
+            ))}
+        </ul>
+        {warnCount > 0 && errorCount === 0 && (
+          <p className="mt-3 text-[12px] text-txt-muted">
+            These do not stop the plan being filed. They are the figures worth
+            a second look before it is.
+          </p>
+        )}
+      </Dialog>
+
+      {/* ── THE UPLOAD, BEFORE IT IS FILED ─────────────────────────────────
+          Nothing has been written at this point. The file has been read and
+          checked, and this is the person deciding whether what was read is
+          what they meant to send. */}
+      <Dialog
+        open={Boolean(preview)}
+        title={preview ? `${preview.filename} — ${preview.rows_read} rows read`
+                       : "Upload"}
+        confirmLabel={preview?.may_file
+          ? `File ${preview.rows_read} row${preview.rows_read === 1 ? "" : "s"}`
+          : "Cannot file this"}
+        cancelLabel="Cancel"
+        onConfirm={() => {
+          if (preview?.may_file) void fileRows(preview.rows);
+          else setPreview(null);
+        }}
+        onCancel={() => { setPreview(null); setProblems([]); }}
+      >
+        {preview && (
+          <div className="text-[12.5px] space-y-2">
+            <p>
+              Read from sheet <span className="font-semibold">{preview.sheet}</span>,
+              headings on row {preview.header_row}.
+            </p>
+            {preview.columns_missing.length > 0 && (
+              <Alert tone="warning">
+                No column found for {preview.columns_missing.join(", ")}. Those
+                figures keep whatever is already filed — they are not cleared.
+              </Alert>
+            )}
+            {preview.errors > 0 ? (
+              <Alert tone="error">
+                {preview.errors} problem{preview.errors === 1 ? "" : "s"} must be
+                fixed in the workbook first. Nothing has been saved.
+              </Alert>
+            ) : (
+              <Alert tone="success">
+                Nothing is wrong with this file.
+                {preview.warnings > 0
+                  ? ` ${preview.warnings} figure${preview.warnings === 1 ? " is" : "s are"} worth a second look.`
+                  : ""}
+              </Alert>
+            )}
+            {problems.length > 0 && (
+              <ul className="max-h-[32vh] overflow-auto space-y-1 pt-1">
+                {problems.slice(0, 60).map((p, i) => (
+                  <li key={i} className="flex gap-2 items-start">
+                    {p.level === "error"
+                      ? <XCircle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-rose" />
+                      : <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber" />}
+                    <span>{p.message}</span>
+                  </li>
+                ))}
+                {problems.length > 60 && (
+                  <li className="text-txt-muted">
+                    …and {problems.length - 60} more.
+                  </li>
+                )}
+              </ul>
+            )}
+            <p className="text-[12px] text-txt-muted">
+              Filing this replaces the figures for the days in the file. Days
+              not in it are left alone.
+            </p>
+          </div>
+        )}
       </Dialog>
 
       <Toast tone="success" message={notice} onClose={() => setNotice(null)} />

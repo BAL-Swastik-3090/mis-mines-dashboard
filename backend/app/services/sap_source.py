@@ -238,6 +238,48 @@ def one_row_per_truck(table: str = "zsd_outbound_despatch") -> str:
                        TRIM(COALESCE(zsd_outbound_despatch.DELIVERYNO, '')))"""
 
 
+# -- WHICH DAY A TRUCK COUNTS ON --------------------------------------------
+#
+# GATE-OUT. The despatch is the material leaving the gate, not the truck
+# arriving to be loaded, and the mine confirmed this on 4 December 2026.
+#
+# Every despatch query on this table used to key on GATEINDATE, and for all
+# but a handful of trucks the two dates are the same day so nothing showed.
+# The exception is a truck loaded late and held overnight: OR04E4902 gated in
+# at 10:26 on 2 December 2026 and left at 10:03 the next morning. Keyed on
+# gate-in its 11.95 MT landed on the 2nd, a day on which it had not yet left
+# the mine, while the 3rd -- the day it actually went -- read zero.
+#
+# 99 trips across the whole history gate out on a later day than they gate in.
+# NOT ONE of them crosses a month boundary, so no monthly or MTD total in this
+# platform changes; only the day a tonne is attributed to. That was measured
+# over all 85,665 rows before the change, not assumed.
+#
+# -- THE GUARD IS DELIBERATE, THOUGH IT CATCHES NOTHING TODAY ----------------
+# A despatch is a truck that has gated IN *and* gated OUT. Both dates are
+# NOT NULL on all 85,665 rows today, and GATEOUTDATE is never earlier than
+# GATEINDATE, so the predicate below removes nothing at present.
+#
+# It is still written, because what it guards against is the feed changing its
+# mind about when a row appears. Today a row lands only once the truck has
+# left -- which is why 4 December was empty while trucks were on site. If the
+# feed ever publishes at gate-in instead, a truck still inside the mine would
+# arrive with a NULL gate-out, and WITHOUT this guard it would be counted as
+# despatched on no day at all, or worse, silently sum into a BETWEEN that
+# NULL never satisfies. The failure would be a quiet undercount with nothing
+# to notice it by.
+#
+# Not folded into one_row_per_truck(): that predicate answers "is this the
+# live row for this truck", which is a question about the gate record's
+# identity and stays keyed on the gate-in. This one answers "has this truck
+# been despatched, and when" -- a different question, and the two are needed
+# in different places.
+DESPATCH_DATE = "GATEOUTDATE"
+
+#: Drop into a WHERE with an AND in front of it, beside the date range.
+DESPATCHED = "(GATEINDATE IS NOT NULL AND GATEOUTDATE IS NOT NULL)"
+
+
 def is_postgres(db: Session) -> bool:
     """Whether a SAP read from this session would land on the feed.
 

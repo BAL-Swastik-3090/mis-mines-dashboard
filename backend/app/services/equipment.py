@@ -99,48 +99,57 @@ def _day_after(d: date) -> date:
     return d + timedelta(days=1)
 
 
-def _last_snap_excavator(db: Session, from_date: date, to_date: date) -> list:
-    sql = text("""
+# ── The Technoton feed, which lives in minehub ─────────────────────────────
+# It moved from the shared MySQL on 17 November 2026 and the MySQL copy froze
+# at that date. Every function below that reads it takes `mh`, the minehub
+# session, alongside `db` — the breakdowns, the shift log and the trip counts
+# are still MySQL, and the same handler needs both.
+#
+# TWO THINGS CHANGED IN THE PORTED QUERIES, BOTH FOR THE SAME REASON.
+#
+#   The `MAX(tripDate)` self-join is gone. It existed to pick one row out of
+#   the many the minute feed writes per machine-day. These read the *_daily
+#   tables, whose primary key is (report_date, vehicle_desc) — one settled row
+#   per machine-day — so the join had nothing left to choose between.
+#
+#   engine_hours is text holding 'H:MM:SS' in both databases; TIME_TO_SEC has
+#   no Postgres equivalent, so it is parsed as an interval. NULLIF guards the
+#   empty string, which would raise rather than return NULL.
+_EXC_DAILY = "minehub.technoton_rest_equipment_utilization_daily"
+_MAN_DAILY = "minehub.technoton_man_utilization_daily"
+_HOURS = "EXTRACT(EPOCH FROM NULLIF({col}, '')::interval) / 3600.0"
+
+
+def _last_snap_excavator(mh: Session, from_date: date, to_date: date) -> list:
+    sql = text(f"""
         SELECT t.vehicle_desc,
-               ROUND(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 2) AS eng_hr_mtd,
-               ROUND(SUM(t.fuel_consumed), 2)                        AS fuel_mtd
-        FROM   mines_technoton_rest_equipment_utilization t
-        JOIN (
-            SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-            FROM   mines_technoton_rest_equipment_utilization
-            WHERE  report_date >= :f AND report_date < :t_next
-              AND  vehicle_desc LIKE '%Z AXIS%'
-            GROUP BY vehicle_desc, report_date
-        ) sub ON t.vehicle_desc = sub.vehicle_desc
-              AND t.report_date  = sub.report_date
-              AND t.tripDate     = sub.mx
+               ROUND(SUM({_HOURS.format(col='t.engine_hours')})::numeric, 2)
+                                                             AS eng_hr_mtd,
+               ROUND(SUM(t.fuel_consumed)::numeric, 2)       AS fuel_mtd
+        FROM   {_EXC_DAILY} t
+        WHERE  t.report_date >= :f AND t.report_date < :t_next
+          AND  t.vehicle_desc LIKE '%Z AXIS%'
         GROUP BY t.vehicle_desc
         ORDER BY eng_hr_mtd DESC
     """)
-    return db.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
+    return mh.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
 
 
-def _last_snap_tipper(db: Session, from_date: date, to_date: date) -> list:
-    sql = text("""
+def _last_snap_tipper(mh: Session, from_date: date, to_date: date) -> list:
+    sql = text(f"""
         SELECT t.vehicle_desc,
-               ROUND(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 2) AS eng_hr_mtd,
-               ROUND(SUM(t.fuel_consumed), 2)                        AS fuel_mtd,
-               ROUND(SUM(t.distance),      2)                        AS dist_mtd
-        FROM   mines_technoton_man_utilization t
-        JOIN (
-            SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-            FROM   mines_technoton_man_utilization
-            WHERE  report_date >= :f AND report_date < :t_next
-              AND  vehicle_desc LIKE 'MAN%'
-              AND  vehicle_desc != 'MAN_Diesel Tanker'
-            GROUP BY vehicle_desc, report_date
-        ) sub ON t.vehicle_desc = sub.vehicle_desc
-              AND t.report_date  = sub.report_date
-              AND t.tripDate     = sub.mx
+               ROUND(SUM({_HOURS.format(col='t.engine_hours')})::numeric, 2)
+                                                             AS eng_hr_mtd,
+               ROUND(SUM(t.fuel_consumed)::numeric, 2)       AS fuel_mtd,
+               ROUND(SUM(t.distance)::numeric,      2)       AS dist_mtd
+        FROM   {_MAN_DAILY} t
+        WHERE  t.report_date >= :f AND t.report_date < :t_next
+          AND  t.vehicle_desc LIKE 'MAN%'
+          AND  t.vehicle_desc != 'MAN_Diesel Tanker'
         GROUP BY t.vehicle_desc
         ORDER BY eng_hr_mtd DESC
     """)
-    return db.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
+    return mh.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
 
 
 def _get_bd_hours(
@@ -258,19 +267,19 @@ def get_breakdown_details(
 # actually been dead.
 SENSOR_GRACE_DAYS = 14
 
-_SENSOR_ALIVE_SQL = text("""
+_SENSOR_ALIVE_SQL = text(f"""
     SELECT vehicle_desc,
-           MAX(CASE WHEN TIME_TO_SEC(engine_hours) > 0
-                    THEN DATE(report_date) END) AS last_run,
+           MAX(CASE WHEN {_HOURS.format(col='engine_hours')} > 0
+                    THEN report_date::date END) AS last_run,
            MAX(CASE WHEN fuel_consumed <> 0 OR final_fuel_level > 0
-                    THEN DATE(report_date) END) AS last_fuel
-      FROM mines_technoton_rest_equipment_utilization
+                    THEN report_date::date END) AS last_fuel
+      FROM {_EXC_DAILY}
      WHERE vehicle_desc LIKE '%Z AXIS%'
      GROUP BY vehicle_desc
 """)
 
 
-def _sensor_health(db: Session) -> dict:
+def _sensor_health(mh: Session) -> dict:
     """Last day each machine reported running hours, and last day it reported fuel.
 
     JUDGED ON THE CHANNEL THE COLUMN DEPENDS ON. Running Hours comes from
@@ -289,20 +298,20 @@ def _sensor_health(db: Session) -> dict:
     answered from any range at all.
     """
     return {r.vehicle_desc: {"last_run": r.last_run, "last_fuel": r.last_fuel}
-            for r in db.execute(_SENSOR_ALIVE_SQL).fetchall()}
+            for r in mh.execute(_SENSOR_ALIVE_SQL).fetchall()}
 
 
-_SENSOR_ALIVE_TIPPER_SQL = text("""
+_SENSOR_ALIVE_TIPPER_SQL = text(f"""
     SELECT vehicle_desc,
-           MAX(CASE WHEN TIME_TO_SEC(engine_hours) > 0
-                    THEN DATE(report_date) END) AS last_run
-      FROM mines_technoton_man_utilization
+           MAX(CASE WHEN {_HOURS.format(col='engine_hours')} > 0
+                    THEN report_date::date END) AS last_run
+      FROM {_MAN_DAILY}
      WHERE vehicle_desc LIKE 'MAN%'
      GROUP BY vehicle_desc
 """)
 
 
-def _sensor_health_tipper(db: Session) -> dict:
+def _sensor_health_tipper(mh: Session) -> dict:
     """Last day each tipper reported running hours, over its whole history.
 
     Same question and same answer as the excavator version, against the other
@@ -313,13 +322,16 @@ def _sensor_health_tipper(db: Session) -> dict:
     and are read as trucks nobody dispatched.
     """
     return {r.vehicle_desc: r.last_run
-            for r in db.execute(_SENSOR_ALIVE_TIPPER_SQL).fetchall()}
+            for r in mh.execute(_SENSOR_ALIVE_TIPPER_SQL).fetchall()}
 
 
-def get_excavator_summary(db: Session, from_date: date, to_date: date) -> dict:
-    sensor_rows = _last_snap_excavator(db, from_date, to_date)
+def get_excavator_summary(db: Session, mh: Session,
+                          from_date: date, to_date: date) -> dict:
+    # `db` is the shared MySQL, for breakdowns; `mh` is minehub, for the
+    # Technoton feed. One screen, two databases, until balcorpdb is retired.
+    sensor_rows = _last_snap_excavator(mh, from_date, to_date)
     found = {r.vehicle_desc: _f(r.eng_hr_mtd) for r in sensor_rows}
-    health = _sensor_health(db)
+    health = _sensor_health(mh)
 
     all_entries = [
         (vdesc, *EXCAVATOR_MAP[vdesc], found.get(vdesc, 0.0))
@@ -398,25 +410,22 @@ def get_excavator_summary(db: Session, from_date: date, to_date: date) -> dict:
     }
 
 
-def get_excavator_trend(db: Session, from_date: date, to_date: date) -> dict:
-    sql = text("""
+def get_excavator_trend(mh: Session, from_date: date, to_date: date) -> dict:
+    # Grouped on report_date::date, not on report_date itself. MySQL's
+    # report_date was one stamp per machine-day so grouping on the raw column
+    # worked there; keeping it would be right here too, but the date is what
+    # this chart's x-axis is and saying so costs nothing.
+    sql = text(f"""
         SELECT t.vehicle_desc,
-               t.report_date AS dt,
-               ROUND(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 2) AS eng_hr
-        FROM   mines_technoton_rest_equipment_utilization t
-        JOIN (
-            SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-            FROM   mines_technoton_rest_equipment_utilization
-            WHERE  report_date >= :f AND report_date < :t_next
-              AND  vehicle_desc LIKE '%Z AXIS%'
-            GROUP BY vehicle_desc, report_date
-        ) sub ON t.vehicle_desc = sub.vehicle_desc
-              AND t.report_date  = sub.report_date
-              AND t.tripDate     = sub.mx
-        GROUP BY t.vehicle_desc, t.report_date
-        ORDER BY t.report_date, t.vehicle_desc
+               t.report_date::date AS dt,
+               ROUND(SUM({_HOURS.format(col='t.engine_hours')})::numeric, 2) AS eng_hr
+        FROM   {_EXC_DAILY} t
+        WHERE  t.report_date >= :f AND t.report_date < :t_next
+          AND  t.vehicle_desc LIKE '%Z AXIS%'
+        GROUP BY t.vehicle_desc, t.report_date::date
+        ORDER BY t.report_date::date, t.vehicle_desc
     """)
-    rows = db.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
+    rows = mh.execute(sql, {"f": from_date, "t_next": _day_after(to_date)}).fetchall()
 
     pivot: dict[str, dict[date, float]] = {}
     date_set: set[date] = set()
@@ -448,9 +457,9 @@ def get_excavator_trend(db: Session, from_date: date, to_date: date) -> dict:
     }
 
 
-def get_excavator_fuel(db: Session, from_date: date, to_date: date) -> dict:
-    """Excavator fuel consumption from sensor table (fuel_consumed column)."""
-    sensor_rows = _last_snap_excavator(db, from_date, to_date)
+def get_excavator_fuel(mh: Session, from_date: date, to_date: date) -> dict:
+    """Excavator fuel consumption from the sensor feed in minehub."""
+    sensor_rows = _last_snap_excavator(mh, from_date, to_date)
 
     machines = []
     for r in sensor_rows:
@@ -483,8 +492,10 @@ def get_excavator_fuel(db: Session, from_date: date, to_date: date) -> dict:
     }
 
 
-def get_tipper_summary(db: Session, from_date: date, to_date: date) -> dict:
-    sensor_rows    = _last_snap_tipper(db, from_date, to_date)
+def get_tipper_summary(db: Session, mh: Session,
+                       from_date: date, to_date: date) -> dict:
+    # `db` is MySQL, for breakdowns; `mh` is minehub, for the sensor feed.
+    sensor_rows    = _last_snap_tipper(mh, from_date, to_date)
     sensor_by_sap: dict[str, dict] = {}
     for r in sensor_rows:
         sap = _tipper_sap_name(r.vehicle_desc)
@@ -495,7 +506,7 @@ def get_tipper_summary(db: Session, from_date: date, to_date: date) -> dict:
 
     bd_map        = _get_tipper_bd_hours(db, from_date, to_date)
     all_sap_names = set(sensor_by_sap) | set(bd_map)
-    health        = _sensor_health_tipper(db)
+    health        = _sensor_health_tipper(mh)
 
     days       = (to_date - from_date).days + 1
     period_hrs = days * 24.0
@@ -572,8 +583,8 @@ def get_tipper_summary(db: Session, from_date: date, to_date: date) -> dict:
     }
 
 
-def get_tipper_fuel(db: Session, from_date: date, to_date: date) -> dict:
-    sensor_rows = _last_snap_tipper(db, from_date, to_date)
+def get_tipper_fuel(mh: Session, from_date: date, to_date: date) -> dict:
+    sensor_rows = _last_snap_tipper(mh, from_date, to_date)
 
     machines = []
     for r in sensor_rows:

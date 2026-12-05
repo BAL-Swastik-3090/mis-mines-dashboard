@@ -162,8 +162,11 @@ FEEDS: tuple[Feed, ...] = (
          "two before its grade is."),
     Feed("sap_despatch", "Despatch gate records",
          ("executive-summary", "mis", "amira", "intelligence"),
-         SAPFEED, "zsd_outbound_despatch", "GATEINDATE", SAP,
-         "Outbound trips to Balasore and Jabamoyee, one row per truck."),
+         SAPFEED, "zsd_outbound_despatch", "GATEOUTDATE", SAP,
+         "Outbound trips to Balasore and Jabamoyee, one row per truck. Dated "
+         "by GATE-OUT, which is the despatch: freshness has to be measured on "
+         "the same column the tonnage is counted on, or the panel would call "
+         "the feed current on a day no despatch had been reported."),
     Feed("sap_plant_output", "Ferrochrome plant output",
          ("executive-summary", "mis"),
          SAPFEED, "pp_prod_order_confirmation", "POSTING_DATE", SAP,
@@ -210,21 +213,37 @@ FEEDS: tuple[Feed, ...] = (
          "One row per day from the dewatering entry form."),
 
     # -- Telematics, automatic -----------------------------------------------
+    # These three watched the shared MySQL until 3 December 2026. The Technoton
+    # feed moved to minehub on 17 November 2026 and the MySQL copy froze at
+    # that date -- so this screen, whose entire job is to say when a feed has
+    # stopped, went on reporting a frozen table as the live one for a
+    # fortnight. The EV feed had moved too and was frozen at 8 July 2026.
+    #
+    # Watched on the MINUTE tables, deliberately, not the settled daily ones.
+    # "Has the feed stopped" is a question about arrival, and the minute rows
+    # are what arrives; the daily row is written once the day is over.
+    #
+    # Probed on report_date rather than trip_date, which is the finer of the
+    # two and the obvious choice. Both are stamped on the same day, so they
+    # answer this question identically -- but report_date leads the primary key
+    # and MAX() on it is an index-only scan taking one row, where MAX(trip_date)
+    # is a parallel scan of all 3 million. Measured on 3 December 2026: 0.08s
+    # against 2.11s, in a probe that runs on every uncached page load.
     Feed("telematics_man", "Telematics - MAN tippers",
          ("oee", "mis"),
-         MYSQL, "mines_technoton_man_utilization", "tripDate", TELEMATICS,
-         "Trip-level fuel and utilisation from the on-board units. It writes as "
-         "trips happen, so a missing today means the sync has stopped.",
+         MINEHUB, "technoton_man_utilization", "report_date", TELEMATICS,
+         "Minute-level fuel and utilisation from the on-board units. It writes "
+         "as the machines run, so a missing today means the sync has stopped.",
          expects=TODAY),
     Feed("telematics_rest", "Telematics - other equipment",
          ("oee", "intelligence"),
-         MYSQL, "mines_technoton_rest_equipment_utilization", "tripDate",
+         MINEHUB, "technoton_rest_equipment_utilization", "report_date",
          TELEMATICS,
          "The same feed for excavators, dozers and the rest of the fleet.",
          expects=TODAY),
     Feed("ev_tracking", "EV tracking",
          ("ev-tracking",),
-         MYSQL, "mines_ev_equipment_tracking", "report_date", TELEMATICS,
+         MINEHUB, "ev_vehicle_tracking", "report_date", TELEMATICS,
          "One daily report per electric vehicle."),
 
     # -- Plans: filled forward, judged on how far ahead they reach -----------
@@ -484,7 +503,13 @@ WITH hdr AS (
 ), covered AS (
     SELECT LEFT(dn, 3) AS pfx, MIN(dn) AS first_dn FROM hdr GROUP BY 1
 ), gate AS (
-    SELECT d.gateindate, d.gateinno, d.vehicleno, d.batch,
+    -- IDENTITY STAYS ON THE GATE-IN, THE DATE SHOWN IS THE GATE-OUT.
+    -- (gateindate, gateinno, vehicleno) is what makes two rows one truck, so
+    -- the window below must keep it. But the date this panel prints is read
+    -- against the despatch figures, which are dated by gate-out since
+    -- 4 December 2026 -- so printing the gate-in would send somebody looking
+    -- for a trip on a day the Despatch section does not show it.
+    SELECT d.gateindate, d.gateoutdate, d.gateinno, d.vehicleno, d.batch,
            LTRIM(TRIM(d.deliveryno), '0')                 AS dn,
            CAST(NULLIF(TRIM(d.netweight), '') AS numeric) AS mt,
            COUNT(*) OVER (PARTITION BY d.gateindate, d.gateinno,
@@ -493,13 +518,100 @@ WITH hdr AS (
      WHERE COALESCE(TRIM(d.deliveryno), '') NOT IN ('', '0')
        AND d.gateindate < CURRENT_DATE - CAST(:lag AS integer)
 )
-SELECT g.gateindate, g.gateinno, g.vehicleno, g.dn, g.mt, g.batch
+SELECT g.gateindate, g.gateoutdate, g.gateinno, g.vehicleno, g.dn, g.mt, g.batch
   FROM gate g
   JOIN covered c ON c.pfx = LEFT(g.dn, 3) AND g.dn > c.first_dn
  WHERE g.siblings = 1 AND g.mt > 0
    AND NOT EXISTS (SELECT 1 FROM hdr h WHERE h.dn = g.dn)
- ORDER BY g.gateindate DESC
+ ORDER BY g.gateoutdate DESC
 """
+
+# -- A LOAD THE LAB ASSAYED AND THE GATE TABLE NEVER RECEIVED ---------------
+#
+# The mirror of the phantom check above, and it catches the opposite fault:
+# there the gate holds a truck SAP has deleted, here SAP never got a truck the
+# mine really sent.
+#
+# The lab is the independent witness. pp_quality_inspection carries ONE LOT
+# PER TRUCK-LOAD, filed at the mine's own plant before the material moves, and
+# it is written by a different system from the gate register. So a batch whose
+# lab lots outnumber its gate trips is a load that was weighed, assayed and
+# despatched with no gate row behind it -- and nothing else in this platform
+# would ever notice, because a missing row is not a wrong row.
+#
+# 4 December 2026 is why this exists. The mine's own MTD read 1,123.600 MT
+# over 95 lorries; the dashboard read 1,111.770 over 94. Stack K263004484 had
+# 62 lab lots for 734.160 MT and 61 gate trips for 722.330 -- one truck,
+# 11.830 MT, gate-in GE/2627/00080720, absent from the feed entirely while the
+# numbers either side of it were present. The figure was not wrong by a rule;
+# it was short by a row.
+#
+# -- WHY ONLY lab > gate IS A FINDING ---------------------------------------
+# The other direction is normal and must not be raised. A truck that left
+# yesterday has not been assayed yet, so gate legitimately runs ahead: on
+# 3 December one SUKINDA load (11.950 MT) sat in the gate with no lot. And a
+# duplicate delivery makes the raw gate exceed the lab by one -- which is why
+# this counts trips AFTER the one-row-per-truck rule, exactly as the tonnage
+# does. Measured over 69 batches since 1 September 2026: 66 agree to the lot,
+# one is the gap above, and the two others are those two explained cases.
+#
+# The settle lag is for the same reason in reverse. A gate row can arrive
+# late, so a batch still being despatched would flag and then un-flag itself.
+# Nothing is judged until its last truck is a couple of days old.
+_LAB_PLANT = "1200"
+
+#: Days a batch's last truck must be in the past before a shortfall is
+#: believed. Guards against a gate row that is merely late.
+_LOT_GAP_SETTLE_DAYS = 2
+
+_LOT_GAP_SQL = """
+WITH lab AS (
+    SELECT batch, COUNT(*) AS lots, SUM(actual_lot_quantity) AS lab_mt
+      FROM (SELECT DISTINCT batch, lot_number, actual_lot_quantity
+              FROM sap_odata_api.pp_quality_inspection
+             WHERE plant = :plant
+               AND batch IS NOT NULL AND TRIM(batch) <> ''
+               AND actual_lot_quantity IS NOT NULL) x
+     GROUP BY batch
+), horizon AS (
+    -- THE GATE TABLE'S HISTORY STARTS LATER THAN THE LAB'S. Its first mines
+    -- trip is 1 April 2024; the lab goes back to 21 February. Two stacks were
+    -- already being despatched when the feed began -- C243004850 and
+    -- C243004934 -- and they read as 26 and 84 "missing" loads, 1,295 MT, for
+    -- the plain reason that their earlier trucks were never loaded here at
+    -- all. Judging only batches that started AFTER the table did removes
+    -- both, and does it without a date written into the file that would rot
+    -- if the feed were ever reloaded further back.
+    SELECT MIN(gateoutdate) AS first_day
+      FROM sap_odata_api.zsd_outbound_despatch
+     WHERE customerno IN ('BAL', 'JABAMOYEE')
+), gate AS (
+    SELECT batch,
+           COUNT(*)                                                  AS trips,
+           SUM(CAST(NULLIF(TRIM(netweight), '') AS numeric(16,3)))   AS gate_mt,
+           MAX(gateoutdate)                                          AS last_out,
+           MIN(gateoutdate)                                          AS first_out
+      FROM sap_odata_api.zsd_outbound_despatch
+     WHERE customerno IN ('BAL', 'JABAMOYEE')
+       AND batch IS NOT NULL AND TRIM(batch) <> ''
+       AND {despatched}
+       AND (COALESCE(weighbridge, '') = :wb
+            OR COALESCE(transporter, '') LIKE :hauler)
+       AND {one_truck}
+     GROUP BY batch
+)
+SELECT g.batch, g.last_out, l.lots, g.trips,
+       l.lots   - g.trips   AS lot_gap,
+       l.lab_mt - g.gate_mt AS mt_gap
+  FROM gate g
+  JOIN lab  l ON l.batch = g.batch
+ CROSS JOIN horizon h
+ WHERE l.lots > g.trips
+   AND g.first_out > h.first_day
+   AND g.last_out <= CURRENT_DATE - CAST(:settle AS integer)
+ ORDER BY g.last_out DESC
+"""
+
 
 _DUPLICATE_SQL = """
 SELECT COUNT(*) AS groups, MAX(d) AS last_seen
@@ -539,8 +651,8 @@ def _despatch_integrity(pg: Session | None, today: date) -> list[dict[str, Any]]
         rows = pg.execute(text(_PHANTOM_SQL),
                           {"lag": _HEADER_LAG_DAYS}).fetchall()
         cutoff = today - timedelta(days=_PHANTOM_WINDOW_DAYS)
-        recent = [r for r in rows if _as_date(r.gateindate)
-                  and _as_date(r.gateindate) >= cutoff]
+        recent = [r for r in rows if _as_date(r.gateoutdate)
+                  and _as_date(r.gateoutdate) >= cutoff]
         older = len(rows) - len(recent)
         tonnage = round(sum(float(r.mt or 0) for r in recent), 2)
         if recent:
@@ -569,7 +681,7 @@ def _despatch_integrity(pg: Session | None, today: date) -> list[dict[str, Any]]
                     "it, and deleting it in SAP does not reach us, so it has "
                     "to be found by asking whether the delivery still exists.",
             "items": [{
-                "date": _d(_as_date(r.gateindate)) if _as_date(r.gateindate) else None,
+                "date": _d(_as_date(r.gateoutdate)) if _as_date(r.gateoutdate) else None,
                 "gate_in": r.gateinno, "vehicle": r.vehicleno,
                 "delivery_no": r.dn, "tonnage": float(r.mt or 0),
                 "batch": (r.batch or "").strip() or None,
@@ -605,6 +717,72 @@ def _despatch_integrity(pg: Session | None, today: date) -> list[dict[str, Any]]
         })
     except Exception:
         logger.warning("despatch duplicate check failed", exc_info=True)
+        try:
+            pg.rollback()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    # -- assayed, despatched, and never given a gate row ---------------------
+    try:
+        from app.services.despatch import MINES_HAULIER_PARAMS
+        from app.services.sap_source import DESPATCHED, one_row_per_truck
+
+        sql = _LOT_GAP_SQL.format(
+            despatched=DESPATCHED.lower(),
+            one_truck=one_row_per_truck("sap_odata_api.zsd_outbound_despatch"),
+        )
+        rows = pg.execute(text(sql),
+                          {"plant": _LAB_PLANT,
+                           "settle": _LOT_GAP_SETTLE_DAYS,
+                           **MINES_HAULIER_PARAMS}).fetchall()
+        cutoff = today - timedelta(days=_PHANTOM_WINDOW_DAYS)
+        recent = [r for r in rows
+                  if _as_date(r.last_out) and _as_date(r.last_out) >= cutoff]
+        older = len(rows) - len(recent)
+        loads = sum(int(r.lot_gap or 0) for r in recent)
+        tonnage = round(sum(float(r.mt_gap or 0) for r in recent), 2)
+        if recent:
+            detail = (f"{loads} assayed load{'s' if loads != 1 else ''} "
+                      f"({tonnage:,.2f} MT) across "
+                      f"{len(recent)} stack{'s' if len(recent) != 1 else ''} "
+                      f"{'has' if loads == 1 else 'have'} a lab lot but NO "
+                      f"gate record, so the despatch figures are short by "
+                      f"that much. The mine's own register will have "
+                      f"{'it' if loads == 1 else 'them'}; SAP does not.")
+        elif older:
+            detail = (f"None in the last {_PHANTOM_WINDOW_DAYS} days. "
+                      f"{older} older stack{'s' if older != 1 else ''} "
+                      f"still short in the history.")
+        else:
+            detail = ("Every assayed load has a gate record. Lab lots and "
+                      "gate trips agree on every stack.")
+        out.append({
+            "key": "despatch_missing_gate_rows",
+            "label": "Despatch: assayed loads with no gate record",
+            "sections": list(_DESPATCH_SECTIONS),
+            "status": WARN if recent else OK,
+            "count": loads, "older_count": older,
+            "tonnage": tonnage,
+            "detail": detail,
+            "note": "The lab files one inspection lot per truck-load, from a "
+                    "different system to the gate register. More lots than "
+                    "trips on a stack means a load was weighed, assayed and "
+                    "sent with no gate row behind it -- which no check on the "
+                    "gate table alone could ever see, because a missing row "
+                    "is not a wrong row. Give it to the SAP team with the "
+                    "stack number; the gate-in it should sit on is the one "
+                    "absent from the day's sequence.",
+            "items": [{
+                "date": _d(_as_date(r.last_out)) if _as_date(r.last_out) else None,
+                "batch": (r.batch or "").strip() or None,
+                "lab_lots": int(r.lots or 0),
+                "gate_trips": int(r.trips or 0),
+                "missing_loads": int(r.lot_gap or 0),
+                "tonnage": round(float(r.mt_gap or 0), 3),
+            } for r in recent[:20]],
+        })
+    except Exception:
+        logger.warning("despatch missing-gate-row check failed", exc_info=True)
         try:
             pg.rollback()
         except Exception:                                   # noqa: BLE001

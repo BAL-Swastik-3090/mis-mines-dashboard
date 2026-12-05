@@ -74,7 +74,8 @@ MINES_HAULIER_SQL = "(COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '
 MINES_HAULIER_PARAMS = {"wb": "WEIGH BRIDGE - 4", "hauler": "SHREE GANESH%"}
 from datetime import date, timedelta
 from sqlalchemy.orm import Session
-from app.services.sap_source import one_row_per_truck, sap_one, sap_rows
+from app.services.sap_source import (DESPATCHED, one_row_per_truck,
+                                     sap_one, sap_rows)
 from sqlalchemy import text
 from app.services.plan_source import plan_one, plan_rows
 
@@ -133,23 +134,24 @@ _ONE_TRUCK = one_row_per_truck()
 
 _ACTUAL_SQL = f"""
     SELECT
-        z.GATEINDATE                                                          AS dt,
+        z.GATEOUTDATE                                                         AS dt,
         COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'BAL'       THEN z.NETWEIGHT END), 0) AS bal_actual,
         COALESCE(SUM(CASE WHEN z.CUSTOMERNO = 'JABAMOYEE' THEN z.NETWEIGHT END), 0) AS suk_actual,
         COALESCE(SUM(z.NETWEIGHT), 0)                                               AS total_actual
     FROM (
         SELECT DELIVERYNO,
                MAX(CUSTOMERNO)  AS CUSTOMERNO,
-               MAX(GATEINDATE)  AS GATEINDATE,
+               MAX(GATEOUTDATE) AS GATEOUTDATE,
                MAX(CAST(NULLIF(TRIM(NETWEIGHT),'') AS DECIMAL(16,3))) AS NETWEIGHT
         FROM zsd_outbound_despatch
-        WHERE GATEINDATE BETWEEN :f AND :t
+        WHERE GATEOUTDATE BETWEEN :f AND :t
+          AND {DESPATCHED}
           AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
           AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
           AND {_ONE_TRUCK}
         GROUP BY DELIVERYNO
     ) z
-    GROUP BY z.GATEINDATE
+    GROUP BY z.GATEOUTDATE
     ORDER BY dt
 """
 
@@ -181,7 +183,8 @@ def get_actuals_summary(db: Session, from_date: date, to_date: date) -> dict:
                    MAX(CUSTOMERNO) AS CUSTOMERNO,
                    MAX(CAST(NULLIF(TRIM(NETWEIGHT),'') AS DECIMAL(16,3))) AS NETWEIGHT
             FROM zsd_outbound_despatch
-            WHERE GATEINDATE BETWEEN :f AND :t
+            WHERE GATEOUTDATE BETWEEN :f AND :t
+              AND {DESPATCHED}
               AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
               AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
               AND {_ONE_TRUCK}

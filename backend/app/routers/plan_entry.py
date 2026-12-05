@@ -36,11 +36,13 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import (APIRouter, Body, Depends, File, Form, HTTPException,
+                     Query, Request, UploadFile)
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db
+from app.services import plan_sheet
 
 router = APIRouter(prefix="/api/plan-entry", tags=["Plan Entry"])
 
@@ -152,6 +154,186 @@ def _plan(kind: str) -> Plan:
     return p
 
 
+# ── WHAT A ROW HAS TO SATISFY ───────────────────────────────────────────────
+# Two levels, and the difference matters.
+#
+# An ERROR is something the DATABASE will refuse. Every one below mirrors a
+# CHECK constraint on the table. Before this existed the screen sent the row,
+# Postgres refused it, and the person got a 500 with a constraint name in it —
+# "cobp_plan_check" told nobody that they had typed more shutdown hours than
+# there are hours in the day.
+#
+# A WARNING is something that is probably a typo but is sometimes just true.
+# HG+MG+LG equals Ore on 4,142 of the 4,151 filed excavation rows; the other
+# nine are real. So it is said out loud and not refused — a rule enforced
+# against history that disagrees with it is a rule that will be worked around.
+#
+# Each returns a message or None, and names the column it is about so the
+# screen can put the mark on the right cell.
+
+def _num(rec: dict, col: str) -> float | None:
+    v = rec.get(col)
+    return None if v is None else float(v)
+
+
+def _rules_cobp(rec: dict) -> list[dict]:
+    out: list[dict] = []
+    avail, down = _num(rec, "total_avail_hr"), _num(rec, "shutdown_hr")
+    if avail is not None and down is not None and down > avail:
+        out.append({"level": "error", "column": "shutdown_hr",
+                    "message": f"Shutdown {down:g} hr is more than the "
+                               f"{avail:g} hr available."})
+    wr = _num(rec, "weight_recovery")
+    if wr is not None and not (0 <= wr <= 100):
+        out.append({"level": "error", "column": "weight_recovery",
+                    "message": f"Weight recovery {wr:g} is not a percentage."})
+    cap, feed = _num(rec, "throughput_capacity"), _num(rec, "planned_feed_rate")
+    if cap is not None and feed is not None and feed > cap:
+        # 236 of 238 rows plan BELOW capacity -- migration 127 proved the two
+        # columns are not the same thing. Above it is possible, not usual.
+        out.append({"level": "warning", "column": "planned_feed_rate",
+                    "message": f"Planned feed {feed:g} is above the "
+                               f"{cap:g} capacity."})
+    fg = _num(rec, "feed_grade_cr2o3")
+    cg = _num(rec, "concentrate_grade_cr2o3")
+    if fg is not None and cg is not None and cg <= fg:
+        out.append({"level": "warning", "column": "concentrate_grade_cr2o3",
+                    "message": f"Concentrate {cg:g}% is not above the feed's "
+                               f"{fg:g}%. Beneficiation raises the grade."})
+    return out
+
+
+def _rules_excavation(rec: dict) -> list[dict]:
+    out: list[dict] = []
+    sh = str(rec.get("shift") or "").strip().upper()
+    if sh and sh not in ("A", "B", "C"):
+        out.append({"level": "error", "column": "shift",
+                    "message": f"'{sh}' is not a shift. The mine works A, B "
+                               "and C."})
+    ore = _num(rec, "ore_qty")
+    parts = [_num(rec, c) for c in ("hg_qty", "mg_qty", "lg_qty")]
+    if ore is not None and any(p is not None for p in parts):
+        total = sum(p or 0.0 for p in parts)
+        if abs(total - ore) > 0.01:
+            out.append({"level": "warning", "column": "ore_qty",
+                        "message": f"HG+MG+LG is {total:g}, but Ore is "
+                                   f"{ore:g}."})
+    return out
+
+
+RULES = {"cobp": _rules_cobp, "excavation": _rules_excavation}
+
+
+def _check_record(p: Plan, rec: dict) -> list[dict]:
+    """Every rule for this plan, against one prepared row."""
+    fn = RULES.get(p.kind)
+    return fn(rec) if fn else []
+
+
+def _prepare(p: Plan, rows: list[dict], first: date, last: date,
+             month: str) -> tuple[list[dict], list[dict]]:
+    """Rows from the wire into rows for the table, and everything wrong.
+
+    ONE PREPARE, TWO CALLERS. The save path and the dry-run both come through
+    here, so what the screen marks in red before you press File is computed by
+    the same code that decides whether File succeeds. The first version had
+    the checks only in save, and the screen's own idea of a valid row drifted
+    from the server's within a week.
+
+    It COLLECTS rather than raising. The caller decides whether a problem
+    stops the write.
+    """
+    editable = {c for c, _h, _g in p.columns}
+    prepared: list[dict] = []
+    problems: list[dict] = []
+    seen: dict[tuple, int] = {}
+
+    def note(i: int, level: str, column: str | None, message: str) -> None:
+        problems.append({"row": i, "level": level, "column": column,
+                         "message": message})
+
+    for i, raw in enumerate(rows, start=1):
+        rec: dict[str, Any] = {}
+        try:
+            d = date.fromisoformat(str(raw.get(p.date_col, "")).strip()[:10])
+        except ValueError:
+            note(i, "error", p.date_col,
+                 f"'{raw.get(p.date_col)}' is not a date.")
+            continue
+        if not (first <= d <= last):
+            note(i, "error", p.date_col,
+                 f"{d.isoformat()} is not in {month}. A sheet for the wrong "
+                 "month is a mistake, not something to be accommodated.")
+            continue
+        rec[p.date_col] = d
+
+        bad_key = False
+        for col, heading in p.extra_key:
+            v = raw.get(col)
+            if v is None or str(v).strip() == "":
+                note(i, "error", col, f"{heading} is needed to name the row.")
+                bad_key = True
+                continue
+            if col.endswith("_id"):
+                try:
+                    rec[col] = int(v)
+                except (TypeError, ValueError):
+                    note(i, "error", col, f"{heading} '{v}' is not a number.")
+                    bad_key = True
+            else:
+                rec[col] = str(v).strip().upper()
+        if bad_key:
+            continue
+
+        # THE SAME ROW TWICE IN ONE PAYLOAD. The upsert would apply both and
+        # keep the last, silently, so the person would see one of their two
+        # figures and never learn which.
+        key = tuple(rec[c] for c in p.key_columns)
+        if key in seen:
+            note(i, "error", None,
+                 f"This is the same row as row {seen[key]}. "
+                 + ("A day can have only one plan." if not p.extra_key else
+                    "A day, shift and face together can have only one plan."))
+            continue
+        seen[key] = i
+
+        # ── ABSENT IS NOT BLANK ─────────────────────────────────────────
+        # A column the caller did not mention is left as it is stored. A
+        # column sent as "" is cleared. The two are different intentions and
+        # the first version of this conflated them: a row posted with two
+        # figures wiped the other eleven, so pasting one corrected column into
+        # a filled month erased the rest of that day. The test caught it on
+        # 2 November -- suk_mg_qty 154.04 vanished to nothing.
+        for col in editable:
+            if col not in raw:
+                continue
+            v = raw.get(col)
+            if v is None or str(v).strip() == "":
+                rec[col] = None
+                continue
+            if col in p.text_columns:
+                rec[col] = str(v).strip()[:200]
+                continue
+            try:
+                num = float(str(v).replace(",", "").strip())
+            except ValueError:
+                note(i, "error", col,
+                     f"'{v}' is not a number. A unit typed into a figure is "
+                     "how the old MySQL column came to hold '292 cum'.")
+                continue
+            if num < 0:
+                note(i, "error", col, f"{num:g} is negative. A plan cannot "
+                                      "be less than nothing.")
+                continue
+            rec[col] = num
+
+        for problem in _check_record(p, rec):
+            note(i, problem["level"], problem["column"], problem["message"])
+        prepared.append(rec)
+
+    return prepared, problems
+
+
 def _actor(request: Request) -> str:
     return getattr(request.state, "emp_id", None) or "unknown"
 
@@ -232,6 +414,28 @@ def get_month(kind: str, request: Request,
         d["computed"] = gen_rows.get(tuple(r[k] for k in p.key_columns), {})
         out.append(d)
 
+    # ── WHAT THE MONTH ADDS UP TO ───────────────────────────────────────────
+    # The mine checks a filed month against the total on its own sheet. Until
+    # now that meant exporting the grid and summing it in Excel, which is both
+    # a round trip and a second place for the figure to come out different.
+    # Summed HERE, over the same rows the screen is showing, including the
+    # generated columns -- so the Grand Total on screen is the database's own
+    # and not the browser's arithmetic.
+    def _sum(col: str) -> float | None:
+        vals = [r[col] for r in out if r.get(col) is not None]
+        if not vals:
+            vals = [r["computed"].get(col) for r in out
+                    if r.get("computed", {}).get(col) is not None]
+        return round(sum(float(v) for v in vals), 3) if vals else None
+
+    totals = {c: _sum(c) for c, _h, _g in p.columns if c not in p.text_columns}
+    totals.update({c: _sum(c) for c in generated})
+
+    days_filed = sorted({r[p.date_col] for r in out})
+    all_days = [date.fromordinal(o)
+                for o in range(first.toordinal(), last.toordinal() + 1)]
+    missing = [d.isoformat() for d in all_days if d not in set(days_filed)]
+
     return {
         "kind": p.kind, "label": p.label, "month": month,
         "from": first.isoformat(), "to": last.isoformat(),
@@ -247,6 +451,10 @@ def get_month(kind: str, request: Request,
         "generated": generated,
         "count": len(out),
         "rows": out,
+        "totals": totals,
+        "days_in_month": len(all_days),
+        "days_filed": len(days_filed),
+        "days_missing": missing,
         "may_edit": p.edit_perm in (getattr(request.state, "permissions", None) or set()),
         "may_delete": DELETE in (getattr(request.state, "permissions", None) or set()),
     }
@@ -270,52 +478,16 @@ def save_month(kind: str, request: Request,
     # A month is one action to the person who pasted it. Half a month stored
     # behind a rejected row is worse than nothing stored, because it looks
     # complete.
-    prepared: list[dict] = []
-    for i, raw in enumerate(rows, start=1):
-        rec: dict[str, Any] = {}
-        try:
-            d = date.fromisoformat(str(raw.get(p.date_col, "")).strip()[:10])
-        except ValueError:
-            raise HTTPException(400, f"Row {i}: '{raw.get(p.date_col)}' is not a date.")
-        if not (first <= d <= last):
-            raise HTTPException(
-                400, f"Row {i}: {d.isoformat()} is not in {month}. "
-                     "A sheet for the wrong month is a mistake, not something "
-                     "to be accommodated.")
-        rec[p.date_col] = d
-        for col, heading in p.extra_key:
-            v = raw.get(col)
-            if v is None or str(v).strip() == "":
-                raise HTTPException(400, f"Row {i}: {heading} is needed to name the row.")
-            rec[col] = int(v) if col.endswith("_id") else str(v).strip()
-        # ── ABSENT IS NOT BLANK ─────────────────────────────────────────
-        # A column the caller did not mention is left as it is stored. A
-        # column sent as "" is cleared. The two are different intentions and
-        # the first version of this conflated them: a row posted with two
-        # figures wiped the other eleven, so pasting one corrected column into
-        # a filled month erased the rest of that day. The test caught it on
-        # 2 November -- suk_mg_qty 154.04 vanished to nothing.
-        for col in editable:
-            if col not in raw:
-                continue
-            v = raw.get(col)
-            if v is None or str(v).strip() == "":
-                rec[col] = None
-                continue
-            if col in p.text_columns:
-                rec[col] = str(v).strip()[:200]
-                continue
-            try:
-                num = float(str(v).replace(",", "").strip())
-            except ValueError:
-                raise HTTPException(
-                    400, f"Row {i}: '{v}' is not a number for {col}. "
-                         "A unit typed into a figure is how the old MySQL "
-                         "column came to hold '292 cum'.")
-            if num < 0:
-                raise HTTPException(400, f"Row {i}: {col} cannot be negative.")
-            rec[col] = num
-        prepared.append(rec)
+    prepared, problems = _prepare(p, rows, first, last, month)
+    errors = [x for x in problems if x["level"] == "error"]
+    if errors:
+        # 422, and EVERY problem. The request was well formed; its contents
+        # were not. A person correcting a month wants the list, not the first
+        # one thirty times over.
+        raise HTTPException(422, {
+            "message": f"{len(errors)} problem(s) stopped this from being "
+                       f"filed. Nothing was saved.",
+            "problems": problems})
 
     # ── ONE TRANSACTION ─────────────────────────────────────────────────────
     key = p.key_columns
@@ -391,6 +563,121 @@ def save_month(kind: str, request: Request,
     db.commit()
     return {"kind": p.kind, "month": month, "saved": saved,
             "fields_changed": changed_fields, "filed_by": who}
+
+
+@router.post("/{kind}/check", summary="What is wrong with these rows")
+def check_month(kind: str, request: Request,
+                month: str = Body(..., embed=True),
+                rows: list[dict] = Body(..., embed=True)) -> dict:
+    """The save path's own verdict, without saving.
+
+    The screen calls this as the person types so a problem is marked on the
+    cell rather than discovered on File. It runs _prepare, which IS the save
+    path's preparation, so the two cannot disagree.
+    """
+    _require(request, VIEW, f"read the {_plan(kind).label.lower()}")
+    p = _plan(kind)
+    first, last = _month_bounds(month)
+    prepared, problems = _prepare(p, rows, first, last, month)
+    return {
+        "kind": p.kind, "month": month,
+        "rows_checked": len(rows),
+        "rows_ok": len(prepared),
+        "errors": sum(1 for x in problems if x["level"] == "error"),
+        "warnings": sum(1 for x in problems if x["level"] == "warning"),
+        "problems": problems,
+        "may_file": not any(x["level"] == "error" for x in problems),
+    }
+
+
+@router.get("/{kind}/template", summary="An empty month, as a workbook")
+def template(kind: str, request: Request,
+             month: str = Query(..., description="YYYY-MM"),
+             db: Session = Depends(get_minehub_db)):
+    """The month, dated and headed, with the figures blank.
+
+    THE EXCAVATION TEMPLATE CARRIES LAST MONTH'S SHAPE. That plan is filed per
+    day per shift per face -- fourteen rows a day in November -- and a
+    template listing only the days would make somebody rebuild that structure
+    by hand every month. The shape comes from the most recent month that has
+    any rows, so a template is useful from the first time it is downloaded.
+    """
+    from fastapi.responses import Response
+
+    _require(request, VIEW, f"read the {_plan(kind).label.lower()}")
+    p = _plan(kind)
+    first, _last = _month_bounds(month)
+
+    shape = None
+    if p.extra_key:
+        cols = ", ".join(c for c, _h in p.extra_key)
+        prev = db.execute(text(f"""
+            SELECT DISTINCT {cols} FROM minehub.{p.table}
+             WHERE {p.date_col} = (
+                   SELECT max({p.date_col}) FROM minehub.{p.table}
+                    WHERE {p.date_col} < :f)
+             ORDER BY {cols}"""), {"f": first}).mappings().all()
+        shape = [dict(r) for r in prev]
+
+    data = plan_sheet.build_template(p, first.year, first.month, shape)
+    name = f"{p.kind}-plan-{month}.xlsx"
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument."
+                   "spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.post("/{kind}/upload", summary="Read a workbook, and say what is in it")
+async def upload(kind: str, request: Request,
+                 month: str = Form(..., description="YYYY-MM"),
+                 file: UploadFile = File(...)) -> dict:
+    """Parse an uploaded month and return it for review. NOTHING IS SAVED.
+
+    The person sees the rows and every problem, then presses File, which goes
+    through PUT like any other save. Parsing and writing are deliberately two
+    steps: an upload that wrote on arrival would make "let me see what is in
+    this file" an irreversible act.
+    """
+    p = _plan(kind)
+    _require(request, p.edit_perm, f"file the {p.label.lower()}")
+    first, _last = _month_bounds(month)
+
+    name = (file.filename or "").lower()
+    if not name.endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Please choose an Excel file (.xlsx).")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "That file is empty.")
+    if len(data) > plan_sheet.MAX_UPLOAD:
+        raise HTTPException(400, "That file is larger than 5 MB — a month's "
+                                 "plan should be a few kilobytes.")
+
+    try:
+        read = plan_sheet.parse(p, data, first.year, first.month)
+    except plan_sheet.SheetError as e:
+        raise HTTPException(422, {"message": "That file could not be read as "
+                                             f"a {p.label.lower()}.",
+                                  "problems": e.problems}) from e
+
+    # The rows the sheet gave, put through the save path's own checks, so the
+    # preview says exactly what File would say.
+    prepared, problems = _prepare(p, read["rows"], first, _last, month)
+    for i, text_problem in enumerate(read["problems"]):
+        problems.append({"row": None, "level": "error", "column": None,
+                         "message": text_problem})
+
+    return {
+        "kind": p.kind, "month": month, "filename": file.filename,
+        "sheet": read["sheet"], "header_row": read["header_row"],
+        "columns_missing": read["columns_missing"],
+        "rows": read["rows"],
+        "rows_read": len(read["rows"]),
+        "errors": sum(1 for x in problems if x["level"] == "error"),
+        "warnings": sum(1 for x in problems if x["level"] == "warning"),
+        "problems": problems,
+        "may_file": not any(x["level"] == "error" for x in problems),
+    }
 
 
 @router.delete("/{kind}", summary="Remove one filed day")

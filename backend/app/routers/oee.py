@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from datetime import date
 
 from app.database import get_db
+from app.minehub_db import get_minehub_db
 from app.schemas.oee import OEEResponse, TipperOEEResponse
 import app.services.oee as svc
 from app.services.report_window import clamp
@@ -68,13 +69,18 @@ def tipper_oee(
     from_date: date = Query(default=None),
     to_date:   date = Query(default=None),
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
-    """OEE for the tipper fleet, split into old (MAN) and new (PRIMA)."""
+    """OEE for the tipper fleet, split into old (MAN) and new (PRIMA).
+
+    Two databases: the shift log and the SAP breakdowns are still in the shared
+    MySQL, the Technoton engine hours moved to minehub on 17 November 2026.
+    """
     from_date, to_date = _window(from_date, to_date)
 
     # Spread, never name the keys — see get_oee above for what naming them cost.
     return TipperOEEResponse(from_date=from_date, to_date=to_date,
-                             **get_tipper_oee(db, from_date, to_date))
+                             **get_tipper_oee(db, mh, from_date, to_date))
 
 
 @router.get("/lcm")

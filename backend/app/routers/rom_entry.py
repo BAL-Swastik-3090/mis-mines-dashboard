@@ -323,6 +323,15 @@ def _clean_row(item: dict, i: int) -> dict:
     # existing day became unsavable. Check that again before adding another.
     moisture = num("moisture_pct", "moisture", True, 0, 100)
 
+    # WHERE THE PARCEL WENT. Defaulted rather than required, because every
+    # row filed before migration 145 is FINES and a client that has not been
+    # updated must not be able to blank it -- the column is NOT NULL.
+    dest = str(item.get("destination") or rom.DEFAULT_DESTINATION).strip().upper()
+    if dest not in rom.DESTINATIONS:
+        raise HTTPException(
+            400, f"{where}: destination must be "
+                 f"{' or '.join(rom.DESTINATIONS)} — got {dest!r}.")
+
     return {
         "rom_id": item.get("rom_id"),
         "shift": shift,
@@ -339,6 +348,7 @@ def _clean_row(item: dict, i: int) -> dict:
         "moisture_source": "MEASURED" if moisture is not None else None,
         "cr2o3_pct": num("cr2o3_pct", "Cr2O3%", True, 0, 100),
         "feo_pct": num("feo_pct", "FeO%", True, 0, 100),
+        "destination": dest,
     }
 
 
@@ -361,7 +371,8 @@ def save_day(request: Request, body: dict = Body(...),
 
     before = {r["rom_id"]: r for r in pg.execute(text("""
         SELECT rom_id, shift, location_id, trips, qty_mt, moisture_pct,
-               moisture_source, cr2o3_pct, feo_pct, block_cr2o3_pct
+               moisture_source, cr2o3_pct, feo_pct, destination,
+               block_cr2o3_pct
           FROM minehub.mines_rom_entry WHERE on_date = :d
     """), {"d": on_date}).mappings()}
 
@@ -379,6 +390,41 @@ def save_day(request: Request, body: dict = Body(...),
                  f"model filed by Geology. Remove those rows one at a time so "
                  f"it is deliberate, or leave them in place.")
 
+    # ── AND THE OTHER THING IT REFUSES ──────────────────────────────────────
+    # Material marked COB never goes onto an ore stack (the mine, 4 Dec 2026).
+    # That makes a COB sample with a line on an ore stack an ERROR STATE, not
+    # a case to reconcile -- so it is caught here rather than merged somewhere.
+    #
+    # It is a live risk precisely because of how the mark is used: the row is
+    # filed the day it is dug and re-routed days later when the lab comes back
+    # low. By then it may already have been stacked. Letting that through
+    # would drop the tonnage out of AMIRA's Ore ROM while the ore stack built
+    # from it still counts -- ROM below ROM Stack, and the loss between them
+    # negative. That is the same shape as the bug the LG decision fixed on
+    # 3 Dec 2026, and it is worth refusing by name rather than rediscovering.
+    #
+    # Spans mines_rom_entry, _stack_line and _stack, so no CHECK can hold it;
+    # migration 145 says to look here.
+    turning_cob = [r["rom_id"] for r in rows
+                   if r["rom_id"] and r["destination"] == "COB"
+                   and before[r["rom_id"]]["destination"] != "COB"]
+    if turning_cob:
+        stacked = pg.execute(text("""
+            SELECT n.rom_id, s.stack_no, s.created_on, s.material_type
+              FROM minehub.mines_rom_stack_line n
+              JOIN minehub.mines_rom_stack s ON s.stack_id = n.stack_id
+             WHERE n.rom_id = ANY(:ids) AND s.material_type <> 'COB'
+             ORDER BY s.created_on, s.stack_no
+        """), {"ids": turning_cob}).mappings().all()
+        if stacked:
+            names = ", ".join(
+                f"{r['stack_no']} of {r['created_on']:%d %b %Y}" for r in stacked)
+            raise HTTPException(
+                409, f"{len(stacked)} sample(s) being marked COB are already on "
+                     f"an ore stack ({names}). Material that goes to the COB "
+                     f"plant is not stacked as ore — take the line off that "
+                     f"stack first, or leave the sample as FINES.")
+
     inserted = updated = 0
     try:
         for r in rows:
@@ -391,6 +437,7 @@ def save_day(request: Request, body: dict = Body(...),
                            moisture_pct = :moisture_pct,
                            moisture_source = :moisture_source,
                            cr2o3_pct = :cr2o3_pct, feo_pct = :feo_pct,
+                           destination = :destination,
                            updated_by = :a, updated_at = now()
                      WHERE rom_id = :rom_id
                 """), {**r, "a": actor})
@@ -404,10 +451,11 @@ def save_day(request: Request, body: dict = Body(...),
                     INSERT INTO minehub.mines_rom_entry
                            (on_date, shift, location_id, trips, qty_mt,
                             moisture_pct, moisture_source,
-                            cr2o3_pct, feo_pct, rom_entry_id, updated_by)
+                            cr2o3_pct, feo_pct, destination,
+                            rom_entry_id, updated_by)
                     VALUES (:d, :shift, :location_id, :trips, :qty_mt,
                             :moisture_pct, :moisture_source,
-                            :cr2o3_pct, :feo_pct, :a, :a)
+                            :cr2o3_pct, :feo_pct, :destination, :a, :a)
                  RETURNING rom_id
                 """), {**r, "d": on_date, "a": actor}).scalar()
                 rom.log(pg, new_id, on_date, "INSERT", "ROM", None,

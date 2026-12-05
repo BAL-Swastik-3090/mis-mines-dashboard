@@ -180,32 +180,37 @@ def _records(db: Session, f: date, t: date) -> list[dict]:
     return [dict(r._mapping) for r in rows]
 
 
-def _engine_hours(db: Session, f: date, t: date) -> dict[str, float]:
+def _engine_hours(mh: Session, f: date, t: date) -> dict[str, float]:
     """Operating hours per machine, so breakdown COUNTS can become RATES.
 
-    Two traps, both already paid for once in the Equipment section:
+    Reads minehub, where the Technoton feed moved on 17 November 2026. The
+    Why-Why register itself is still in the shared MySQL, so compute_whywhy
+    holds both sessions and this is the only part that takes the minehub one.
 
-      * engine_hours is a TIME column, not a number. SUM()ing it directly yields
-        nonsense in the millions; it has to go through TIME_TO_SEC()/3600.
-      * report_date is a DATETIME stamped 23:45:59, so the range is half-open on
-        the day after `t` — a BETWEEN drops the last day of every window.
+    Three traps, all already paid for once in the Equipment section:
 
-    Rows are deduplicated on the latest tripDate per machine-day, matching the
-    Equipment section exactly, so the two never disagree on a machine's hours.
+      * engine_hours is TEXT holding 'H:MM:SS', not a number. SUM()ing it
+        directly yields nonsense in the millions; it has to be parsed, which
+        under Postgres means casting to interval rather than TIME_TO_SEC.
+      * report_date is a timestamp stamped 23:45:59, so the range is half-open
+        on the day after `t` — a BETWEEN drops the last day of every window.
+      * the minute feed is cumulative within a day, so it must be reduced to one
+        row per machine-day before anything is summed. That used to be a join
+        back on MAX(tripDate); the _daily table is that row, keyed on
+        (report_date, vehicle_desc), so the join is gone.
+
+    Same source and same shape as _last_snap_tipper in services/equipment.py,
+    which is why the Equipment and Why-Why screens never disagree on a
+    machine's hours. The two were ported together for that reason.
     """
     t_next = t + timedelta(days=1)
     out: dict[str, float] = defaultdict(float)
 
-    man = db.execute(text("""
+    man = mh.execute(text("""
         SELECT t.vehicle_desc AS m,
-               COALESCE(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 0) AS h
-        FROM mines_technoton_man_utilization t
-        JOIN (SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-                FROM mines_technoton_man_utilization
-               WHERE report_date >= :f AND report_date < :t_next
-               GROUP BY vehicle_desc, report_date) d
-          ON d.vehicle_desc = t.vehicle_desc AND d.report_date = t.report_date
-         AND d.mx = t.tripDate
+               COALESCE(SUM(EXTRACT(EPOCH FROM
+                    NULLIF(t.engine_hours, '')::interval) / 3600.0), 0) AS h
+        FROM minehub.technoton_man_utilization_daily t
         WHERE t.report_date >= :f AND t.report_date < :t_next
         GROUP BY t.vehicle_desc
     """), {"f": f, "t_next": t_next}).fetchall()
@@ -215,16 +220,11 @@ def _engine_hours(db: Session, f: date, t: date) -> dict[str, float]:
             name = f"MAN-{name[3:]}"
         out[_machine_key(name)] += _f(r.h)
 
-    rest = db.execute(text("""
+    rest = mh.execute(text("""
         SELECT t.vehicle_desc AS m,
-               COALESCE(SUM(TIME_TO_SEC(t.engine_hours) / 3600.0), 0) AS h
-        FROM mines_technoton_rest_equipment_utilization t
-        JOIN (SELECT vehicle_desc, report_date, MAX(tripDate) AS mx
-                FROM mines_technoton_rest_equipment_utilization
-               WHERE report_date >= :f AND report_date < :t_next
-               GROUP BY vehicle_desc, report_date) d
-          ON d.vehicle_desc = t.vehicle_desc AND d.report_date = t.report_date
-         AND d.mx = t.tripDate
+               COALESCE(SUM(EXTRACT(EPOCH FROM
+                    NULLIF(t.engine_hours, '')::interval) / 3600.0), 0) AS h
+        FROM minehub.technoton_rest_equipment_utilization_daily t
         WHERE t.report_date >= :f AND t.report_date < :t_next
         GROUP BY t.vehicle_desc
     """), {"f": f, "t_next": t_next}).fetchall()
@@ -806,8 +806,14 @@ def _production_loss(db: Session, f: date, t: date, recs: list[dict]) -> dict | 
     }
 
 # -- public -------------------------------------------------------------------
-def compute_whywhy(db: Session, from_date: date | None, to_date: date | None) -> dict:
-    """Every analysis point for the window, ready to chart and ready to narrate."""
+def compute_whywhy(db: Session, mh: Session,
+                   from_date: date | None, to_date: date | None) -> dict:
+    """Every analysis point for the window, ready to chart and ready to narrate.
+
+    Two sessions: `db` is the shared MySQL holding the Why-Why register
+    itself, `mh` is minehub, which has carried the Technoton engine hours
+    since 17 November 2026. Only the rate denominator comes from `mh`.
+    """
     win = resolve_window(db, from_date, to_date)
     if win["empty"]:
         return {
@@ -823,10 +829,11 @@ def compute_whywhy(db: Session, from_date: date | None, to_date: date | None) ->
     f, t = win["from"], win["to"]
     recs = _records(db, f, t)
     try:
-        hours = _engine_hours(db, f, t)
+        hours = _engine_hours(mh, f, t)
     except Exception:
-        # The rate denominator is a bonus, not the analysis. If the GPS tables are
-        # unavailable the counts still stand, so this must never fail the section.
+        # The rate denominator is a bonus, not the analysis. If the telematics
+        # tables are unavailable the counts still stand, so this must never fail
+        # the section.
         hours = {}
 
     return {

@@ -36,7 +36,17 @@ from openai import AsyncOpenAI
 from ..config import get_settings
 from ..schemas.insights import RealityCheckRow, RealityCheckResponse, InsightsResponse
 from app.services.despatch import MINES_HAULIER_PARAMS
-from app.services.sap_source import one_row_per_truck, sap_one
+from app.services.sap_source import DESPATCHED, one_row_per_truck, sap_one
+
+# one_row_per_truck() was imported here and the predicate spelled {_ONE_TRUCK}
+# in the two despatch queries below -- but the name was never bound, so both
+# raised NameError inside their own `except Exception`, and
+# _despatch_mtd_actual returned None and _despatch_split_mtd returned {} on
+# every call since the import was added. The AI digest and Reality Check have
+# shown no despatch actual at all for that whole time, silently, because a
+# missing figure there reads as "no data" rather than as a fault. Found on
+# 4 December 2026 while moving despatch onto the gate-out date.
+_ONE_TRUCK = one_row_per_truck()
 from app.services.plan_source import plan_one, plan_rows
 
 
@@ -297,7 +307,8 @@ def _despatch_mtd_actual(db: Session, from_date: date, to_date: date) -> float |
                 SELECT DELIVERYNO,
                        MAX(CAST(NULLIF(TRIM(NETWEIGHT),'') AS DECIMAL(16,3))) AS NETWEIGHT
                 FROM   zsd_outbound_despatch
-                WHERE  GATEINDATE BETWEEN :f AND :t
+                WHERE  GATEOUTDATE BETWEEN :f AND :t
+                  AND  {DESPATCHED}
                   AND  CUSTOMERNO IN ('BAL', 'JABAMOYEE')
                   AND  (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
                   AND  {_ONE_TRUCK}
@@ -565,8 +576,13 @@ def _production_daily_rows(db: Session, from_date: date, to_date: date) -> list[
     ]
 
 
-def _equipment_summary(db: Session, from_date: date, to_date: date) -> dict:
-    """Excavator fleet BD hours, active count, and estimated lost ore MT."""
+def _equipment_summary(db: Session, mh: Session,
+                       from_date: date, to_date: date) -> dict:
+    """Excavator fleet BD hours, active count, and estimated lost ore MT.
+
+    `db` is the shared MySQL, for the SAP breakdown notifications; `mh` is
+    minehub, for the Technoton sensor feed.
+    """
     try:
         days = (to_date - from_date).days + 1
         period_hrs = days * 24.0
@@ -604,12 +620,16 @@ def _equipment_summary(db: Session, from_date: date, to_date: date) -> dict:
         # Enhancement #4: cost context — BD hours → estimated lost ore MT
         lost_ore_mt = round(total_bd_hrs * _FLEET_CAP_MT_PER_HR)
 
-        sensor_row = db.execute(text("""
+        # The sensor feed is in minehub, where it moved on 17 November 2026;
+        # the breakdown notifications above are still in the shared MySQL. One
+        # settled row per machine per day, so COUNT(DISTINCT) needs no guard
+        # against the minute feed's 1440 rows.
+        sensor_row = mh.execute(text("""
             SELECT COUNT(DISTINCT vehicle_desc) AS active
-            FROM mines_technoton_rest_equipment_utilization
+            FROM minehub.technoton_rest_equipment_utilization_daily
             WHERE report_date >= :f AND report_date < :t_next
               AND vehicle_desc LIKE '%Z AXIS%'
-              AND TIME_TO_SEC(engine_hours) / 3600.0 > 0
+              AND EXTRACT(EPOCH FROM NULLIF(engine_hours, '')::interval) > 0
         """), {"f": from_date, "t_next": to_date + timedelta(days=1)}).fetchone()
         active_count = int(sensor_row.active or 0) if sensor_row else 0
 
@@ -707,7 +727,8 @@ def _despatch_split_mtd(db: Session, from_date: date, to_date: date) -> dict:
                        MAX(CUSTOMERNO) AS CUSTOMERNO,
                        MAX(CAST(NULLIF(TRIM(NETWEIGHT),'') AS DECIMAL(16,3)))  AS NETWEIGHT
                 FROM zsd_outbound_despatch
-                WHERE GATEINDATE BETWEEN :f AND :t
+                WHERE GATEOUTDATE BETWEEN :f AND :t
+                  AND {DESPATCHED}
                   AND CUSTOMERNO IN ('BAL', 'JABAMOYEE')
                   AND (COALESCE(WEIGHBRIDGE, '') = :wb OR COALESCE(TRANSPORTER, '') LIKE :hauler)
                   AND {_ONE_TRUCK}
@@ -894,7 +915,8 @@ def classify_llm_error(e: Exception, model: str, base_url: str) -> str:
     return f"{name}: {msg}"
 
 
-def build_insights_context(db: Session, from_date: date, to_date: date) -> str:
+def build_insights_context(db: Session, mh: Session,
+                           from_date: date, to_date: date) -> str:
     """Everything the model is told, assembled from the database.
 
     Pulled out of generate_insights so the streaming path builds the identical
@@ -916,7 +938,7 @@ def build_insights_context(db: Session, from_date: date, to_date: date) -> str:
     dew_rows   = _dewatering_daily_rows(db, from_date, to_date)
     dew_mtd    = _dewatering_mtd(db, from_date, to_date)
     prod_rows  = _production_daily_rows(db, from_date, to_date)
-    equip      = _equipment_summary(db, from_date, to_date)
+    equip      = _equipment_summary(db, mh, from_date, to_date)
     cob_qual   = _cob_quality_mtd(db, from_date, to_date)
     stock      = _stock_snapshot(db)
     desp_split = _despatch_split_mtd(db, from_date, to_date)
@@ -1228,7 +1250,8 @@ def _sse(event: str, payload: dict) -> str:
 
 
 async def stream_insights(
-    db: Session, from_date: date, to_date: date, use_cache: bool = True,
+    db: Session, mh: Session, from_date: date, to_date: date,
+    use_cache: bool = True,
 ) -> AsyncIterator[str]:
     """Generate insights as Server-Sent Events. Never raises into the response.
 
@@ -1252,7 +1275,7 @@ async def stream_insights(
         # Sync SQLAlchemy would block the event loop for those 10 seconds and
         # stall every other request on this worker, heartbeats included.
         task = loop.run_in_executor(
-            None, build_insights_context, db, from_date, to_date
+            None, build_insights_context, db, mh, from_date, to_date
         )
         while not task.done():
             done_set, _ = await asyncio.wait({task}, timeout=HEARTBEAT_SECONDS)
@@ -1312,7 +1335,7 @@ async def stream_insights(
             exc, settings.qwen_model, settings.qwen_base_url)})
 
 async def generate_insights(
-    db: Session, from_date: date, to_date: date,
+    db: Session, mh: Session, from_date: date, to_date: date,
     use_cache: bool = True,
 ) -> InsightsResponse:
     settings = get_settings()
@@ -1324,7 +1347,7 @@ async def generate_insights(
         if cached:
             return InsightsResponse(**{**cached, "cached": True})
 
-    context = build_insights_context(db, from_date, to_date)
+    context = build_insights_context(db, mh, from_date, to_date)
 
     # ── call BAL-AI (Qwen) ────────────────────────────────────
     client = AsyncOpenAI(

@@ -343,6 +343,15 @@ type ReservePosition = {
   filed: boolean;
   note?: string;
   declared_on?: string;
+  /** Where the opening row is stated. Equals declared_on inside the survey's
+   *  own month; the first of the month being viewed after that. */
+  opening_on?: string;
+  rolled_forward?: boolean;
+  carried: {
+    from: string; to: string; days: number; est_days: number;
+    grades: Record<string, { sap: number; est: number; total: number }>;
+    total: number;
+  } | null;
   opening: ReserveLine[];
   closing: ReserveLine[];
   depletion: {
@@ -423,8 +432,13 @@ function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
   const rows = [
     {
       key: "opening",
-      label: `Reserve as on ${niceDate(r.declared_on)}`,
-      note: "as declared",
+      label: `Reserve as on ${niceDate(r.opening_on ?? r.declared_on)}`,
+      // SAY WHICH IT IS. A month-opening figure is derived, not filed, and
+      // labelling it "as declared" would put a survey's authority behind a
+      // subtraction. The survey it came from is named instead.
+      note: r.rolled_forward
+        ? `carried from the ${shortDay(r.declared_on)} survey`
+        : "as declared",
       lines: r.opening,
       tonnage: r.totals.opening_tonnage,
       cr2o3: r.totals.opening_cr2o3,
@@ -550,9 +564,22 @@ function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
             .{estNote}
           </>
         ) : (
-          <>No production has been posted since the survey was declared, so the
-          reserve stands exactly as it was filed.</>
+          <>No production has been posted since {shortDay(dep?.from)}, so the
+          reserve stands exactly as it opened.</>
         )}{" "}
+        {/* THE MONTH OPENS WHERE THE LAST ONE CLOSED. Spelled out, because
+            the opening row no longer matches any survey on file and the first
+            question it invites is where the number came from. */}
+        {r.rolled_forward && r.carried && (
+          <>The opening row is the {shortDay(r.declared_on)} survey of{" "}
+            {formatIndian(Math.round(r.carried.total
+              + r.totals.opening_tonnage), 0)} MT less the{" "}
+            {formatIndian(Math.round(r.carried.total), 0)} MT mined over the{" "}
+            {r.carried.days} day{r.carried.days === 1 ? "" : "s"} to{" "}
+            {shortDay(r.carried.to)}, so this month opens where the last one
+            closed.{" "}
+          </>
+        )}
         <span className="text-txt-light">
           Each band&apos;s grade is held fixed as it depletes; the total is
           re-weighted by tonnage. Overburden, COB concentrate and despatch do

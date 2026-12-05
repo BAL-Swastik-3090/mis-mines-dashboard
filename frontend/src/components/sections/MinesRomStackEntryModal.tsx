@@ -77,7 +77,20 @@ type Sample = {
   cr2o3_pct: number | null; feo_pct: number | null;
   block_mrl: string | null; block_cr2o3_pct: number | null;
   ratio: number | null; stacked_mt: number | null; remaining_mt: number;
+  destination: Destination;
 };
+
+/** WHERE THE PARCEL WENT (migration 145), carried across from the ROM sample
+ *  and overridable here -- the same shape as the grade and moisture beside it,
+ *  and flagged by the same `amended` marker when it differs.
+ *
+ *  NOT this stack's material_type. That bands the HEAP (HG/MG/LG/COB) and is
+ *  chosen once on the header; this routes the PARCEL that went into it. */
+type Destination = "FINES" | "COB";
+const DESTINATIONS: { value: Destination; label: string }[] = [
+  { value: "FINES", label: "Fines" },
+  { value: "COB",   label: "COB" },
+];
 
 type ApiLine = {
   line_id: number; rom_id: number | null;
@@ -87,6 +100,7 @@ type ApiLine = {
   cr2o3_pct: number | null; feo_pct: number | null;
   moisture_pct: number | null; qty_mt: number | null;
   ratio: number | null; amended: boolean; is_shifting: boolean;
+  destination: Destination;
 };
 
 type Despatch = {
@@ -135,6 +149,7 @@ type Draft = {
   moisture_pct: string;
   qty_mt: string;
   amended: boolean;
+  destination: Destination;
 };
 
 let seq = 0;
@@ -159,13 +174,19 @@ const fromSample = (s: Sample): Draft => ({
   // nobody has to look at. Every other column here is fetched BECAUSE it was
   // measured elsewhere; this one was not measured anywhere but here.
   qty_mt: "",
+  // FETCHED, like the grade beside it. If the mine marked the sample COB on
+  // the day-wise screen, the line it becomes says so without anyone retyping.
+  destination: s.destination ?? "FINES",
   amended: false,
 });
 
 const blankShifting = (on_date: string, shift: string): Draft => ({
   key: `new-${++seq}`, line_id: null, rom_id: null, on_date, shift,
   location_id: "", block_mrl: "", block_cr2o3_pct: "",
-  cr2o3_pct: "", feo_pct: "", moisture_pct: "", qty_mt: "", amended: false,
+  cr2o3_pct: "", feo_pct: "", moisture_pct: "", qty_mt: "",
+  // Shifting material was never filed as a sample, so there is nothing to
+  // fetch and it takes the default -- which is what it has always been.
+  destination: "FINES", amended: false,
 });
 
 const toDraft = (l: ApiLine): Draft => ({
@@ -181,6 +202,7 @@ const toDraft = (l: ApiLine): Draft => ({
   feo_pct: l.feo_pct == null ? "" : String(l.feo_pct),
   moisture_pct: l.moisture_pct == null ? "" : String(l.moisture_pct),
   qty_mt: l.qty_mt == null ? "" : String(l.qty_mt),
+  destination: l.destination ?? "FINES",
   amended: l.amended,
 });
 
@@ -571,6 +593,7 @@ export default function MinesRomStackEntryModal({
           feo_pct: num(r.feo_pct),
           moisture_pct: num(r.moisture_pct),
           qty_mt: num(r.qty_mt),
+          destination: r.destination,
         })),
             }),
       });
@@ -941,6 +964,17 @@ export default function MinesRomStackEntryModal({
                           </td>
                           <td className="py-1 text-[12px] text-txt-primary">
                             {s.location}
+                            {/* SAID BEFORE IT IS PICKED, not after. The line
+                                takes the sample's destination, so a COB parcel
+                                about to go onto an ore stack is the one thing
+                                worth seeing in this list -- the mine's rule is
+                                that it never should. */}
+                            {s.destination === "COB" && (
+                              <span className="ml-1.5 px-1 rounded text-[10px] font-bold
+                                               bg-amber-100 text-amber-800">
+                                COB
+                              </span>
+                            )}
                             {already && (
                               <span className="ml-1.5 text-[10px] text-txt-muted">
                                 already on this stack
@@ -1008,6 +1042,10 @@ export default function MinesRomStackEntryModal({
                   <th className={`${TH} text-left w-[110px]`} rowSpan={2}>Date<Req /></th>
                   <th className={`${TH} text-left w-[150px]`} rowSpan={2}>Shift<Req /></th>
                   <th className={`${TH} text-left min-w-[140px]`} rowSpan={2}>Location</th>
+                  {/* Fetched from the sample with the grade, and overridable
+                      here. It is the PARCEL's destination, not the stack's
+                      material -- that is the header's material_type. */}
+                  <th className={`${TH} text-left w-[100px]`} rowSpan={2}>Material Type</th>
                   {/* The block pair is tinted as one group, because it is one
                       person's work and arrives after everything to its left. */}
                   <th className={`${TH} text-center bg-amber-50 border-x border-amber-200`}
@@ -1031,7 +1069,7 @@ export default function MinesRomStackEntryModal({
               <tbody>
                 {rows.length === 0 && (
                   <tr>
-                    <td colSpan={11}
+                    <td colSpan={12}
                         className="py-6 text-center text-[12px] text-txt-muted">
                       Nothing in this stack yet.
                     </td>
@@ -1080,6 +1118,23 @@ export default function MinesRomStackEntryModal({
                             </option>
                           ))}
                           {mayEdit && <option value={ADD_NEW}>+ Add a location…</option>}
+                        </select>
+                      </td>
+                      {/* Arrives filled in from the sample. Overtyping it marks
+                          the line amended, exactly as overtyping a grade does,
+                          so a line that disagrees with its sample is visible
+                          without opening the sample. */}
+                      <td className="py-1.5 pr-1">
+                        <select className={`${SEL} ${r.destination === "COB"
+                                     ? "border-amber-400 bg-amber-50 font-bold text-amber-800"
+                                     : ""}`}
+                                disabled={!mayEdit} aria-label="Material Type"
+                                value={r.destination}
+                                onChange={(e) =>
+                                  set(r.key, "destination", e.target.value)}>
+                          {DESTINATIONS.map((d) => (
+                            <option key={d.value} value={d.value}>{d.label}</option>
+                          ))}
                         </select>
                       </td>
                       <td className="py-1.5 pr-1 bg-amber-50/40 border-l border-amber-200">
@@ -1142,7 +1197,7 @@ export default function MinesRomStackEntryModal({
               {rows.length > 0 && (
                 <tfoot>
                   <tr className="border-t-2 border-border bg-bg-section">
-                    <td className={`${TH} text-left`} colSpan={3}>Wet &amp; Avg.</td>
+                    <td className={`${TH} text-left`} colSpan={4}>Wet &amp; Avg.</td>
                     <td className="py-1.5 pr-1 text-right bg-amber-50/60 border-l border-amber-200">—</td>
                     <td className="py-1.5 pr-1 text-right bg-amber-50/60 border-r border-amber-200">
                       <Fig v={totals.block} strong />

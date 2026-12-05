@@ -59,7 +59,14 @@ interface Overview {
     active_consumers: number; on_register: number; manual_capture: number;
     no_meter_kind: number; sensor_mapped: number; sensor_unmapped: number;
   };
-  silent_sensors: { sensor_name: string; last_seen: string; days: number }[];
+  // `days` and `last_seen` are null for a machine that has never once sent a
+  // fuel level — the worst case on this panel, and the one with no date to
+  // count from. `channel` says which half failed: "fuel" means the box is
+  // alive and still reporting engine hours, so it is a wire, not a unit.
+  silent_sensors: {
+    sensor_name: string; last_seen: string | null; days: number | null;
+    channel: "fuel" | "box"; last_run: string | null;
+  }[];
   open_exceptions: Record<string, number>;
 }
 interface Masters {
@@ -628,14 +635,25 @@ function CoveragePanel({ data }: { data: Overview | null }) {
       {data && data.silent_sensors.length > 0 && (
         <div className="border-t border-border-light px-3 py-2">
           <p className="text-[11px] text-txt-muted mb-1.5">
-            Sensors that have stopped reporting. A quiet sensor is not a machine
-            that stopped working, and the two need different answers.
+            Sensors that have stopped reporting fuel. A quiet sensor is not a
+            machine that stopped working, and the two need different answers —
+            a machine marked <span className="text-amber-400">running</span> is
+            still sending engine hours, so its fuel wire has failed, not its box.
           </p>
           <div className="flex flex-wrap gap-1.5">
             {data.silent_sensors.map((s) => (
-              <Chip key={s.sensor_name} tone={s.days >= 7 ? "amber" : "slate"}
-                title={`Last reported ${s.last_seen}`}>
-                {s.sensor_name} · {s.days}d
+              <Chip key={s.sensor_name}
+                tone={s.days === null || s.days >= 7 ? "amber" : "slate"}
+                title={
+                  (s.last_seen
+                    ? `Last fuel reading ${s.last_seen}`
+                    : "Has never sent a fuel reading") +
+                  (s.last_run ? ` · last ran ${s.last_run}` : " · never seen running")
+                }>
+                {s.sensor_name} · {s.days === null ? "never" : `${s.days}d`}
+                {s.channel === "fuel" && (
+                  <span className="ml-1 opacity-70">running</span>
+                )}
               </Chip>
             ))}
           </div>

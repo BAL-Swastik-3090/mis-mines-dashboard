@@ -1,15 +1,35 @@
 """What the machines actually did, according to the boxes on them.
 
-Two feeds, both in the shared MySQL: one for the MAN tippers, one for everything
-else. They have the same shape, so they are read as one.
+Two feeds, both in minehub: one for the MAN tippers, one for everything else.
+They have the same shape, so they are read as one.
 
-WHAT A ROW MEANS. Each row is a reading for a machine on a day: engine time, of
-which some was moving and some idling, plus distance and fuel. On a finished day
-there is normally one row per machine; while a day is still running the poller
-writes several, and their figures are not cumulative in any order that can be
-relied on. So the latest reading of the day is taken as the day's figure, and
-the number of readings is carried alongside it — a screen that says "6.7 hours"
-from four disagreeing readings should be able to say so rather than pretending.
+WHAT A ROW MEANS. Each row is a machine's day: engine time, of which some was
+moving and some idling, plus distance and fuel.
+
+WHICH TABLE. The feed carries every reading twice — minute by minute in
+technoton_*_utilization, and once a day settled in technoton_*_daily. This
+reads the daily table, because a shift board asks what a machine did on a day
+and that is the question the daily row answers. The minute stream does not:
+its figures accumulate through the day and jitter near midnight as fuel moves
+in the tank, so its last row of a day is not the day's answer.
+
+WHICH COLUMN IS THE DAY. report_date, stamped once per day at 23:45:59. NOT
+trip_date, which this module selected on until 3 December 2026 and which is
+not a day at all -- it is when the row was WRITTEN. MAN11's rows for 8, 9, 10
+and 11 November 2026 all carry trip_date of 11 November, because that is the
+day the loader filed them; in minehub they all carry 18 November for the same
+reason. Asking for `DATE(trip_date) = '2026-11-10'` therefore returned
+whichever days happened to be written on the 10th, and the shift board showed
+MAN11 as having run 12.1 engine hours on a day it actually ran 16.3.
+
+That also explains, and retires, a caveat this module used to carry. It warned
+that a machine-day could have several disagreeing rows and that the latest was
+being shown with a count beside it. They were not several readings of one day
+-- they were several DAYS sharing one write stamp. Selected on report_date
+there is exactly one settled row per machine-day, so `readings` is always 1.
+The field is kept so the shape does not change; the MULTIPLE_READINGS finding
+that fed on it is gone from operations.py, because its premise was an artefact
+of the query, not of the fleet.
 
 WHAT THIS IS NOT. It is not production. The weighbridge records despatch trucks
 belonging to transporters, not the mine's own machines, so tonnage does not join
@@ -35,37 +55,42 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 FEEDS = (
-    ("mines_technoton_man_utilization", "MAN"),
-    ("mines_technoton_rest_equipment_utilization", "REST"),
+    ("minehub.technoton_man_utilization_daily", "MAN"),
+    ("minehub.technoton_rest_equipment_utilization_daily", "REST"),
 )
 
+# engine_hours and its two siblings are text holding 'H:MM:SS'. The Technoton
+# feed sends them as strings and whatever loads them stores them unparsed, so
+# every reader parses them the same way. NULLIF guards the empty string, which
+# would otherwise raise rather than return NULL.
+_HOURS = "EXTRACT(EPOCH FROM NULLIF({col}, '')::interval) / 3600.0"
 
-def readings_for(corp: Session, on: date | str) -> dict[str, dict]:
+
+def readings_for(db: Session, on: date | str) -> dict[str, dict]:
     """Every machine the telematics saw on a day, keyed by the name it uses.
 
     One query per feed rather than one per machine: this is read for a whole
     shift board at a time, and the database is at the end of a WAN link.
+
+    Takes the minehub session. The day is selected on report_date, which the
+    feed stamps once per day at 23:45:59 — a half-open range on the day after,
+    never a BETWEEN, so the day's own stamp is not dropped by the time of day.
     """
     day = on.isoformat() if isinstance(on, date) else str(on)[:10]
     out: dict[str, dict] = {}
 
     for table, feed in FEEDS:
         try:
-            rows = corp.execute(text(f"""
+            rows = db.execute(text(f"""
                 SELECT t.vehicle_desc,
-                       TIME_TO_SEC(t.engine_hours) / 3600.0            AS engine_hours,
-                       TIME_TO_SEC(t.in_motion_engine_hours) / 3600.0  AS moving_hours,
-                       TIME_TO_SEC(t.idling_engine_hours) / 3600.0     AS idle_hours,
+                       {_HOURS.format(col='t.engine_hours')}           AS engine_hours,
+                       {_HOURS.format(col='t.in_motion_engine_hours')} AS moving_hours,
+                       {_HOURS.format(col='t.idling_engine_hours')}    AS idle_hours,
                        t.distance, t.fuel_consumed, t.avg_speed, t.max_speed,
-                       t.tripDate                                      AS read_at,
-                       c.readings
+                       t.trip_date                                     AS read_at
                 FROM {table} t
-                JOIN (
-                    SELECT vehicle_desc, MAX(tripDate) AS latest, COUNT(*) AS readings
-                    FROM {table} WHERE DATE(tripDate) = :day
-                    GROUP BY vehicle_desc
-                ) c ON c.vehicle_desc = t.vehicle_desc AND c.latest = t.tripDate
-                WHERE DATE(t.tripDate) = :day
+                WHERE t.report_date >= CAST(:day AS date)
+                  AND t.report_date <  CAST(:day AS date) + 1
             """), {"day": day}).mappings().all()
         except Exception:                      # noqa: BLE001 — a feed being down
             logger.warning("Telematics feed %s unavailable", table, exc_info=True)
@@ -83,10 +108,9 @@ def readings_for(corp: Session, on: date | str) -> dict[str, dict]:
                 "avg_speed": float(r["avg_speed"] or 0),
                 "max_speed": float(r["max_speed"] or 0),
                 "read_at": r["read_at"],
-                # More than one reading on a day that has not finished is normal;
-                # the figure above is the latest of them, and this says how many
-                # there were so nobody has to assume.
-                "readings": int(r["readings"] or 1),
+                # One settled row per machine-day, so always 1. Kept so the
+                # shape does not change; see the module docstring.
+                "readings": 1,
             }
     return out
 

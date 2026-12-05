@@ -60,7 +60,20 @@ type ApiRow = {
   block_mrl: string | null; block_cr2o3_pct: number | null;
   block_entry_id: string | null; block_entry_date: string | null;
   rom_entry_id: string; ratio: number | null; awaiting_block: boolean;
+  destination: Destination;
 };
+
+/** WHERE THE PARCEL WENT (migration 145). FINES is ore and is the default;
+ *  COB is the diversion to the beneficiation plant, marked when the lab comes
+ *  back low and the material is never despatched as ore at all.
+ *
+ *  NOT the stack's HG/MG/LG/COB material_type, and the shared word COB is the
+ *  trap: that one bands a HEAP, this routes a PARCEL. */
+type Destination = "FINES" | "COB";
+const DESTINATIONS: { value: Destination; label: string }[] = [
+  { value: "FINES", label: "Fines" },
+  { value: "COB",   label: "COB" },
+];
 
 type DayResponse = {
   on_date: string; exists: boolean; rows: ApiRow[];
@@ -90,6 +103,7 @@ type Draft = {
   block_mrl: string;
   block_cr2o3_pct: string;
   block_owner: string | null;
+  destination: Destination;
 };
 
 let seq = 0;
@@ -97,6 +111,7 @@ const blankRow = (): Draft => ({
   key: `new-${++seq}`, rom_id: null, shift: "A", location_id: "",
   trips: "", qty_mt: "", moisture_pct: "", cr2o3_pct: "", feo_pct: "",
   block_mrl: "", block_cr2o3_pct: "", block_owner: null,
+  destination: "FINES",
 });
 
 const toDraft = (r: ApiRow): Draft => ({
@@ -112,6 +127,9 @@ const toDraft = (r: ApiRow): Draft => ({
   block_mrl: r.block_mrl == null ? "" : String(r.block_mrl),
   block_cr2o3_pct: r.block_cr2o3_pct == null ? "" : String(r.block_cr2o3_pct),
   block_owner: r.block_entry_id,
+  // A row filed before the column existed comes back FINES from the server,
+  // so the fallback here is for an older API only and never for a real row.
+  destination: r.destination ?? "FINES",
 });
 
 function num(v: string | undefined): number | null {
@@ -196,6 +214,10 @@ export default function MinesRomEntryModal({
   const [newLocFor, setNewLocFor] = useState<string | null>(null);
   const [newLoc, setNewLoc] = useState("");
   const [addingLoc, setAddingLoc] = useState(false);
+  // The row whose outright deletion is being confirmed, and whether the call
+  // is in flight. See dropRow.
+  const [confirmDrop, setConfirmDrop] = useState<Draft | null>(null);
+  const [dropping, setDropping] = useState(false);
   const maxDay = todayISO();
 
   useEffect(() => {
@@ -223,6 +245,9 @@ export default function MinesRomEntryModal({
 
   const mayEdit = dayQ.data?.may_edit ?? false;
   const mayBlock = dayQ.data?.may_edit_block ?? false;
+  // READ AT LAST. The day response has carried this since the endpoint was
+  // written and nothing on the screen looked at it; see dropRow.
+  const mayDelete = dayQ.data?.may_delete ?? false;
 
   // Reloaded whenever the date moves, so one day's typing never lands on
   // another day's date. A day with nothing on it opens with a single blank
@@ -238,7 +263,61 @@ export default function MinesRomEntryModal({
     setRows((rs) => rs.map((r) => (r.key === key ? { ...r, [field]: v } : r)));
 
   const addRow = () => setRows((rs) => [...rs, blankRow()]);
-  const dropRow = (key: string) => setRows((rs) => rs.filter((r) => r.key !== key));
+
+  // TWO WAYS A ROW GOES, and which one applies is not the user's to choose.
+  //
+  // The ordinary way is to leave it out of the day's submit: PUT /day takes
+  // the whole day and deletes what is missing from it. That is how a line
+  // removed on screen disappears, and for a new row or one Geology has not
+  // touched it is the whole story.
+  //
+  // It does not work once a block model is filed against the row. The server
+  // refuses to drop such a row as a side effect of a day save (409, see
+  // routers/rom_entry.py) so that one person's omission cannot destroy
+  // another's work -- removing it has to be deliberate, through DELETE, which
+  // carries its own permission.
+  //
+  // THE FORM HAD NO WAY TO BE DELIBERATE. `may_delete` came down in the day
+  // response from the start and was never read; nothing here ever called
+  // DELETE. So the trash icon removed the row on screen, the pre-check then
+  // disabled Submit, and the only way out was to cancel and reopen -- the
+  // error even told the user to "remove separately", which was not something
+  // the screen could do. This is that path.
+  const dropRow = (key: string) => {
+    const r = rows.find((x) => x.key === key);
+    if (r && r.rom_id && r.block_owner) {
+      if (!mayDelete) {
+        setError("That sample carries a block model filed by Geology, so "
+          + "removing it needs the ROM delete permission, which you do not "
+          + "have. Ask someone who has it, or leave the row in place.");
+        return;
+      }
+      setConfirmDrop(r);
+      return;
+    }
+    setRows((rs) => rs.filter((x) => x.key !== key));
+  };
+
+  async function reallyDrop() {
+    const r = confirmDrop;
+    if (!r || !r.rom_id) return;
+    setDropping(true);
+    setError(null);
+    try {
+      await api.delete(`/rom-entry/${r.rom_id}`);
+      setRows((rs) => rs.filter((x) => x.key !== r.key));
+      setConfirmDrop(null);
+      await onSaved(day);
+      await dayQ.refetch();
+      setDone("Sample removed");
+    } catch (e) {
+      const detail = (e as { response?: { data?: { detail?: string } } })
+        ?.response?.data?.detail;
+      setError(detail ?? "The sample was not removed.");
+    } finally {
+      setDropping(false);
+    }
+  }
 
   async function addLocation(forKey: string) {
     const name = newLoc.trim();
@@ -371,6 +450,7 @@ export default function MinesRomEntryModal({
             moisture_pct: num(r.moisture_pct),
             cr2o3_pct: num(r.cr2o3_pct),
             feo_pct: num(r.feo_pct),
+            destination: r.destination,
           })),
         });
         // NEW ROWS HAVE NO ID UNTIL THEY ARE WRITTEN, and a block model has
@@ -487,6 +567,10 @@ export default function MinesRomEntryModal({
               <tr>
                 <th className={`${TH} text-left`} rowSpan={2}>Shift<Req /></th>
                 <th className={`${TH} text-left min-w-[150px]`} rowSpan={2}>Location<Req /></th>
+                {/* BESIDE THE LOCATION, NOT OVER WITH THE ASSAYS. It is not a
+                    measurement -- it is where the parcel was sent, which is
+                    decided about the same parcel the location names. */}
+                <th className={`${TH} text-left w-[105px]`} rowSpan={2}>Material Type<Req /></th>
                 <th className={`${TH} text-right w-[80px]`} rowSpan={2}>Trips<Req /></th>
                 <th className={`${TH} text-right w-[110px]`} rowSpan={2}>Total Qty<Req /></th>
                 {/* The block pair is tinted as one group, because it is one
@@ -573,6 +657,30 @@ export default function MinesRomEntryModal({
                         </select>
                       )}
                     </td>
+                    {/* COB IS MARKED LATE, AND THAT IS WHAT IT IS FOR. The row
+                        is filed the day it is dug; the lab comes back low days
+                        afterwards and the parcel is re-routed. Changing it here
+                        moves the tonnage out of AMIRA's Ore chain, which is the
+                        whole point -- so the box is coloured when it is not the
+                        default, to make a changed row visible without reading
+                        it. */}
+                    <td className="py-1.5 pr-1">
+                      <select className={`${SEL} ${r.destination === "COB"
+                                   ? "border-amber-400 bg-amber-50 font-bold text-amber-800"
+                                   : ""}`}
+                              disabled={!mayEdit} aria-label="Material Type"
+                              title={r.destination === "COB"
+                                ? "Goes to the COB plant — this tonnage is out "
+                                  + "of the Ore chain in AMIRA"
+                                : "Ore. Counted in AMIRA's Ore chain."}
+                              value={r.destination}
+                              onChange={(e) =>
+                                set(r.key, "destination", e.target.value)}>
+                        {DESTINATIONS.map((d) => (
+                          <option key={d.value} value={d.value}>{d.label}</option>
+                        ))}
+                      </select>
+                    </td>
                     <td className="py-1.5 pr-1">
                       <input className={BOX} inputMode="decimal" disabled={!mayEdit}
                              aria-label="Trips" value={r.trips}
@@ -628,7 +736,7 @@ export default function MinesRomEntryModal({
                       {mayEdit && (
                         <button onClick={() => dropRow(r.key)}
                                 title={r.block_owner
-                                  ? `Geology filed a block model on this row (${r.block_owner}) — removing it has to be done on its own`
+                                  ? `Geology filed a block model on this row (${r.block_owner}) — removing it is a deletion on its own and will ask first`
                                   : "Remove this row"}
                                 aria-label="Remove row"
                                 className="p-1 rounded text-txt-light hover:text-danger hover:bg-bg-section">
@@ -643,7 +751,7 @@ export default function MinesRomEntryModal({
               {/* ── the sheet's WET & AVG. line ───────────────────────────── */}
               <tr className="bg-bg-soft border-t-2 border-border">
                 <td className="py-2 text-[11px] font-condensed font-extrabold text-navy uppercase tracking-wider"
-                    colSpan={2}>
+                    colSpan={3}>
                   Wet &amp; Avg.
                 </td>
                 <td className="py-2 pr-1 text-right"><Fig v={totals.trips} dp={2} strong /></td>
@@ -696,6 +804,11 @@ export default function MinesRomEntryModal({
             out from the boxes and are never stored</strong>, so no total can
             disagree with its parts; the ratio is (Cr<sub>2</sub>O<sub>3</sub> ×
             0.6843) ÷ (FeO × 0.7773).{" "}
+            <strong>Material Type is Fines unless you say otherwise</strong> —
+            mark a sample <strong>COB</strong> when the assay comes back low and
+            the parcel goes to the plant instead of being despatched as ore, and
+            its tonnage leaves the Ore chain in AMIRA. A sample already on an ore
+            stack cannot be marked COB; take it off that stack first.{" "}
             <strong>Block Model is filed separately by Geology</strong> and may
             be empty — nothing before November 2026 carries it at all. The{" "}
             <strong>mRL takes whatever the survey says</strong> — 80, 80-82,
@@ -717,17 +830,37 @@ export default function MinesRomEntryModal({
               <Check size={12} />{done}
             </span>
           )}
-          {!error && !done && problem && (
+          {!confirmDrop && !error && !done && problem && (
             <span className="text-[11px] font-semibold text-amber-700 mr-auto">{problem}</span>
           )}
-          {!error && !done && !problem && droppingFilled > 0 && (
+          {/* ── confirming an outright deletion ───────────────────────── */}
+          {confirmDrop && (
+            <div className="mr-auto flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-danger">
+                Delete the {confirmDrop.shift} shift sample
+                {confirmDrop.qty_mt ? ` of ${confirmDrop.qty_mt} MT` : ""} and
+                Geology&rsquo;s block model on it? This cannot be undone.
+              </span>
+              <button onClick={reallyDrop} disabled={dropping}
+                className="px-2.5 py-1 rounded text-[11px] font-bold bg-danger
+                  text-white hover:opacity-90 disabled:opacity-40">
+                {dropping ? "Deleting…" : "Delete it"}
+              </button>
+              <button onClick={() => setConfirmDrop(null)} disabled={dropping}
+                className="px-2.5 py-1 rounded border border-border text-[11px]
+                  font-bold text-txt-secondary hover:bg-bg-section">
+                Keep it
+              </button>
+            </div>
+          )}
+          {!confirmDrop && !error && !done && !problem && droppingFilled > 0 && (
             <span className="text-[11px] font-semibold text-danger mr-auto">
               {droppingFilled} removed row{droppingFilled === 1 ? "" : "s"} already
               carr{droppingFilled === 1 ? "ies" : "y"} a block model — put
               {droppingFilled === 1 ? " it" : " them"} back, or remove separately
             </span>
           )}
-          {!error && !done && !problem && !droppingFilled && totals.awaiting > 0 && mayEdit && !mayBlock && (
+          {!confirmDrop && !error && !done && !problem && !droppingFilled && totals.awaiting > 0 && mayEdit && !mayBlock && (
             <span className="text-[11px] text-txt-muted mr-auto">
               {totals.awaiting} sample{totals.awaiting === 1 ? "" : "s"} will wait
               on Geology for the block model

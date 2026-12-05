@@ -12,9 +12,15 @@ from ..services.fuel_management import (
 
 router = APIRouter(prefix="/api/fuel-management", tags=["Fuel Management"])
 
+# The four telematics endpoints below read `minehub`, not MySQL. The Technoton
+# feed moved there on 17 November 2026 and the MySQL copy has been frozen at
+# that date ever since, so `get_db` here served a fortnight-old picture under a
+# footer that said "synced every ~1 min". The /stock endpoints are a separate
+# matter: they read SAP, and the calculator's `db` is the excavation log.
+
 
 @router.get("")
-def fuel_management_overview(db: Session = Depends(get_db)):
+def fuel_management_overview(db: Session = Depends(get_minehub_db)):
     return get_fuel_overview(db)
 
 
@@ -22,7 +28,7 @@ def fuel_management_overview(db: Session = Depends(get_db)):
 def fuel_management_summary(
     from_date: date = Query(default=None),
     to_date:   date = Query(default=None),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_minehub_db),
 ):
     """Historical fleet fuel aggregates for the selected date range."""
     today = date.today()
@@ -39,7 +45,7 @@ def fuel_management_summary(
 def vehicle_history(
     vehicle_desc: str,
     days: int = Query(default=7, ge=1, le=30),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_minehub_db),
 ):
     result = get_vehicle_history(db, vehicle_desc, days)
     if result is None:
@@ -50,7 +56,7 @@ def vehicle_history(
 @router.get("/vehicle/{vehicle_desc}/intraday")
 def vehicle_intraday(
     vehicle_desc: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_minehub_db),
 ):
     result = get_vehicle_intraday(db, vehicle_desc)
     if result is None:

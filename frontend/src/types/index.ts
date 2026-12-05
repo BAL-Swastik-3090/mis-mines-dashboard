@@ -2123,15 +2123,30 @@ export interface DataHealthSection {
   stale_count: number;
 }
 
-/** One row of a data-integrity finding — the gate record still being
- *  counted as a truck. */
+/** One row of a data-integrity finding.
+ *
+ *  Two findings carry items and they are not the same shape, so the fields
+ *  that belong to only one of them are optional and the table that draws
+ *  them picks its columns from the finding's `key`:
+ *
+ *    despatch_phantom_trips       — one TRUCK: gate_in, vehicle, delivery_no
+ *    despatch_missing_gate_rows   — one STACK: lab_lots, gate_trips,
+ *                                   missing_loads
+ *
+ *  `date` and `tonnage` mean something in both, which is why they are the
+ *  two that stayed required. */
 export interface DataHealthIntegrityItem {
   date: string | null;
-  gate_in: string;
-  vehicle: string;
-  delivery_no: string;
   tonnage: number;
   batch: string | null;
+  /** The reversed-document finding only. */
+  gate_in?: string;
+  vehicle?: string;
+  delivery_no?: string;
+  /** The missing-gate-row finding only. */
+  lab_lots?: number;
+  gate_trips?: number;
+  missing_loads?: number;
 }
 
 /** A CORRECTNESS check, as against a freshness one.

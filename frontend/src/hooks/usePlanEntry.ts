@@ -34,8 +34,50 @@ export interface PlanMonth {
   generated_group: string;
   count: number;
   rows: PlanRow[];
+  /** What the month adds up to, per column, computed by the database over
+   *  the same rows the grid is showing -- including the generated ones. The
+   *  mine checks a filed month against the total on its own sheet, and this
+   *  is that total without a round trip through Excel. */
+  totals: Record<string, number | null>;
+  days_in_month: number;
+  days_filed: number;
+  /** Days of the month with no row at all, as ISO dates. */
+  days_missing: string[];
   may_edit: boolean;
   may_delete: boolean;
+}
+
+/** One thing wrong with one row.
+ *
+ *  `level` is the whole point. An ERROR mirrors a CHECK constraint on the
+ *  table and will be refused by the save; a WARNING is probably a typo but is
+ *  sometimes just true -- HG+MG+LG equals Ore on 4,142 of 4,151 filed rows,
+ *  and the other nine are real. The screen marks them differently and only
+ *  errors block File.
+ */
+export interface PlanProblem {
+  row: number | null;
+  level: "error" | "warning";
+  column: string | null;
+  message: string;
+}
+
+export interface PlanCheck {
+  rows_checked: number;
+  rows_ok: number;
+  errors: number;
+  warnings: number;
+  problems: PlanProblem[];
+  may_file: boolean;
+}
+
+export interface PlanUpload extends PlanCheck {
+  filename: string;
+  sheet: string;
+  header_row: number;
+  columns_missing: string[];
+  rows: Record<string, unknown>[];
+  rows_read: number;
 }
 
 export interface PlanHistoryEntry {
@@ -100,5 +142,56 @@ export function usePlanEntry(kind: PlanKind, month: string) {
     },
   });
 
-  return { ...q, history, save, removeDay };
+  /** The save path's own verdict, without saving.
+   *
+   *  It calls the SAME preparation the save uses, server-side, rather than
+   *  reimplementing the rules in the browser. A second copy of "what makes a
+   *  row valid" in TypeScript is a copy that drifts, and the drift is only
+   *  discovered when a row the screen called good is refused on File.
+   */
+  const check = useMutation<PlanCheck, unknown, Record<string, unknown>[]>({
+    mutationFn: async (rows) =>
+      (await api.post(`/plan-entry/${kind}/check`, { month, rows })).data,
+  });
+
+  /** Read a workbook and return what is in it. Writes nothing.
+   *
+   *  Parsing and filing are two steps on purpose: an upload that saved on
+   *  arrival would make "let me see what is in this file" irreversible.
+   */
+  const upload = useMutation<PlanUpload, unknown, File>({
+    mutationFn: async (file) => {
+      const form = new FormData();
+      form.append("month", month);
+      form.append("file", file);
+      return (
+        await api.post(`/plan-entry/${kind}/upload`, form, {
+          headers: { "Content-Type": "multipart/form-data" },
+        })
+      ).data;
+    },
+  });
+
+  /** The month as an empty workbook, downloaded.
+   *
+   *  Fetched through `api` rather than pointed at with a plain <a href>, so
+   *  it carries the session cookie and an expired session gives an error
+   *  instead of silently saving the sign-in page as an .xlsx.
+   */
+  const downloadTemplate = async () => {
+    const res = await api.get(`/plan-entry/${kind}/template`, {
+      params: { month },
+      responseType: "blob",
+    });
+    const url = URL.createObjectURL(res.data as Blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${kind}-plan-${month}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  return { ...q, history, save, removeDay, check, upload, downloadTemplate };
 }

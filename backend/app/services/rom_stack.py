@@ -51,8 +51,12 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.services.rom_entry import ratio
-from app.services.sap_source import one_row_per_truck
+# DESTINATIONS is re-exported rather than redefined: one vocabulary, in
+# one place, so the two forms cannot come to disagree about what a
+# parcel may be marked.
+from app.services.rom_entry import (DEFAULT_DESTINATION, DESTINATIONS,
+                                    ratio)
+from app.services.sap_source import DESPATCHED, one_row_per_truck
 
 #: This one runs on the MineHub session directly rather than through
 #: sap_session, so the search path does not reach the feed and the
@@ -77,9 +81,15 @@ ROM_SHIFTS = ("A", "B", "C")
 
 # What a line save is allowed to write, and therefore what the audit log
 # compares. stack_id and entry_id are not figures and are not in here.
+#
+# destination (migration 145) is one of these because it behaves like the
+# grade beside it: fetched from the sample, overridable here, and audited.
+# NOT to be confused with the stack's own material_type -- that bands the
+# HEAP (HG/MG/LG/COB), this routes the PARCEL (FINES/COB).
 LINE_FIELDS = ("rom_id", "on_date", "shift", "location_id",
                "block_mrl", "block_cr2o3_pct",
-               "cr2o3_pct", "feo_pct", "moisture_pct", "qty_mt")
+               "cr2o3_pct", "feo_pct", "moisture_pct", "qty_mt",
+               "destination")
 STACK_FIELDS = ("created_on", "stack_no", "despatch_batch", "note")
 
 # What a COB stack carries on its header in place of lines. Compared by the
@@ -150,7 +160,8 @@ _LINE_SELECT = """
     SELECT n.line_id, n.stack_id, n.rom_id, n.on_date, n.shift,
            n.location_id, l.name AS location,
            n.block_mrl, n.block_cr2o3_pct,
-           n.cr2o3_pct, n.feo_pct, n.moisture_pct, n.qty_mt, n.amended
+           n.cr2o3_pct, n.feo_pct, n.moisture_pct, n.qty_mt,
+           n.destination, n.amended
       FROM minehub.mines_rom_stack_line n
       LEFT JOIN minehub.mines_rom_location l ON l.location_id = n.location_id
 """
@@ -321,7 +332,7 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
     rows = pg.execute(text("""
         SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
                e.qty_mt, e.moisture_pct, e.cr2o3_pct, e.feo_pct,
-               e.block_mrl, e.block_cr2o3_pct,
+               e.block_mrl, e.block_cr2o3_pct, e.destination,
                COALESCE((SELECT SUM(n.qty_mt)
                            FROM minehub.mines_rom_stack_line n
                           WHERE n.rom_id = e.rom_id), 0) AS stacked_mt
@@ -369,13 +380,14 @@ def despatch_for(pg: Session, keys: list[str]) -> dict[str, dict]:
                min(batch)                        AS batch,
                count(*)                          AS trips,
                SUM(CAST(NULLIF(TRIM(netweight), '') AS numeric(14,3))) AS qty_mt,
-               min(gateindate)                   AS first_out,
-               max(gateindate)                   AS last_out
+               min(gateoutdate)                  AS first_out,
+               max(gateoutdate)                  AS last_out
           FROM sap_odata_api.zsd_outbound_despatch
          WHERE customerno = 'BAL'
            AND batch IS NOT NULL AND batch <> ''
            AND left(batch, 3) || right(batch, 4) = ANY(:keys)
            AND {_ONE_TRUCK}
+           AND {DESPATCHED}
          GROUP BY 1
     """), {"keys": keys}).mappings()
     return {r["k"]: {

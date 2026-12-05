@@ -238,6 +238,13 @@ def _clean_line(item: dict, i: int) -> dict:
                 400, f"{where}: the mRL should be a bench level like 80, or a "
                      f"span like 80-82.")
 
+    dest = str(item.get("destination")
+               or st.DEFAULT_DESTINATION).strip().upper()
+    if dest not in st.DESTINATIONS:
+        raise HTTPException(
+            400, f"{where}: destination must be "
+                 f"{' or '.join(st.DESTINATIONS)} — got {dest!r}.")
+
     return {
         "line_id": item.get("line_id") or None,
         "rom_id": rom_id,
@@ -255,6 +262,10 @@ def _clean_line(item: dict, i: int) -> dict:
         # nothing is not a share of a sample; it is a line somebody forgot to
         # fill in or forgot to remove.
         "qty_mt": _num(item, "qty_mt", "quantity", where, True, 0.001),
+        # WHERE THE PARCEL WENT, carried from the sample when the line was
+        # fetched and overridable here. Defaulted rather than required so a
+        # client written before migration 145 cannot blank a NOT NULL column.
+        "destination": dest,
     }
 
 
@@ -367,7 +378,7 @@ def save_stack(request: Request, body: dict = Body(...),
     rom_ids = [ln["rom_id"] for ln in lines if ln["rom_id"]]
     samples = {r["rom_id"]: dict(r) for r in pg.execute(text("""
         SELECT rom_id, on_date, shift, location_id, moisture_pct,
-               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct
+               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct, destination
           FROM minehub.mines_rom_entry WHERE rom_id = ANY(:ids)
     """), {"ids": rom_ids or [0]}).mappings()} if rom_ids else {}
 
@@ -389,9 +400,11 @@ def save_stack(request: Request, body: dict = Body(...),
         # DERIVED, NEVER SENT. See the module docstring: a client that could
         # assert "unamended" could hide the very divergence this flag exists
         # to show.
+        # destination is compared with the rest, so overriding it here shows
+        # up as an amended line exactly as overtyping a grade does.
         ln["amended"] = st.changed(
             s, ln, ("cr2o3_pct", "feo_pct", "moisture_pct",
-                    "block_mrl", "block_cr2o3_pct"))
+                    "block_mrl", "block_cr2o3_pct", "destination"))
 
     # ── the stack itself ────────────────────────────────────────────────────
     # Already read above, because the material it is decides what shape the
@@ -480,7 +493,7 @@ def save_stack(request: Request, body: dict = Body(...),
                            block_cr2o3_pct = :block_cr2o3_pct,
                            cr2o3_pct = :cr2o3_pct, feo_pct = :feo_pct,
                            moisture_pct = :moisture_pct, qty_mt = :qty_mt,
-                           amended = :amended,
+                           destination = :destination, amended = :amended,
                            updated_by = :a, updated_at = now()
                      WHERE line_id = :line_id
                 """), {**ln, "a": actor})
@@ -494,10 +507,12 @@ def save_stack(request: Request, body: dict = Body(...),
                     INSERT INTO minehub.mines_rom_stack_line
                            (stack_id, rom_id, on_date, shift, location_id,
                             block_mrl, block_cr2o3_pct, cr2o3_pct, feo_pct,
-                            moisture_pct, qty_mt, amended, entry_id, updated_by)
+                            moisture_pct, qty_mt, destination, amended,
+                            entry_id, updated_by)
                     VALUES (:s, :rom_id, :on_date, :shift, :location_id,
                             :block_mrl, :block_cr2o3_pct, :cr2o3_pct, :feo_pct,
-                            :moisture_pct, :qty_mt, :amended, :a, :a)
+                            :moisture_pct, :qty_mt, :destination, :amended,
+                            :a, :a)
                 """), {**ln, "s": stack_id, "a": actor})
                 st.log(pg, stack_id, key, "INSERT", "LINE", None,
                        {k: ln[k] for k in st.LINE_FIELDS}, actor)

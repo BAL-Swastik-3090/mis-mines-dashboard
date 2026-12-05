@@ -157,11 +157,27 @@ _ROM_SQL = text("""
             AS block_cr2o3
       FROM minehub.mines_rom_entry
      WHERE on_date BETWEEN :frm AND :to
+       -- WHERE THE PARCEL WENT (migration 145). NULL means every sample,
+       -- whatever its destination, which is what this column counted before
+       -- the destination existed and what the COB chain still counts.
+       AND (CAST(:dest AS text) IS NULL OR destination = CAST(:dest AS text))
 """)
 
 
-def _mine_entry(frm: date, to: date) -> dict[str, dict[str, float | None]]:
+def _mine_entry(frm: date, to: date,
+                dest: str | None) -> dict[str, dict[str, float | None]]:
     """The two stages the mine files itself: {"block_model": .., "rom": ..}.
+
+    `dest` NAMES THE STREAM. 'FINES' is ore -- what the Ore chain counts since
+    migration 145 -- and None is every sample regardless, which is what this
+    read did before a destination existed. Only the Ore chain calls this now;
+    the COB balance has no ROM column. See ORE_ROM_DESTINATION.
+
+    IT IS CALLED ONCE PER STREAM rather than aggregating both in one pass, and
+    the reason is the all-or-nothing rule below: "every sample carries the
+    characteristic" has to be asked of the stream being reported, not of the
+    day. Two scans of a table this size cost nothing; getting that test wrong
+    would let one unmeasured COB row blank the Ore chain's moisture.
 
     ONE QUERY FOR BOTH. They are two halves of one row -- production files the
     left, geology the right -- so reading them separately would mean two
@@ -191,7 +207,8 @@ def _mine_entry(frm: date, to: date) -> dict[str, dict[str, float | None]]:
                        exc_info=True)
         return {}
     try:
-        r = pg.execute(_ROM_SQL, {"frm": frm, "to": to}).first()
+        r = pg.execute(_ROM_SQL,
+                       {"frm": frm, "to": to, "dest": dest}).first()
     except Exception:                                       # noqa: BLE001
         logger.warning("the mine's own stages could not be read", exc_info=True)
         return {}
@@ -309,86 +326,168 @@ BUILT = ("block_model", "rom", "rom_stack", "mine_despatch", "plant_receipt")
 HG_FLOOR_CR2O3 = 52.0
 MG_FLOOR_CR2O3 = 40.0
 
-# ── THE SECOND CHAIN: COB ───────────────────────────────────────────────────
-# The mine keeps two balances side by side, not one. Ore (HG and MG together)
-# runs the chain above. Low-grade ore leaves it at the stack, feeds the COB
-# plant, and comes back as concentrate -- a different product with its own
-# tonnage, assay and losses.
+#: WHICH SAMPLES THE ORE CHAIN'S ROM COLUMN COUNTS, since migration 145 gave a
+#: sample a destination.
+#:
+#: FINES. A parcel the lab came back low on is re-routed to the COB plant and
+#: never despatched as ore, so counting it here put tonnage in the Ore ROM that
+#: never becomes ore -- and, because the Block Model column borrows ROM's
+#: tonnage and moisture, carried the same error into the first loss cell of the
+#: chain.
+#:
+#: THERE IS NO COB COUNTERPART ANY MORE. There was -- COB_ROM_DESTINATION, None
+#: meaning every sample -- and it went with the COB chain's ROM column on
+#: 4 Dec 2026. The COB balance opens at the plant feed, which SAP measures, so
+#: no question about which ROM samples belong to it arises.
+ORE_ROM_DESTINATION = "FINES"
+
+
+# ── THE SECOND BALANCE: COB ────────────────────────────────────
+# NOT A CHAIN, AND NOT A SHORTER ONE. Until 4 Dec 2026 COB ran as seven stages
+# beside the ore chain -- Block Model, ROM, ROM Stack, COB Feed, COB Production,
+# Mines Despatch, Plant Receipt. The mine replaced it with the two-column
+# balance its own COB sheet keeps: what the plant was fed, and what it made.
 #
-# Until 27 Nov 2026 the concentrate was inside the ore chain: the quality
-# service reads inspection plants 1200 AND 1210 and AMIRA took the combined
-# total, so on April 2026 Mines Despatch read 3,928.40 MT of contained
-# chromium where the mine's sheet says 3,604.46 -- the 323.94 difference being
-# that month's COB despatch.
+# THE OLD SHAPE CARRIED A FIGURE NOBODY COULD USE. The step out of ROM into the
+# COB stream is a SPLIT, not a loss -- the ore that did not go to the plant went
+# to despatch, where the ore chain already counts it, sold. Differencing ROM
+# against ROM Stack booked that as metal the COB plant lost: 4,995.68 MT on
+# November 2026, Rs 24.98 crore in one cell, with COB Feed then showing a
+# -132.52 MT "gain" partly correcting it. Both cells go with the stages that
+# made them. Nothing upstream moves -- ROM and the stacks still drive the ore
+# chain exactly as before; they are simply no longer differenced here.
 #
-# TAILINGS IS NOT A STAGE HERE. It was built and then removed at the mine's
-# instruction (28 Nov 2026). The data exists -- pp_production at plant 1210
-# for the tonnage, the mine lab's C.tailing samples for the grade -- but
-# tailings carries no moisture reading anywhere, and it is a branch off the
-# chain rather than a link in it, so its loss could not be measured against
-# the column to its left.
+# WHAT ELSE WENT, AND WHERE IT STILL IS. Mines Despatch and Plant Receipt for
+# the concentrate (November: 1,849.94 MT at 36.54%, losing 23.26 then 5.53 MT
+# of chromium) are no longer on this screen. The End-to-End Quality section
+# still carries both, and the COB stack tonnage is still in minehub and still
+# read by _rom_stack. Say so before somebody concludes the concentrate stops
+# being followed at the plant gate.
 COB_STAGES: tuple[tuple[str, str], ...] = (
-    # SHARED WITH THE ORE CHAIN, and the same figures to the decimal. The block
-    # model covers the whole deposit and ROM is everything the mine excavated,
-    # all grades together -- the two products do not exist separately yet.
-    ("block_model",    "Block Model"),
-    ("rom",            "ROM"),
-    # WHERE THE TWO PART COMPANY. Every column from here on is COB's own.
-    ("rom_stack",      "ROM Stack"),
-    ("cob_feed",       "COB Feed"),
-    ("cob_production", "COB Production"),
-    ("mine_despatch",  "Mines Despatch"),
-    ("plant_receipt",  "Plant Receipt"),
+    ("cob_feed",       "Feed — LG Ore"),
+    ("cob_production", "Production — COB"),
+    ("cob_stack",      "COB Stack"),
+    ("cob_despatch",   "COB Despatch"),
+    ("cob_receipt",    "Plant Receipt"),
+    ("cob_tailings",   "Tailings"),
 )
 
-COB_BUILT = ("block_model", "rom", "rom_stack", "cob_feed",
-             "cob_production", "mine_despatch", "plant_receipt")
+#: THE CONCENTRATE FOLLOWED DOWNSTREAM -- each measured against the column
+#: BEFORE it, not against the feed (added 5 Dec 2026).
+#:
+#: Feed and the plant's two immediate outputs are a BALANCE: Production and
+#: Tailings both leave the plant and both answer to the Feed. What happens to
+#: the concentrate AFTERWARDS is a CHAIN: it is stacked, it is despatched, it
+#: is received, and it is the same material each time. So these three are
+#: differenced against the one before them, exactly as the ore chain does it.
+#:
+#: MEASURING THEM AGAINST THE FEED WOULD DESTROY THE INFORMATION. November
+#: 2026 reads 23.27 then 5.53 this way -- the handling loss at the gate, then
+#: the variance between the two weighbridges and labs. Against the feed the
+#: same two cells read 117.47 and 123.00, which are the plant's recovery loss
+#: restated twice with the handling buried inside it, and the 23.27 and the
+#: 5.53 would be nowhere on the screen. The mine's own seven-stage chain, the
+#: one this table replaced, booked 23.26 and 5.53; this reproduces it.
+#:
+#: COB STACK IS ON THIS CHAIN TOO, and was moved onto it the same day. It had
+#: been measured against the Feed for a few hours. A column cannot sensibly be
+#: the BASELINE for the column after it while being measured against something
+#: else, and against Production its cell finally says something a reader
+#: wants: the metal between what was made and what was stacked.
+#:
+#: A BLANK STAGE IS STEPPED OVER, not treated as zero -- the ore chain's rule.
+#: COB Stack carries no moisture today, so its own loss is blank AND COB
+#: Despatch measures against Production instead. The moment a stack moisture
+#: is typed in, the stack becomes the baseline and Despatch re-points at it
+#: with no code change.
+COB_FOLLOWS_ON = ("cob_stack", "cob_despatch", "cob_receipt")
 
-# THE COB BALANCE STARTS AT THE STACK, NOT AT THE BLOCK MODEL. Block Model and
-# ROM are shown for context and take no part in this chain's losses: the step
-# out of ROM is a SPLIT, not a loss -- the ore that did not go to the plant
-# went to despatch, and counting it as metal lost here would both be wrong and
-# double-count the ore chain, which already measures it.
-#
-# Without this the arithmetic is not slightly off, it is absurd: with the
-# middle of the chain unsourced the baseline would carry from ROM straight to
-# COB Feed and report the whole mine's production as this chain's loss.
-# WHERE THE COB CHAIN STARTS COUNTING. None means "at the first stage", so
-# every column is differenced from the one before it, Block Model and ROM
-# included.
-#
-# IT WAS "rom_stack" UNTIL 2 DEC 2026, and the reason it was is still true:
-# the step out of ROM into the COB stream is a SPLIT, not a loss. November's
-# ROM held 5,597 Mt of contained chromium, of which 368 Mt was stacked for the
-# COB plant and the rest went to the ore chain -- where it is already counted,
-# despatched and sold. Differencing ROM against ROM Stack here books that
-# ~5,229 Mt as chromium the COB plant lost: Rs 39.2 crore in one cell, and the
-# same tonnage then appears as sold in the Ore table and as lost in this one.
-# The mine's own AMIRA workbook carries the COB Stack figures and leaves that
-# row's loss cells blank for exactly this reason.
-#
-# The mine was shown those figures and asked for the cells filled anyway, so
-# they are filled. READ THE COB TOTAL WITH THAT IN MIND: it is dominated by
-# the split, not by plant performance. The losses from COB Feed rightward are
-# the ones that measure the plant.
-#
-# To put it back, set this to "rom_stack" -- nothing else needs changing.
-COB_CHAIN_FROM = None
+#: THE ONE COB COLUMN THAT IS NOT SAP'S (added 5 Dec 2026).
+#:
+#: COB Stack is concentrate weighed onto a stockpile, and it is TYPED IN on
+#: the ROM Stack screen's COB tab -- tonnage, Cr2O3, FeO and moisture, four
+#: figures, by hand. SAP has no stack: it carries production and despatch,
+#: and the despatch batch a stack eventually acquires is a different
+#: measurement of a different thing (the mine, 5 Dec 2026).
+#:
+#: SO ITS MOISTURE IS ENTERED OR IT IS BLANK. Nothing stands in for it --
+#: not the concentrate's plant moisture, not the pit's ROM sampling, not a
+#: derivation off the mass balance. A blank moisture blanks Net Chromium Qty
+#: and both loss cells beneath it, and the column still prints the tonnage
+#: and the grade that WERE measured. The mine enters the figure and the
+#: column fills itself; no code changes when it does.
+#:
+#: IT IS MEASURED AGAINST PRODUCTION, the column before it -- see
+#: COB_FOLLOWS_ON. It was measured against the Feed for a few hours on
+#: 5 Dec 2026, before COB Despatch and Plant Receipt arrived and made it the
+#: head of a chain. Read the cell knowing what it is: the stack holds what has
+#: been STACKED, not what was produced, so concentrate made and not yet
+#: stacked lands in this loss as stock timing rather than metal.
+#: November 2026: 1,873.53 MT stacked against 1,943.00 produced, 96.4%.
+COB_STACK_STAGE = "cob_stack"
 
-# Shown as "shared with Ore" because they are -- the two products do not exist
-# separately until after ROM. This is now a LABEL ONLY and no longer decides
-# whether a stage counts; see _build_chain.
-COB_SHARED = ("block_model", "rom")
+#: ONE FEED, TWO OUTPUTS -- the mine, 4 Dec 2026. Ore is fed to the plant and
+#: comes out as concentrate AND tailings, the residue. They are not a sequence:
+#: tailings does not follow the concentrate, it leaves beside it. So each of
+#: the plant's TWO IMMEDIATE OUTPUTS is measured against the FEED, never
+#: against the column to its left, and each carries its own loss because each
+#: carries its own tonnage.
+#:
+#: THE COLUMNS AFTER PRODUCTION ARE A CHAIN, NOT PART OF THIS BALANCE. Stack,
+#: Despatch and Receipt follow the concentrate downstream and are differenced
+#: against the column before them -- see COB_FOLLOWS_ON, which is where that
+#: rule and the reason for it live.
+#:
+#: DO NOT ADD TAILINGS' LOSS TO THE OTHERS. Production + Despatch + Receipt
+#: telescopes cleanly to Feed less Plant Receipt, which is a real figure
+#: (November 2026: 123.13). Tailings restates the SAME plant loss by a second
+#: route, so adding it counts the plant's recovery twice. The Total column
+#: came off this screen on 3 Dec 2026, which is the only reason that is safe
+#: to leave implicit.
+COB_FEED_STAGE = "cob_feed"
 
-# A NOTE FOR WHOEVER SOURCES THE REST. The ore chain measures every loss against
-# the last stage that carries a figure, and the COB chain in the workbook does
-# NOT do that uniformly: COB Stack and COB Closing Stock are left blank, Mines
-# Despatch is measured against COB Stack rather than against the column to its
-# left, and Tailings reports 178.48 MT on April where "previous stage minus this
-# one" gives something else entirely. With only the two despatch stages built,
-# the rule here and the rule in the sheet agree -- April's Plant Receipt loss
-# comes out at 5.36 MT either way. They stop agreeing the moment a middle stage
-# arrives, so ask the mine for the intended baseline BEFORE building one.
+#: THE OUTPUT WHOSE LOSS IS ITS OWN CONTAINED CHROMIUM, not a difference
+#: against anything (the mine, 5 Dec 2026).
+#:
+#: Tailings is the residue. Every tonne of chromium in it is a tonne the plant
+#: failed to recover, so the loss IS the Net Chromium Qty of that column --
+#: the same Qty x (1 - Moist%) x Cr2O3% x 104/152, read straight across rather
+#: than subtracted from the feed.
+#:
+#: IT WAS Feed MINUS Tailings FOR A DAY, and that was the wrong way round: it
+#: measured the chromium that did NOT go to waste, which is a number nobody
+#: wants. November read 329.33 where the chromium actually lost to tailings is
+#: 171.68.
+#:
+#: IT IS NEVER A BASELINE. Tailings leaves the plant beside the concentrate,
+#: so the haul that follows must never be measured from it; _cob_balance
+#: excludes it when it steps the downstream baseline forward.
+#:
+#: IT RESTATES THE PLANT'S LOSS BY A SECOND ROUTE -- the concentrate's cell by
+#: difference from the feed, this one measured directly -- so the two should
+#: AGREE. November: 94.33 against 171.68, a 77.35 MT disagreement that says
+#: one of the three assays is wrong. Open with the plant lab; not a code bug.
+COB_LOSS_IS_OWN_METAL = frozenset({"cob_tailings"})
+
+#: "CR NET QUANTITY" ON THE MINE'S COB SHEET IS CONTAINED CHROMIUM -- the Ore
+#: table's Net Chromium Qty, same formula, the 104/152 included (the mine,
+#: 5 Dec 2026). The row is named Net Chromium Qty on the screen so the two
+#: tables read alike.
+#:
+#: IT WAS BUILT AS CONTAINED Cr2O3 FIRST -- the same thing without the
+#: 104/152 -- and the reasoning is worth keeping because it was good and it
+#: was still wrong. The sheet carries TWO loss columns, CHROME LOSS and
+#: CHROMIUM LOSS (MT), and on a Cr2O3 reading those are two different numbers
+#: with the conversion between them; on a chromium reading they are one figure
+#: printed twice with opposite signs, which looked like something no sheet
+#: would keep two columns for. The mine keeps them anyway. ASK, DO NOT INFER:
+#: inferring from that arithmetic cost a rebuild.
+#:
+#: THE CHROME LOSS ROW IS GONE (the mine, 5 Dec 2026). Once Cr Net became
+#: contained chromium it was Chromium Loss negated, two identical rows under
+#: different names, and the mine said it was confusing the screen. Chromium
+#: Loss is the survivor and it keeps the ORE table's sign, so a loss is
+#: positive.
 
 
 def _net_chromium(ore_qty: float | None,
@@ -489,7 +588,202 @@ def _cob_plant(db: Session, frm: date, to: date,
             "cr2o3":    _weighted(rows, "output_cr2o3", "cob_actual"),
             "moisture": _weighted(rows, "output_moisture", "cob_actual"),
         },
+        "cob_tailings": _tailings(cob, rows),
     }
+
+
+def _tailings(cob: dict[str, Any],
+              rows: list[dict]) -> dict[str, Any]:
+    """The plant's other output: the residue the concentrate was taken out of.
+
+    TONNAGE and Cr2O3 are measured. SAP posts the tailings movement at plant
+    1210 beside the other two, and the mine lab assays it -- 83 shift samples
+    in November 2026, every one carrying a grade. The grade is weighted by the
+    day's tailings tonnage here rather than taken as the plain mean the COB
+    screen prints, for the same reason every other assay on this screen is.
+
+    TAILINGS HAS NO MOISTURE. Not "none recorded" -- none (the mine, 4 Dec
+    2026), and the database agrees: SAP carries no quality inspection row for
+    this material at all, where the feed and the concentrate each carry Cr2O3,
+    moisture, FeO and Cr/Fe, and all 83 of the lab's C.tailing rows leave
+    moisture blank.
+
+    SO THE TONNAGE IS TAKEN AS IT STANDS and `dry_basis` says so. Contained
+    chromium here is Qty x Cr2O3% with no moisture term, which is what
+    _net_chromium would compute at a moisture of zero -- but the cell above is
+    left EMPTY rather than printed as 0.00%, because a zero in a moisture row
+    reads as a measurement that came back dry.
+
+    A DERIVED MOISTURE WAS BUILT HERE FIRST AND WAS WRONG. It came out of the
+    dry mass balance -- dry tailings = dry feed less dry concentrate, 21.34% on
+    November -- and the arithmetic was sound. The premise was not: the mine
+    does not hold a moisture for this material, so there was nothing for the
+    derivation to be an estimate OF. Do not reinstate it.
+    """
+    return {
+        "ore_qty":   cob.get("mtd_tailings_actual") or None,
+        "cr2o3":     _weighted(rows, "tailings_cr2o3", "tailings_actual"),
+        "moisture":  None,
+        "dry_basis": True,
+    }
+
+
+def _cob_balance(db: Session, frm: date, to: date,
+                 rate: dict[str, Any],
+                 ends: dict[str, dict[str, float | None]] | None = None,
+                 ) -> tuple[list[dict[str, Any]],
+                            dict[str, float | None]]:
+    """The mine's COB sheet: what the plant was fed, and what it made.
+
+    A BALANCE, NOT A CHAIN, so _build_chain is not used and should not be.
+    That function carries a baseline forward along a run of stages and decides
+    which earlier column a loss is measured against. Here there is nothing to
+    carry: one feed and three outputs, every one of them measured against that
+    same feed. Threading the two rules below through _build_chain would make
+    the ore chain harder to read for no gain here.
+
+    THE TWO LOSS ROWS:
+
+        Chromium Loss     For the CONCENTRATE, Feed Cr Net - its own Cr Net,
+                          the ore chain's rule and sign. For the TAILINGS, its
+                          own Cr Net unchanged -- the residue's chromium is
+                          the loss, not a difference against anything.
+        Contribution      Off Chromium Loss, so the two tables price a tonne
+                          of chromium identically.
+
+    A THIRD ROW, Chrome Loss, was built and removed on 5 Dec 2026. The mine's
+    sheet carries it as "Production Cr Net minus Feed Cr Net" -- the same gap
+    in the opposite order -- and once Cr Net was settled as contained chromium
+    it was Chromium Loss negated. Two identical rows under different names
+    confused the screen, so it went. Do not put it back without a reason that
+    survives that.
+
+    NOTHING IS IMPUTED AND NOTHING IS BORROWED. Three columns are
+    _cob_plant's, which is services/cob.py's, which is SAP plant 1210's --
+    the same figures the COB Plant screen prints. The fourth, COB Stack, is
+    typed in by the mine and read from minehub. Either way a term the source
+    has not got leaves its cell, and everything derived from it, blank; no
+    column borrows a figure from another.
+    """
+    figures = _cob_plant(db, frm, to)
+
+    # THE STACK IS THE ONE COLUMN THAT IS NOT SAP'S -- it is typed in, and it
+    # is read straight off minehub rather than through services/cob.py, which
+    # knows only about the plant. Its moisture is the stack's own or it is
+    # nothing; see COB_STACK_STAGE and the COB half of _STACK_SQL. A window
+    # with no stack in it leaves the key absent, the loop below sees {}, and
+    # the column draws empty rather than disappearing.
+    stacked = _rom_stack(frm, to).get("cob")
+    if stacked:
+        figures[COB_STACK_STAGE] = {
+            "ore_qty":  stacked.get("ore_qty"),
+            "cr2o3":    stacked.get("cr2o3"),
+            "moisture": stacked.get("moisture"),
+        }
+
+    # THE GATE AND THE PLANT GATE, from the End-to-End Quality section's own
+    # totals for the CONCENTRATE stream -- the weighbridge tonnage and the
+    # assay at each end of the haul, read through sap_rows and so answered by
+    # the Postgres sap_odata_api feed. Passed in rather than read here for the
+    # same reason _cob_plant goes through services/cob.py: one resolution of
+    # a figure, not two that can drift apart.
+    #
+    # THE TWO TONNAGES ARE THE SAME NUMBER BY CONSTRUCTION. Receipt is matched
+    # to despatch on the batch, trip for trip, so var_qty is 0.00 every month
+    # and the whole of the loss between these two columns is QUALITY -- a
+    # different assay on the same material, not metal that went missing.
+    figures.update(ends or {})
+
+    feed_key, feed_label = COB_FEED_STAGE, dict(COB_STAGES)[COB_FEED_STAGE]
+
+    stages: list[dict[str, Any]] = []
+    feed_net: float | None = None
+    # The last column of the downstream run that actually carried a figure.
+    # Seeded by Production and stepped forward by each stage that has one, so
+    # a blank column is stepped over rather than breaking the chain.
+    prev_net: float | None = None
+    prev_label: str | None = None
+
+    for key, label in COB_STAGES:
+        f = figures.get(key) or {}
+        ore, cr, moist = f.get("ore_qty"), f.get("cr2o3"), f.get("moisture")
+        # A STAGE THAT HAS NO MOISTURE IS NOT A STAGE WITH A MISSING ONE.
+        # Tailings carries none at all, so its tonnage is taken as it stands.
+        # Everywhere else a blank moisture means "not measured yet" and must
+        # blank the chromium beneath it -- treating that as zero would
+        # overstate the metal by a tenth and then show up as a loss at the
+        # next stage, looking like a real one.
+        basis = 0.0 if (moist is None and f.get("dry_basis")) else moist
+        net = _net_chromium(ore, cr, basis)
+
+        if key == feed_key:
+            feed_net = net
+            chromium_loss = None
+            against = None
+        elif key in COB_LOSS_IS_OWN_METAL:
+            # The residue. What it carries out IS what was lost -- no
+            # subtraction. See COB_LOSS_IS_OWN_METAL.
+            chromium_loss = net
+            against = label
+        elif key in COB_FOLLOWS_ON:
+            # The concentrate followed downstream: stacked, despatched,
+            # received. Measured against the column before it that has a
+            # figure. See COB_FOLLOWS_ON.
+            chromium_loss = (None if net is None or prev_net is None
+                             else prev_net - net)
+            against = prev_label
+        else:
+            # A PLANT OUTPUT IS MEASURED AGAINST THE FEED, never against the
+            # column to its left: the two outputs leave the plant beside each
+            # other, not one after the other. See COB_FEED_STAGE.
+            chromium_loss = (None if net is None or feed_net is None
+                             else feed_net - net)
+            against = feed_label
+
+        stages.append({
+            "key": key,
+            "label": label,
+            # AVAILABLE MEANS THE TONNAGE IS THERE. SAP posts the movement
+            # before the lab posts the assay, so a day -- or a part month --
+            # can have a real tonnage and no grade. The column is drawn and
+            # the cells below the tonnage are blank, which says more than
+            # greying the whole column would.
+            "available": ore is not None,
+            "context": False,
+            "ore_qty":  _round(ore),
+            "cr2o3":    _round(cr),
+            "moisture": _round(moist),
+            "net_chromium": _round(net),
+            "chromium_loss": _round(chromium_loss),
+            "contribution_loss": _round(_contribution(chromium_loss, rate)),
+            "loss_against": against if chromium_loss is not None else None,
+        })
+
+        # ONLY A COLUMN WITH A FIGURE BECOMES THE NEXT ONE'S BASELINE, and
+        # only one on the downstream run -- Tailings leaves beside the
+        # concentrate and must never become the thing the haul is measured
+        # from. Production opens the run; see COB_FOLLOWS_ON.
+        if net is not None and key not in COB_LOSS_IS_OWN_METAL and key != feed_key:
+            prev_net, prev_label = net, label
+
+    # A SIGNED SUM OF EVERY LOSS CELL, AND IT IS NOT A FIGURE TO PUBLISH.
+    # Production + Despatch + Receipt telescopes to Feed less Plant Receipt
+    # and is real; Tailings restates the plant's own recovery loss by a second
+    # route, so this total counts it twice. November 2026: 294.80, where the
+    # honest Feed-to-plant-gate figure is 123.13. Kept only because the
+    # response shape has carried a total since both chains were chains and a
+    # caller reading chains[].total should not have to special-case this one.
+    # THE TOTAL COLUMN IS OFF THE SCREEN (3 Dec 2026). Do not put it back
+    # without deciding what it is supposed to mean.
+    losses = [x["chromium_loss"] for x in stages
+              if x["chromium_loss"] is not None]
+    contribs = [x["contribution_loss"] for x in stages
+                if x["contribution_loss"] is not None]
+    total = {
+        "chromium_loss": _round(sum(losses)) if losses else None,
+        "contribution_loss": _round(sum(contribs)) if contribs else None,
+    }
+    return stages, total
 
 
 _STACK_SQL = text("""
@@ -512,58 +806,42 @@ _STACK_SQL = text("""
      WHERE s.created_on BETWEEN :frm AND :to
        AND s.material_type IN ('HG', 'MG', 'LG')
     UNION ALL
-    -- COB: stacked ROM awaiting the plant. It has no lines -- no production
-    -- date, no shift, no parcel -- so the stack itself carries the figures,
-    -- and they are summed and weighted across the stacks of the window.
+    -- COB: concentrate off the plant, weighed onto a stack. It has no lines
+    -- -- no production date, no shift, no parcel -- so the stack itself
+    -- carries the figures, and they are summed and weighted across the
+    -- stacks of the window.
     --
-    -- MOISTURE FALLS BACK TO THE DAY'S ROM SAMPLING, at the mine's
-    -- instruction (2 Dec 2026), and for the reason an ore stack never needs
-    -- to: an ore line INHERITS moisture from the ROM parcel behind it, and
-    -- does so on all 46 lines that have one, while all 19 without a parcel
-    -- have no moisture either. A COB stack has no parcel by rule, so there is
-    -- nothing to inherit from and the box is left empty at the stockpile.
-    -- Since a COB stack is itself stacked ROM, the ROM sampled the day it was
-    -- built is the same material, and that is the figure used.
+    -- MOISTURE IS THE STACK'S OWN OR IT IS NOTHING (the mine, 5 Dec 2026).
+    -- A COB stack's moisture is TYPED IN on the ROM Stack screen's COB tab,
+    -- exactly as its tonnage and its Cr2O3 are, and nothing stands in for it.
     --
-    -- IT IS AN IMPUTATION AND IT IS NOT STORED. The stack's own column stays
-    -- null until somebody measures it, exactly as the ratio is never stored;
-    -- a derived number written into the table is free to disagree with what
-    -- it came from, and worse, reads as a measurement. `imputed` counts the
-    -- stacks standing on it so the screen can say so.
+    -- IT FELL BACK TO THE DAY'S ROM SAMPLING UNTIL 5 DEC 2026 and that was
+    -- wrong twice over. A COB stack is not stacked ROM -- it is CONCENTRATE,
+    -- the plant's output, which is why it carries a despatch batch and assays
+    -- 37% against the pit's 20%. Borrowing the pit's moisture put roughly
+    -- 10.6% on material the plant discharges at about 17%, a six-point error
+    -- on the wettest term in the column; and it did it invisibly, because an
+    -- imputed moisture reads on the screen exactly like a measured one. The
+    -- column it feeds now leaves its metal cells BLANK until somebody
+    -- measures the stack, which is what the entry screen's own warning
+    -- promises will happen.
     --
-    -- THE SECOND FALLBACK IS NOT COSMETIC. Stack 4441 was built on 19 Nov,
-    -- which has no ROM parcels at all -- the confirmed no-production gap --
-    -- so the day gives nothing and the window's own ROM moisture stands in.
-    -- Without it a quarter of November's stacked tonnage would carry none.
+    -- A PARTLY MEASURED WINDOW reports what it measured, weighted over the
+    -- stacks that carry a figure -- the ore side's rule, for the ore side's
+    -- reason: a stack is a physical heap whose tonnage is known either way.
+    -- `no_moisture` counts the stacks standing outside that average.
     SELECT 'cob' AS stream,
            SUM(s.qty_mt)                                          AS ore_qty,
            SUM(s.cr2o3_pct * s.qty_mt) / NULLIF(SUM(s.qty_mt), 0) AS cr2o3,
-           SUM(COALESCE(s.moisture_pct, d.day_m, w.win_m) * s.qty_mt)
-             FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m) IS NOT NULL)
-             / NULLIF(SUM(s.qty_mt)
-                 FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m)
-                               IS NOT NULL), 0)                   AS moisture,
+           SUM(s.moisture_pct * s.qty_mt)
+             FILTER (WHERE s.moisture_pct IS NOT NULL)
+             / NULLIF(SUM(s.qty_mt) FILTER (WHERE s.moisture_pct IS NOT NULL), 0)
+                                                                  AS moisture,
            count(*)                                               AS lines,
-           count(*) FILTER (WHERE COALESCE(s.moisture_pct, d.day_m, w.win_m)
-                                  IS NULL)                        AS no_moisture,
-           count(*) FILTER (WHERE s.moisture_pct IS NULL
-                              AND COALESCE(d.day_m, w.win_m) IS NOT NULL)
-                                                                  AS imputed
+           count(*) FILTER (WHERE s.moisture_pct IS NULL)         AS no_moisture,
+           -- Nothing is imputed on either side of this union any more.
+           0                                                      AS imputed
       FROM minehub.mines_rom_stack s
-      -- The day the stack was built, weighted by parcel tonnage, which is how
-      -- every other weighted assay on this screen is taken.
-      LEFT JOIN LATERAL (
-          SELECT SUM(e.moisture_pct * e.qty_mt)
-                 / NULLIF(SUM(e.qty_mt), 0) AS day_m
-            FROM minehub.mines_rom_entry e
-           WHERE e.on_date = s.created_on
-      ) d ON TRUE
-      LEFT JOIN LATERAL (
-          SELECT SUM(e.moisture_pct * e.qty_mt)
-                 / NULLIF(SUM(e.qty_mt), 0) AS win_m
-            FROM minehub.mines_rom_entry e
-           WHERE e.on_date BETWEEN :frm AND :to
-      ) w ON TRUE
      WHERE s.created_on BETWEEN :frm AND :to
        AND s.material_type = 'COB'
 """)
@@ -825,8 +1103,18 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
     # note on COB_STAGES. Both destinations stay together within each stream:
     # AMIRA accounts for what left the mine, not for where it went, and the
     # per-plant split is the End-to-End Quality section's job.
+    # ONLY THE ORE STREAM IS TAKEN. The concentrate's own despatch and plant
+    # receipt left this screen on 4 Dec 2026 with the COB chain; the quality
+    # section still reports them. Taking totals["ALL"] instead would be the
+    # old bug back -- it sums both products, which put a month of concentrate
+    # inside the ore chain's loss.
     streams = totals_by_stream(e2e["rows"])
     ore_tot = streams.get("ore") or {}
+    # THE CONCENTRATE STREAM IS READ AGAIN, for the COB balance's own gate and
+    # plant-gate columns (5 Dec 2026). It was dropped on 4 Dec with the old
+    # COB chain and the note below still says why taking totals["ALL"] would
+    # be wrong -- that has not changed. What changed is that `cob` has a home
+    # again, as two columns of the balance rather than two links of a chain.
     cob_tot = streams.get("cob") or {}
 
     def _ends(tot: dict[str, Any]) -> dict[str, dict[str, float | None]]:
@@ -844,10 +1132,13 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
             },
         }
 
-    # Block Model and ROM are the SAME figures in both chains -- one mine, one
-    # excavation, read before the two products exist. Built once and handed to
-    # both, so they cannot disagree.
-    mine = _mine_entry(frm, to)
+    # ONLY THE ORE CHAIN READS THE MINE'S OWN ENTRY NOW. It was read twice,
+    # once per chain, because the COB chain opened on the same Block Model and
+    # ROM columns and -- since migration 145 -- counted a different set of
+    # samples through them. The COB balance has neither column as of 4 Dec
+    # 2026, so the second read and the label that compared the two are gone.
+    # ORE_ROM_DESTINATION still decides which samples this one counts.
+    ore_mine = _mine_entry(frm, to, ORE_ROM_DESTINATION)
     stack = _rom_stack(frm, to)
 
     # ONE RATE FOR THE WHOLE REPORT, picked on the month it ENDS in, and both
@@ -858,17 +1149,20 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
 
     ore_stages, ore_total = _build_chain(
         STAGES, BUILT,
-        {**mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)},
+        {**ore_mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)},
         rate=rate,
         # ORE ONLY. ROM Stack and Mines Despatch charge the quality variance;
         # ROM and Plant Receipt keep the ordinary rule, and the COB chain
         # below passes nothing and keeps it throughout (the mine, 4 Dec 2026).
         quality_variance=ORE_QUALITY_VARIANCE)
-    cob_stages, cob_total = _build_chain(
-        COB_STAGES, COB_BUILT,
-        {**mine, "rom_stack": stack.get("cob", {}),
-         **_cob_plant(db, frm, to), **_ends(cob_tot)},
-        chain_from=COB_CHAIN_FROM, shared=COB_SHARED, rate=rate)
+    # The same two figures under the COB balance's own keys. _ends names them
+    # for the ore chain's stages; the balance has its own stage keys, and
+    # renaming them here beats a second builder that reads the same columns.
+    _cob_ends = _ends(cob_tot)
+    cob_stages, cob_total = _cob_balance(db, frm, to, rate, {
+        "cob_despatch": _cob_ends["mine_despatch"],
+        "cob_receipt":  _cob_ends["plant_receipt"],
+    })
 
     return {
         # NAMED from_date/to_date, NOT from/to. `from` is a Python keyword, so
@@ -906,14 +1200,20 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
             {
                 "key": "cob",
                 "label": "COB",
-                # The split is still a split; the table now books it as a
-                # loss because the mine asked for it. The note says so rather
-                # than letting the ROM Stack figure speak for itself.
-                "note": ("Block Model and ROM shared with Ore. Every stage is "
-                         "differenced from the one before it, so ROM Stack "
-                         "carries the ore that went to the Ore chain rather "
-                         "than to COB \u2014 read the plant\u2019s own performance "
-                         "from COB Feed rightward."),
+                # A BALANCE AND A CHAIN IN ONE TABLE, so the note has to say
+                # which cell is which. Three loss rules run here on purpose
+                # (see COB_FEED_STAGE, COB_FOLLOWS_ON, COB_LOSS_IS_OWN_METAL)
+                # and a reader meeting 94.33 beside 23.26 beside 171.68 will
+                # otherwise add them and report the sum.
+                "note": ("LG ore fed to the plant, the two outputs it makes, "
+                         "and the concentrate followed to the plant gate. "
+                         "Production and Tailings are each measured against "
+                         "the Feed; Stack, Despatch and Receipt against the "
+                         "column before them. So Production + Despatch + "
+                         "Receipt is the whole loss from Feed to plant gate "
+                         "— but Tailings restates that same loss by a "
+                         "second route and must not be added to it. Tailings "
+                         "and COB Stack carry no moisture reading."),
                 "stages": cob_stages,
                 "total": cob_total,
                 "pending_stages": [x["label"] for x in cob_stages
