@@ -402,6 +402,32 @@ COB_STAGES: tuple[tuple[str, str], ...] = (
 #: with no code change.
 COB_FOLLOWS_ON = ("cob_stack", "cob_despatch", "cob_receipt")
 
+#: THE TWO DOWNSTREAM COLUMNS THAT CHARGE A QUALITY VARIANCE, matching the
+#: ore chain column for column (the mine, 5 Dec 2026):
+#:
+#:     COB Stack     <- ROM Stack's rule
+#:     COB Despatch  <- Mines Despatch's rule
+#:     Plant Receipt <- Plant Receipt's rule, which is the ORDINARY one and
+#:                      is why it is not in this set
+#:
+#: THE RULE: the column's OWN tonnage valued at the PREVIOUS column's quality,
+#: less its own contained chromium. It answers "what did the assay change cost
+#: on the material that actually arrived", and it deliberately says nothing
+#: about tonnage that did not arrive.
+#:
+#: SO THESE LOSSES NO LONGER TELESCOPE, and that is the point. Measured as a
+#: plain difference, COB Despatch read 23.26 on November -- but 93.06 MT of
+#: the 1,943.00 produced simply had not been despatched yet, and charging
+#: stock in transit as metal lost is what the ore chain uses this rule to
+#: avoid. On the quality rule the same cell reads 3.78, which is the assay
+#: drop from 37.17% to 36.54% on the 1,849.94 MT that did move.
+#:
+#: IF THE CARRIED-IN FIGURE CANNOT BE FORMED THE CELL STAYS BLANK rather than
+#: quietly falling back to the plain difference -- the ore chain's reasoning:
+#: two rules in one column, with nothing on the screen saying which produced
+#: the figure, is worse than an empty cell.
+COB_QUALITY_VARIANCE: frozenset[str] = frozenset({"cob_stack", "cob_despatch"})
+
 #: THE ONE COB COLUMN THAT IS NOT SAP'S (added 5 Dec 2026).
 #:
 #: COB Stack is concentrate weighed onto a stockpile, and it is TYPED IN on
@@ -438,12 +464,14 @@ COB_STACK_STAGE = "cob_stack"
 #: against the column before them -- see COB_FOLLOWS_ON, which is where that
 #: rule and the reason for it live.
 #:
-#: DO NOT ADD TAILINGS' LOSS TO THE OTHERS. Production + Despatch + Receipt
-#: telescopes cleanly to Feed less Plant Receipt, which is a real figure
-#: (November 2026: 123.13). Tailings restates the SAME plant loss by a second
-#: route, so adding it counts the plant's recovery twice. The Total column
-#: came off this screen on 3 Dec 2026, which is the only reason that is safe
-#: to leave implicit.
+#: THE LOSS ROW DOES NOT SUM TO ANYTHING, and two separate reasons make that
+#: so. Stack and Despatch charge a QUALITY VARIANCE (COB_QUALITY_VARIANCE),
+#: which deliberately ignores tonnage that has not moved yet, so the chain no
+#: longer telescopes to Feed less Plant Receipt. And Tailings restates the
+#: plant's own recovery loss by a second route, so adding it counts that loss
+#: twice. The ore chain's row does not sum either, for the first of those
+#: reasons. The Total column came off this screen on 3 Dec 2026, which is the
+#: only thing making that safe to leave implicit.
 COB_FEED_STAGE = "cob_feed"
 
 #: THE OUTPUT WHOSE LOSS IS ITS OWN CONTAINED CHROMIUM, not a difference
@@ -703,6 +731,9 @@ def _cob_balance(db: Session, frm: date, to: date,
     # a blank column is stepped over rather than breaking the chain.
     prev_net: float | None = None
     prev_label: str | None = None
+    # The quality rule needs the previous column's ASSAY as well as its metal.
+    prev_cr: float | None = None
+    prev_moist: float | None = None
 
     for key, label in COB_STAGES:
         f = figures.get(key) or {}
@@ -727,10 +758,17 @@ def _cob_balance(db: Session, frm: date, to: date,
             against = label
         elif key in COB_FOLLOWS_ON:
             # The concentrate followed downstream: stacked, despatched,
-            # received. Measured against the column before it that has a
-            # figure. See COB_FOLLOWS_ON.
-            chromium_loss = (None if net is None or prev_net is None
-                             else prev_net - net)
+            # received -- measured against the column before it that has a
+            # figure, by the same two rules the ore chain uses for the same
+            # three columns. See COB_FOLLOWS_ON and COB_QUALITY_VARIANCE.
+            if net is None or prev_net is None:
+                chromium_loss = None
+            elif key in COB_QUALITY_VARIANCE:
+                carried_in = _net_chromium(ore, prev_cr, prev_moist)
+                chromium_loss = (None if carried_in is None
+                                 else carried_in - net)
+            else:
+                chromium_loss = prev_net - net
             against = prev_label
         else:
             # A PLANT OUTPUT IS MEASURED AGAINST THE FEED, never against the
@@ -765,14 +803,16 @@ def _cob_balance(db: Session, frm: date, to: date,
         # from. Production opens the run; see COB_FOLLOWS_ON.
         if net is not None and key not in COB_LOSS_IS_OWN_METAL and key != feed_key:
             prev_net, prev_label = net, label
+            prev_cr, prev_moist = cr, moist
 
     # A SIGNED SUM OF EVERY LOSS CELL, AND IT IS NOT A FIGURE TO PUBLISH.
-    # Production + Despatch + Receipt telescopes to Feed less Plant Receipt
-    # and is real; Tailings restates the plant's own recovery loss by a second
-    # route, so this total counts it twice. November 2026: 294.80, where the
-    # honest Feed-to-plant-gate figure is 123.13. Kept only because the
-    # response shape has carried a total since both chains were chains and a
-    # caller reading chains[].total should not have to special-case this one.
+    # Two different things stop it meaning anything: Stack and Despatch charge
+    # a quality variance, which is not a quantity of metal that went anywhere,
+    # and Tailings restates the plant's recovery loss already counted in
+    # Production. November 2026 reads 275.32 against a real Feed-to-plant-gate
+    # gap of 123.13. Kept only because the response shape has carried a total
+    # since both chains were chains and a caller reading chains[].total should
+    # not have to special-case this one.
     # THE TOTAL COLUMN IS OFF THE SCREEN (3 Dec 2026). Do not put it back
     # without deciding what it is supposed to mean.
     losses = [x["chromium_loss"] for x in stages
@@ -1208,12 +1248,16 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
                 "note": ("LG ore fed to the plant, the two outputs it makes, "
                          "and the concentrate followed to the plant gate. "
                          "Production and Tailings are each measured against "
-                         "the Feed; Stack, Despatch and Receipt against the "
-                         "column before them. So Production + Despatch + "
-                         "Receipt is the whole loss from Feed to plant gate "
-                         "— but Tailings restates that same loss by a "
-                         "second route and must not be added to it. Tailings "
-                         "and COB Stack carry no moisture reading."),
+                         "the Feed. Stack, Despatch and Receipt follow the "
+                         "Ore table column for column: Stack and Despatch "
+                         "charge a quality variance — their own tonnage "
+                         "at the previous column’s assay — and "
+                         "Receipt the plain difference. Those three say "
+                         "nothing about tonnage still in stock, so they do "
+                         "not add up to the Feed-to-gate gap, and Tailings "
+                         "restates the plant’s own loss by a second "
+                         "route. Do not sum the row. Tailings and COB Stack "
+                         "carry no moisture reading."),
                 "stages": cob_stages,
                 "total": cob_total,
                 "pending_stages": [x["label"] for x in cob_stages
