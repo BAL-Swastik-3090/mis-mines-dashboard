@@ -12,6 +12,10 @@ const nextConfig: NextConfig = {
   // Emit .next/standalone — the Dockerfile's runner stage copies it.
   output: "standalone",
   devIndicators: false,
+  // `next dev` only: lets other machines on the LAN open a developer's dev
+  // server by IP (e.g. ALLOWED_DEV_ORIGINS=192.168.16.134). Unset, it is
+  // undefined — Next's default. `next build` / `next start` ignore it.
+  allowedDevOrigins: process.env.ALLOWED_DEV_ORIGINS?.split(",").map((s) => s.trim()).filter(Boolean),
   // Next.js sends `X-Powered-By: Next.js` on every response, which tells
   // anyone scanning the site which framework to look up advisories for. The
   // host nginx also strips it with proxy_hide_header; this stops it at the

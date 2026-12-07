@@ -140,6 +140,7 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   "entry-shifting-actual": ["shifting.view", "shifting.edit"],
   "entry-shifting-plan":   ["shifting.view", "shifting.edit"],
   "entry-dewatering":      ["dewatering.view", "dewatering.edit"],
+  "entry-hourly":          ["hourly.view", "hourly.edit"],   // migration 146
   /* NOT an entry permission borrowed from a dashboard, and deliberately not
      dashboard.amira either. Reading what a loss WAS worth is a different
      right from deciding what it IS worth -- the 38 people who may read AMIRA
@@ -198,6 +199,10 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   // page key for no gain. The permission is already in the session payload.
   "lcm": ["dashboard.oee"],
   "amira": ["dashboard.amira"],
+  // Its own permission (migration 150), granted from Access Control: the
+  // superadmins and Management by default, anyone else through the "Six Sigma
+  // Analysis" role. The enforcement is on /api/six-sigma in main.py.
+  "six-sigma": ["dashboard.sixsigma"],
   // The executive summary DOES ride on dashboard.mis, and that is right: it
   // shows nothing the MIS dashboard does not already show, only on one screen.
   // Unlike AMIRA there is no narrower audience to separate, so a permission of
@@ -272,6 +277,8 @@ const LANDING_RANK: Record<AppPage, number> = {
   // Directly below Intelligence, where the mine asked for it: the dashboards
   // say what happened, AMIRA says what it cost in metal.
   "amira": 32,
+  // Directly below AMIRA Accounting, where it was asked for.
+  "six-sigma": 33,
   // Sits with the dashboards, right after Intelligence: what the fleet did,
   // then what the ore it produced is worth.
   "market": 35,
@@ -327,6 +334,7 @@ const LANDING_RANK: Record<AppPage, number> = {
   "entry-shifting-actual": 107,
   "entry-shifting-plan": 108,
   "entry-dewatering": 109,
+  "entry-hourly": 109.5,   // between Dewatering and the rate, which stays last
   // Last of the eleven, matching its place on the rail: a rate is set a few
   // times a year, not daily.
   "entry-fecr-rate": 110,
