@@ -16,6 +16,7 @@ import OEESection              from "@/components/sections/OEESection";
 import LCMPageSection from "@/components/sections/LCMPageSection";
 import IntelligenceSection     from "@/components/sections/IntelligenceSection";
 import AmiraAccountingTable    from "@/components/tables/AmiraAccountingTable";
+import SixSigmaSection         from "@/components/sections/SixSigmaSection";
 import ExecutiveSummarySection from "@/components/sections/ExecutiveSummarySection";
 import MineHubSection          from "@/components/sections/MineHubSection";
 import ManpowerSection         from "@/components/sections/ManpowerSection";
@@ -134,6 +135,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           {page === "lcm"              && <LCMPageSection />}
           {page === "intelligence"     && <IntelligenceSection />}
           {page === "amira"            && <AmiraAccountingTable />}
+          {page === "six-sigma"        && <SixSigmaSection />}
           {page === "executive-summary" && <ExecutiveSummarySection />}
           {page === "fuel-management"  && <FuelManagementSection />}
           {page === "ev-tracking"      && <ElectricVehiclesSection />}

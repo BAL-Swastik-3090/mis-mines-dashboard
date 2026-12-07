@@ -59,6 +59,7 @@ import ShiftingActualModal    from "@/components/sections/ShiftingActualModal";
 import ShiftingPlanModal      from "@/components/sections/ShiftingPlanModal";
 import DewateringEntryModal   from "@/components/sections/DewateringEntryModal";
 import FecrRateEntryModal     from "@/components/sections/FecrRateEntryModal";
+import HourlyProductionEntryModal from "@/components/sections/HourlyProductionEntryModal";
 
 export default function EntryHubSection({ form }: { form: AppPage }) {
   const tab = entryTab(form);
@@ -167,6 +168,11 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
     ]);
   }, [qc]);
 
+  // The hourly report is read by nothing else yet, so only its own queries.
+  const afterHourly = useCallback(async () => {
+    await qc.invalidateQueries({ queryKey: ["hourly-production"] });
+  }, [qc]);
+
   // A RATE CHANGES A DASHBOARD, NOT A FORM. Nothing on this screen is read
   // from ["amira"] -- the form keeps its own list -- but every Contribution
   // Loss figure on the AMIRA section is calculated through what was just
@@ -268,6 +274,9 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
       )}
       {form === "entry-dewatering" && (
         <DewateringEntryModal {...props} onSaved={afterDewatering} />
+      )}
+      {form === "entry-hourly" && (
+        <HourlyProductionEntryModal {...props} onSaved={afterHourly} />
       )}
       {form === "entry-fecr-rate" && (
         <FecrRateEntryModal {...props} onSaved={afterFecrRate} />
