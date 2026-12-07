@@ -426,7 +426,55 @@ COB_FOLLOWS_ON = ("cob_stack", "cob_despatch", "cob_receipt")
 #: quietly falling back to the plain difference -- the ore chain's reasoning:
 #: two rules in one column, with nothing on the screen saying which produced
 #: the figure, is worse than an empty cell.
-COB_QUALITY_VARIANCE: frozenset[str] = frozenset({"cob_stack", "cob_despatch"})
+#: COB STACK LEFT THIS SET ON 7 DEC 2026. The mine asked for it to use "the
+#: same formulae used in ORE section ROM", and ROM is NOT in
+#: ORE_QUALITY_VARIANCE -- it takes the ordinary difference against the column
+#: before it. COB Stack now does the same: Production's contained chromium
+#: less its own. It charged a quality variance for two days.
+COB_QUALITY_VARIANCE: frozenset[str] = frozenset({"cob_despatch"})
+
+#: THE COLUMNS WHOSE CONTRIBUTION LOSS IS HELD BACK FROM THE SCREEN.
+#:
+#: PRODUCTION -- COB and COB STACK, at the mine's instruction (7 Dec 2026,
+#: Production first and the stack the same day). "Remove the contribution
+#: loss for now ... we will bring it later." The CHROMIUM loss stays and is
+#: unchanged in both columns; only the money is withheld.
+#:
+#: THE FIGURES ARE NOT WRONG AND NOTHING ELSE CHANGES. November 2026 they are
+#: Rs 47.16 lacs on Production and Rs 6.49 lacs on COB Stack, the same
+#: arithmetic every other column uses. They are suppressed at the LAST step,
+#: so bringing either back is removing its key from this set and nothing
+#: else, and the chromium loss above it never moves. Do not "fix" the
+#: contribution formula looking for why these cells are empty -- they are
+#: empty on purpose.
+#:
+#: TWO OF THE FIVE LOSS CELLS NOW SHOW NO MONEY, so a reader adding the
+#: Contribution Loss row gets the cost of Despatch, Receipt and Tailings
+#: only. That row did not sum to anything meaningful before this either
+#: (see COB_FEED_STAGE), but it is further from doing so now.
+COB_CONTRIBUTION_WITHHELD: frozenset[str] = frozenset({"cob_production",
+                                                       "cob_stack"})
+
+#: THE TAILINGS MOISTURE THE MINE GAVE US, 7 Dec 2026: a flat 30%.
+#:
+#: IT IS A STATED FIGURE, NOT A MEASUREMENT, and that is the whole point of
+#: naming it here rather than burying it in _tailings. Nothing in either
+#: database holds a moisture for this material -- SAP carries no quality
+#: inspection row for it at all, and every one of the mine lab's C.tailing
+#: rows leaves the column blank. The mine knows what its filter cake runs at
+#: and told us. If that number ever changes, it changes HERE.
+#:
+#: IT REPLACES "NO MOISTURE AT ALL". Until 7 Dec 2026 this column was computed
+#: on a dry basis -- the tonnage taken as it stood -- because the mine's
+#: earlier instruction was that tailings HAS no moisture, not merely that none
+#: was recorded. That is now superseded. A derived moisture was also built and
+#: rejected before that (21.34% from the dry mass balance); this is not that
+#: figure returning, it is the mine's own.
+#:
+#: IT MOVES REAL MONEY. November 2026: contained chromium falls from 171.68 to
+#: 120.11 MT and the contribution loss from Rs 85.84 to Rs 60.06 lacs. It also
+#: halves the chromium imbalance -- see the note in _cob_balance.
+COB_TAILINGS_MOISTURE = 30.0
 
 #: THE ONE COB COLUMN THAT IS NOT SAP'S (added 5 Dec 2026).
 #:
@@ -630,29 +678,29 @@ def _tailings(cob: dict[str, Any],
     day's tailings tonnage here rather than taken as the plain mean the COB
     screen prints, for the same reason every other assay on this screen is.
 
-    TAILINGS HAS NO MOISTURE. Not "none recorded" -- none (the mine, 4 Dec
-    2026), and the database agrees: SAP carries no quality inspection row for
-    this material at all, where the feed and the concentrate each carry Cr2O3,
-    moisture, FeO and Cr/Fe, and all 83 of the lab's C.tailing rows leave
-    moisture blank.
+    MOISTURE IS THE MINE'S STATED 30%, not a reading -- see
+    COB_TAILINGS_MOISTURE, which is where it lives and where to change it.
+    Neither database holds one: SAP carries no quality inspection row for this
+    material at all, where the feed and the concentrate each carry Cr2O3,
+    moisture, FeO and Cr/Fe, and all 83 of the lab's C.tailing rows leave the
+    column blank.
 
-    SO THE TONNAGE IS TAKEN AS IT STANDS and `dry_basis` says so. Contained
-    chromium here is Qty x Cr2O3% with no moisture term, which is what
-    _net_chromium would compute at a moisture of zero -- but the cell above is
-    left EMPTY rather than printed as 0.00%, because a zero in a moisture row
-    reads as a measurement that came back dry.
+    IT IS PRINTED, NOT HIDDEN. The cell shows 30.00% like any other moisture,
+    because it is now a figure the mine stands behind rather than an absence.
+    Until 7 Dec 2026 this column was computed dry and the cell left empty, on
+    the mine's earlier word that tailings HAS no moisture; that is superseded.
 
-    A DERIVED MOISTURE WAS BUILT HERE FIRST AND WAS WRONG. It came out of the
-    dry mass balance -- dry tailings = dry feed less dry concentrate, 21.34% on
-    November -- and the arithmetic was sound. The premise was not: the mine
-    does not hold a moisture for this material, so there was nothing for the
-    derivation to be an estimate OF. Do not reinstate it.
+    THE REJECTED DERIVATION IS STILL REJECTED. A moisture was once computed
+    here from the dry mass balance -- dry tailings = dry feed less dry
+    concentrate, 21.34% on November -- and the mine threw it out because it
+    was an estimate of nothing. The 30% is not that figure coming back by
+    another route; it is the mine's own number. Do not replace it with a
+    derivation.
     """
     return {
         "ore_qty":   cob.get("mtd_tailings_actual") or None,
         "cr2o3":     _weighted(rows, "tailings_cr2o3", "tailings_actual"),
-        "moisture":  None,
-        "dry_basis": True,
+        "moisture":  COB_TAILINGS_MOISTURE,
     }
 
 
@@ -703,10 +751,30 @@ def _cob_balance(db: Session, frm: date, to: date,
     # the column draws empty rather than disappearing.
     stacked = _rom_stack(frm, to).get("cob")
     if stacked:
+        # MOISTURE FALLS BACK TO THE CONCENTRATE'S OWN, at the mine's
+        # instruction (7 Dec 2026): "use the same moisture as of Production".
+        #
+        # THIS IS THE RIGHT MATERIAL TO BORROW FROM, which the fallback it
+        # replaced was not. A COB stack IS the concentrate, weighed onto a
+        # stockpile within hours of leaving the plant, so the plant's own
+        # discharge moisture is the nearest thing there is to a reading of it.
+        # The fallback removed on 5 Dec took the PIT's ROM moisture -- about
+        # 10.6% against the plant's 17.7%, six points wrong on the wettest
+        # term in the column, and on material the pit never handled.
+        #
+        # A MEASUREMENT STILL WINS. If somebody types a moisture on the stack
+        # itself, that is what is used; this only fills the gap. No COB stack
+        # has ever carried one, so today it always fills it.
+        #
+        # IT IS BORROWED, NOT MEASURED, and nothing on the screen says which.
+        # That is the cost of the instruction and it is worth remembering
+        # before anyone reads this column's loss as a weighed fact.
         figures[COB_STACK_STAGE] = {
             "ore_qty":  stacked.get("ore_qty"),
             "cr2o3":    stacked.get("cr2o3"),
-            "moisture": stacked.get("moisture"),
+            "moisture": (stacked.get("moisture")
+                         if stacked.get("moisture") is not None
+                         else (figures.get("cob_production") or {}).get("moisture")),
         }
 
     # THE GATE AND THE PLANT GATE, from the End-to-End Quality section's own
@@ -738,14 +806,16 @@ def _cob_balance(db: Session, frm: date, to: date,
     for key, label in COB_STAGES:
         f = figures.get(key) or {}
         ore, cr, moist = f.get("ore_qty"), f.get("cr2o3"), f.get("moisture")
-        # A STAGE THAT HAS NO MOISTURE IS NOT A STAGE WITH A MISSING ONE.
-        # Tailings carries none at all, so its tonnage is taken as it stands.
-        # Everywhere else a blank moisture means "not measured yet" and must
-        # blank the chromium beneath it -- treating that as zero would
-        # overstate the metal by a tenth and then show up as a loss at the
-        # next stage, looking like a real one.
-        basis = 0.0 if (moist is None and f.get("dry_basis")) else moist
-        net = _net_chromium(ore, cr, basis)
+        # A BLANK MOISTURE BLANKS THE CHROMIUM BENEATH IT. Every column now
+        # has a moisture from somewhere -- measured, borrowed from Production,
+        # or the mine's stated 30% on tailings -- so none of them should hit
+        # this. It is the behaviour that matters if one ever does: treating a
+        # missing moisture as zero would overstate the metal by a tenth and
+        # then show up as a loss at the NEXT column, looking like a real one.
+        #
+        # THE DRY-BASIS ESCAPE HATCH IS GONE (7 Dec 2026). Tailings was the
+        # only column that used it, and it now carries COB_TAILINGS_MOISTURE.
+        net = _net_chromium(ore, cr, moist)
 
         if key == feed_key:
             feed_net = net
@@ -793,7 +863,12 @@ def _cob_balance(db: Session, frm: date, to: date,
             "moisture": _round(moist),
             "net_chromium": _round(net),
             "chromium_loss": _round(chromium_loss),
-            "contribution_loss": _round(_contribution(chromium_loss, rate)),
+            # HELD BACK FOR SOME COLUMNS, at the mine's request. The chromium
+            # loss above is untouched; only the money is withheld, and only
+            # for the keys in COB_CONTRIBUTION_WITHHELD.
+            "contribution_loss": (
+                None if key in COB_CONTRIBUTION_WITHHELD
+                else _round(_contribution(chromium_loss, rate))),
             "loss_against": against if chromium_loss is not None else None,
         })
 
@@ -1249,15 +1324,18 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
                          "and the concentrate followed to the plant gate. "
                          "Production and Tailings are each measured against "
                          "the Feed. Stack, Despatch and Receipt follow the "
-                         "Ore table column for column: Stack and Despatch "
-                         "charge a quality variance — their own tonnage "
-                         "at the previous column’s assay — and "
-                         "Receipt the plain difference. Those three say "
-                         "nothing about tonnage still in stock, so they do "
-                         "not add up to the Feed-to-gate gap, and Tailings "
-                         "restates the plant’s own loss by a second "
-                         "route. Do not sum the row. Tailings and COB Stack "
-                         "carry no moisture reading."),
+                         "Ore table column for column: Stack and Receipt take "
+                         "the plain difference against the column before "
+                         "them, Despatch a quality variance — its own "
+                         "tonnage at that column’s assay. Do not sum "
+                         "the row: a quality variance is not metal that moved, "
+                         "and Tailings restates the plant’s own loss by "
+                         "a second route. Two moistures are not readings — "
+                         "COB Stack takes Production’s, and Tailings "
+                         "carries the mine’s stated 30%. The contribution "
+                         "loss on Production and COB Stack is held back at "
+                         "the mine’s request; both chromium losses are "
+                         "unchanged."),
                 "stages": cob_stages,
                 "total": cob_total,
                 "pending_stages": [x["label"] for x in cob_stages
