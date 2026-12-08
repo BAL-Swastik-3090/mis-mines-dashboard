@@ -512,12 +512,76 @@ def alerts(db: Session = Depends(get_minehub_db)) -> list[dict]:
     An expired fitness certificate on a running machine is a statutory exposure,
     so this is a first-class endpoint rather than something you find by opening
     each machine in turn.
+
+    WORST IS NOT THE SAME AS OLDEST. The old order was expired-first then by
+    days_left, which put a 2019 certificate on a machine nobody is driving above
+    one that ran out last week on a tipper that is plying today. A list ordered
+    by how long ago something lapsed is a list ordered by how little it now
+    matters, so blocks_operation leads, then whether the lapse happened on our
+    watch, and only then the date.
     """
     rows = db.execute(text(
         "SELECT * FROM asset_alert WHERE severity <> 'OK' "
-        "ORDER BY (severity = 'EXPIRED') DESC, days_left"
+        "ORDER BY blocks_operation DESC, (origin = 'CURRENT') DESC, "
+        "         (severity = 'EXPIRED') DESC, days_left"
     )).mappings().all()
     return [dict(r) for r in rows]
+
+
+@router.get("/compliance-overview")
+def compliance_overview(db: Session = Depends(get_minehub_db)) -> dict:
+    """Is the fleet legal to run today, and what is missing entirely.
+
+    TWO QUESTIONS THE ALERT LIST CANNOT ANSWER.
+
+    The first is the only one a manager actually asks: how many machines can go
+    out tomorrow. A count of documents does not answer it -- one machine with
+    four expired papers is one machine stopped, not four.
+
+    The second is the dangerous one. A machine with no fitness certificate ON
+    RECORD raises no alert, because there is no row to expire, so silence reads
+    as compliance. asset_paper_gap derives what each kind of machine ought to
+    carry from what two thirds of its own kind already hold, which is why it
+    reports fourteen tippers with no PUC and does not report a single excavator
+    for having no road tax.
+    """
+    fleet = db.execute(text("""
+        SELECT count(*) FILTER (WHERE NOT retired)                AS fleet,
+               count(*) FILTER (WHERE in_operation)               AS in_operation,
+               count(*) FILTER (WHERE retired)                    AS retired,
+               count(*) FILTER (
+                   WHERE in_operation AND asset_id IN (
+                       SELECT asset_id FROM asset_alert
+                        WHERE blocks_operation))                  AS blocked
+          FROM asset_paper_status
+    """)).mappings().one()
+
+    gaps = db.execute(text("""
+        SELECT asset_id, fleet_code, nickname, asset_type, document_type,
+               machine_stage, in_operation, peers_holding_pct
+          FROM asset_paper_gap
+         ORDER BY in_operation DESC, asset_type, fleet_code, document_type
+    """)).mappings().all()
+
+    # Shown beside the derived expectation so the mine can settle it: three
+    # insured excavators out of fourteen is either eleven uninsured machines or
+    # eleven unrecorded policies, and a view should put that question to them
+    # rather than quietly answer it either way.
+    unsettled = db.execute(text("""
+        SELECT t.name AS asset_type, n.document_type, n.machines,
+               n.machines_holding, n.pct_holding
+          FROM asset_paper_norm n
+          JOIN asset_type t ON t.asset_type_id = n.asset_type_id
+         WHERE NOT n.expected AND n.machines_holding > 0
+         ORDER BY n.pct_holding DESC
+    """)).mappings().all()
+
+    return {
+        "fleet": dict(fleet),
+        "clear": int(fleet["in_operation"] or 0) - int(fleet["blocked"] or 0),
+        "gaps": [dict(g) for g in gaps],
+        "unsettled": [dict(u) for u in unsettled],
+    }
 
 
 @router.put("/assets/{asset_id}")

@@ -100,10 +100,22 @@ export default function MineHubSection() {
 
   const active = useMemo(() => TABS.find((t) => t.id === tab), [tab]);
 
+  // THE BADGE COUNTS MACHINES THAT CANNOT GO OUT, not rows in a table. It used
+  // to show every alert, which meant a tab reading 129 when the mine's real
+  // problem was a few dozen machines -- most of those rows being the same
+  // machine several times, documents on scrapped machines, and a backlog that
+  // arrived already expired with September's import. A number nobody believes
+  // is worse on a tab than no number at all, because the tab is the only part
+  // of this screen most people ever see.
   const loadAlerts = useCallback(async () => {
     try {
       const r = await api.get("/minehub/alerts");
-      setAlertCount((r.data ?? []).length);
+      const rows: { asset_id: number; blocks_operation?: boolean; origin?: string }[] =
+        r.data ?? [];
+      setAlertCount(new Set(
+        rows.filter((a) => a.blocks_operation && a.origin === "CURRENT")
+            .map((a) => a.asset_id),
+      ).size);
     } catch { setAlertCount(null); }
   }, []);
 
