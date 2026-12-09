@@ -43,7 +43,8 @@ import {
 // These are the mine's own words, not the database's. "Running B/D" and "Long
 // B/D" are what is written on the paper, and the difference between them is
 // the single most useful thing on the sheet: one is coming back, one is not.
-type Declaration = "READY" | "RUNNING_BD" | "LONG_BD" | "MAINTENANCE" | "LOCKED";
+type Declaration = "READY" | "RUNNING_BD" | "LONG_BD" | "MAINTENANCE"
+  | "LOCKED" | "RESTRICTED";
 
 const SAYS: Record<Declaration, { label: string; tone: Tone; short: string }> = {
   READY:       { label: "Ready",       tone: "emerald", short: "OK" },
@@ -53,6 +54,7 @@ const SAYS: Record<Declaration, { label: string; tone: Tone; short: string }> = 
   // Not a choice: a machine mid-handover is held by somebody else, and the
   // sheet should say so rather than quietly calling it ready.
   LOCKED:      { label: "In handover", tone: "violet",  short: "HOTO" },
+  RESTRICTED:  { label: "Restricted",  tone: "slate",   short: "Ltd" },
 };
 
 const CHOICES: Declaration[] = ["READY", "RUNNING_BD", "LONG_BD", "MAINTENANCE"];
@@ -72,6 +74,14 @@ interface Machine {
   declared_for: string | null;
   recorded_by: string | null;
   carried_over: boolean;
+  // What the handover (or anything else) says. Deliberately NOT merged into
+  // the declaration above: the sheet and the handover are two activities by
+  // two people at two moments, and the gap between them is worth seeing.
+  elsewhere: Declaration | null;
+  elsewhere_reason: string;
+  elsewhere_source: string | null;
+  elsewhere_days: number | null;
+  disagrees: boolean;
 }
 
 interface Box {
@@ -79,7 +89,11 @@ interface Box {
   total: number; running: number; down: number; long_down: number;
 }
 
-interface Sheet { day: string; shift: string | null; machines: Machine[]; summary: Box[] }
+interface Sheet {
+  day: string; shift: string | null;
+  machines: Machine[]; summary: Box[];
+  disagreements: number;
+}
 
 const SHIFTS = ["A", "B", "C", "GENERAL"];
 
@@ -103,7 +117,7 @@ export default function PreDeploymentPanel() {
   const [error, setError] = useState<string | null>(null);
   const [said, setSaid] = useState<string | null>(null);
   const [find, setFind] = useState("");
-  const [only, setOnly] = useState<"all" | "down" | "todo">("all");
+  const [only, setOnly] = useState<"all" | "down" | "todo" | "clash">("all");
   const [saving, setSaving] = useState<number | null>(null);
 
   const load = useCallback(async () => {
@@ -128,6 +142,7 @@ export default function PreDeploymentPanel() {
       // "Not looked at yet" — carried over from a previous day and nobody has
       // confirmed it today. This is the list somebody actually works through.
       if (only === "todo" && !m.carried_over) return false;
+      if (only === "clash" && !m.disagrees) return false;
       if (!q) return true;
       return [m.fleet_code, m.asset_ref, m.type_name, m.reason]
         .some((v) => (v ?? "").toLowerCase().includes(q));
@@ -244,6 +259,15 @@ export default function PreDeploymentPanel() {
         </button>
         <button onClick={() => setOnly("todo")} className={filterSelectClass(only === "todo")}>
           Not checked today · {todo.length}
+        </button>
+        {/* The morning's real question: where does this sheet and the
+            handover describe the same machine differently? */}
+        <button
+          onClick={() => setOnly("clash")}
+          className={filterSelectClass(only === "clash")}
+          title="Machines this sheet and the handover describe differently"
+        >
+          Differs from handover · {sheet?.disagreements ?? 0}
         </button>
       </div>
 
@@ -370,6 +394,16 @@ function Row({ m, onDeclare, saving, mayDeclare }: {
           {m.carried_over && (
             <div className="text-[10.5px] text-warning mt-0.5">
               carried over · nobody has confirmed this today
+            </div>
+          )}
+          {m.disagrees && m.elsewhere && (
+            <div className="text-[10.5px] text-danger mt-0.5 flex items-start gap-1">
+              <AlertTriangle className="w-3 h-3 mt-[1px] shrink-0" />
+              <span>
+                the handover has this as{" "}
+                <strong>{SAYS[m.elsewhere]?.label ?? m.elsewhere}</strong>
+                {m.elsewhere_reason ? ` — ${m.elsewhere_reason}` : ""}
+              </span>
             </div>
           )}
         </Td>
