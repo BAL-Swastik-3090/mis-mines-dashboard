@@ -120,7 +120,20 @@ export function TagEditor({ assetId, fleetCode, tags, catalogue, mayManage,
   const [adding, setAdding] = useState(false);
   const [fresh, setFresh] = useState("");
 
-  const worn = new Set((tags ?? []).map((t) => t.code));
+  // WHAT THIS MACHINE WEARS, ONCE SOMEBODY HAS TOUCHED IT.
+  //
+  // The prop is the register's copy, and it only catches up after a save has
+  // round-tripped and the whole list has been fetched again. Reading the set
+  // from it meant the SECOND click of two quick ones computed its set from
+  // before the first — so ticking Crusher then New said "now NEW and no
+  // longer CRUSHER" and silently took the first one off again.
+  //
+  // The endpoint already answers with the resulting set, so that is what is
+  // held here. Cleared when the editor moves to another machine.
+  const [mine, setMine] = useState<AssetTag[] | null>(null);
+  useEffect(() => { setMine(null); setSaid(null); setError(null); }, [assetId]);
+
+  const worn = new Set((mine ?? tags ?? []).map((t) => t.code));
 
   // Retired labels this machine still carries stay offered, so they can be
   // taken off. A label you can see but cannot remove is a dead end.
@@ -130,6 +143,7 @@ export function TagEditor({ assetId, fleetCode, tags, catalogue, mayManage,
     setBusy(true); setError(null);
     try {
       const r = await api.put(`/minehub/assets/${assetId}/tags`, { codes });
+      setMine(r.data?.tags ?? []);
       setSaid(r.data?.message ?? null);
       onChanged();
     } catch (e) {

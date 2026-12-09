@@ -350,6 +350,13 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
             "resolved": resolved,
         }
         if is_note:
+            # The bell's three words — down, late, back — are the vocabulary
+            # of a machine that has stopped reporting. None of them is true
+            # of a note somebody wrote thirty seconds ago, and "late" on a
+            # fresh question is the kind of wrong word that makes a reader
+            # distrust the rest of the line. The backend knows which it is,
+            # because it knows whether anybody was named.
+            item["badge"] = "for you" if r["audience"] else "new"
             # Enough for the bell to open the thread itself rather than drop
             # the reader on a tab and leave them to find it.
             where = threads.get(int(r["alert_key"][5:])

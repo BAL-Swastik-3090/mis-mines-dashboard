@@ -45,6 +45,9 @@ interface Alert {
   kind: string; title: string; detail: string;
   since: string | null; minutes: number | null;
   page?: string | null; resolved?: boolean;
+  /** What to call this one, where the family's own word fits better than
+   *  the estate's down/late/back. */
+  badge?: string | null;
   /** Where on that page this came from, for alerts that point at one thing
    *  rather than at a screen. A bell that names a note and then leaves the
    *  reader to find it has not really told them anything. */
@@ -246,7 +249,9 @@ export default function AlertsBell() {
                               good ? "bg-success/10 text-success"
                                    : a.severity === "DOWN" ? "bg-danger/10 text-danger"
                                                            : "bg-warning/10 text-warning"}`}>
-                              {good ? "back" : a.severity === "DOWN" ? "down" : "late"}
+                              {a.badge
+                                ?? (good ? "back"
+                                    : a.severity === "DOWN" ? "down" : "late")}
                             </span>
                           </div>
                           <p className="text-[11.5px] text-txt-muted mt-1 leading-snug">

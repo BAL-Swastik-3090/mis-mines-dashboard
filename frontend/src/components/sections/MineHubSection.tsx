@@ -173,7 +173,16 @@ export default function MineHubSection() {
         <EquipmentPanel addOpen={addOpen} onAddOpenChange={setAddOpen}
           onFormOpenChange={setFormOpen} onChanged={loadAlerts} />
       )}
-      {tab === "notes" && <NotesFeed openAt={landedOn} />}
+      {/* Keyed on where the link pointed, so arriving from the bell while
+          the Notes tab is ALREADY open still unfolds the thread. Without the
+          key, openAt is initial state on a component that never remounts,
+          and the second notification of the day does nothing at all. */}
+      {tab === "notes" && (
+        <NotesFeed
+          key={landedOn?.entity_id
+            ? `${landedOn.entity_type}:${landedOn.entity_id}` : "feed"}
+          openAt={landedOn} />
+      )}
       {mayBrowse && tab === "alerts" && <AlertsPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "standards" && <ClassPapersPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "activity" && <ActivityPanel />}
