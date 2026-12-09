@@ -306,7 +306,7 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
     threads: dict[int, dict] = {}
     if note_ids:
         threads = {r["comment_id"]: dict(r) for r in pg.execute(text("""
-            SELECT comment_id, entity_type, entity_id,
+            SELECT comment_id, entity_type, entity_id, author_emp_id,
                    COALESCE(parent_id, comment_id) AS top_id
               FROM comment WHERE comment_id = ANY(:ids)
         """), {"ids": note_ids}).mappings()}
@@ -322,6 +322,16 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
         # is not a privilege. One addressed to nobody is the mine at large,
         # so it goes to the people who work with the register and stops there.
         if is_note and r["audience"] is None and not may_see_compliance:
+            continue
+        # NOBODY NEEDS A BELL FOR WHAT THEY JUST TYPED. An addressed note
+        # excludes its author when the audience is built; a note addressed to
+        # nobody cannot, because its audience is "everybody" and everybody
+        # includes the person who wrote it. So it is dropped here instead —
+        # otherwise writing a note rings your own bell, every time, and the
+        # first thing anybody learns about this feature is how to ignore it.
+        if is_note and threads.get(
+                int(r["alert_key"][5:]) if r["alert_key"][5:].isdigit() else -1,
+                {}).get("author_emp_id") == me:
             continue
         if not is_compliance and not is_note and not may_see_wb:
             continue
