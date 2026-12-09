@@ -42,8 +42,10 @@ ladder, each rung computed from its own trend:
     Realised    baseline -> the status month's actual    (Improve)
     Sustained   Realised, once [ST] has held for GOAL_SUSTAIN_MONTHS complete
                 months running                          (Control)
-Ore-attainment gains restate the same tonnes the LCM loss heads already price,
-so they are shown on their row but never added into a portfolio total.
+Only CONTROLLABLE losses carry money: the LCM loss heads the matrix classes
+controllable, and AMIRA's chromium stage losses. Non-controllable heads (rain,
+for one) are not candidates, and attainment rows carry no rupee value, since an
+attainment gap prices every tonne not mined, whatever the cause.
 
 KAM LINES. The Chief of Mines is the champion; the node under the Chief that
 the project falls in is the 1st-line KAM; the node or loss-head KAM under that
@@ -56,14 +58,19 @@ and returns its progress; the page polls. Complete months are cached for hours
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import os
+import pickle
 import re
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from app.database import SessionLocal
@@ -82,6 +89,9 @@ MIN_STATUS_DAYS = 7          # the running month judges status only after this m
                              # before that the last complete month does
 MAX_PROJECTS = 15            # most rows the AI may propose
 BELTS = ("Black Belt", "Green Belt", "Kaizen")
+LCM_PARETO = 0.8             # controllable LCM loss heads carrying this share of the
+                             # committed rupees are always in the portfolio (the vital few)
+LCM_MAX_FIXED = 10           # ...but never more than this many of the MAX_PROJECTS rows
 
 _WORKERS = 3                 # MySQL sessions held at once while building
 _CACHE_DONE_SECONDS = 6 * 3600   # a complete month
@@ -118,6 +128,42 @@ def _windows(td: date) -> list[dict]:
     return out
 
 
+# ── disk copy of the caches ──────────────────────────────────────────────────
+# Complete months and finished portfolios are also kept on local disk (a temp
+# folder, not the database), so a restart -- or a second worker -- opens the
+# portfolio at once instead of rebuilding twelve months of the LCM. Same expiry
+# as in memory. The file names carry a tag of this code, so a deployment that
+# changes the method never serves a portfolio the old code built.
+_DISK = Path(os.getenv("SIX_SIGMA_CACHE_DIR") or (Path(tempfile.gettempdir()) / "mines_six_sigma_cache"))
+_CODE_TAG = hashlib.md5(b"".join(
+    (Path(__file__).parent / f).read_bytes() for f in ("six_sigma_projects.py", "six_sigma.py"))).hexdigest()[:10]
+
+
+def _disk_get(name: str, ttl: float) -> tuple[float, Any] | None:
+    """(age in seconds, value) if a fresh copy is on disk, else None."""
+    try:
+        p = _DISK / f"{_CODE_TAG}-{name}.pkl"
+        age = time.time() - p.stat().st_mtime
+        if age > ttl:
+            return None
+        with p.open("rb") as fh:
+            return age, pickle.load(fh)
+    except Exception:  # noqa: BLE001 -- no copy, or an unreadable one: build it
+        return None
+
+
+def _disk_put(name: str, val: Any) -> None:
+    try:
+        _DISK.mkdir(parents=True, exist_ok=True)
+        p = _DISK / f"{_CODE_TAG}-{name}.pkl"
+        tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        with tmp.open("wb") as fh:
+            pickle.dump(val, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, p)          # readers never see a half-written file
+    except Exception as exc:  # noqa: BLE001 -- a cache that cannot write is only slower
+        log.debug("six sigma projects: disk cache not written: %s", exc)
+
+
 # ── one month of figures ─────────────────────────────────────────────────────
 _MONTH_CACHE: dict[tuple, tuple[float, dict]] = {}
 _MONTH_LOCK = threading.Lock()
@@ -125,14 +171,24 @@ _MONTH_LOCK = threading.Lock()
 
 def _cached(kind: str, w: dict, fn) -> dict:
     key = (kind, w["from"], w["to"])
-    ttl = _CACHE_OPEN_SECONDS if w["open"] or w["to"] >= date.today() else _CACHE_DONE_SECONDS
+    done = not (w["open"] or w["to"] >= date.today())
+    ttl = _CACHE_DONE_SECONDS if done else _CACHE_OPEN_SECONDS
     with _MONTH_LOCK:
         hit = _MONTH_CACHE.get(key)
     if hit and time.monotonic() - hit[0] < ttl:
         return hit[1]
+    name = f"m-{kind}-{w['from']}-{w['to']}"
+    disk = _disk_get(name, ttl) if done else None
+    if disk:
+        age, val = disk
+        with _MONTH_LOCK:
+            _MONTH_CACHE[key] = (time.monotonic() - age, val)
+        return val
     val = fn()
     with _MONTH_LOCK:
         _MONTH_CACHE[key] = (time.monotonic(), val)
+    if done:
+        _disk_put(name, val)
     return val
 
 
@@ -202,9 +258,19 @@ def _month_ops(w: dict) -> dict:
 
 
 # ── candidates ───────────────────────────────────────────────────────────────
+# Whether the newest window is itself a complete month (the period ends on a
+# month's last day). Then it is a complete month like the others and counts in
+# the baseline; only a running (MTD) month is held out.
+_LAST_DONE = threading.local()
+
+
+def _done(vals: list[float | None]) -> list[float | None]:
+    return vals if getattr(_LAST_DONE, "on", False) else vals[:-1]
+
+
 def _series_stats(vals: list[float | None], higher: bool) -> dict | None:
     """Baseline = mean of the complete months; BoB = best complete month."""
-    done = [v for v in vals[:-1] if v is not None]
+    done = [v for v in _done(vals) if v is not None]
     if len(done) < MIN_MONTHS:
         return None
     best = max(done) if higher else min(done)
@@ -227,7 +293,7 @@ def _status(v: float | None, st: float, higher: bool) -> str:
 
 
 def _slope(vals: list[float | None]) -> float | None:
-    pts = [(i, v) for i, v in enumerate(vals[:-1]) if v is not None]
+    pts = [(i, v) for i, v in enumerate(_done(vals)) if v is not None]
     if len(pts) < MIN_MONTHS:
         return None
     n = len(pts)
@@ -243,7 +309,7 @@ _USE_CURRENT = threading.local()
 def _streak(vals: list[float | None], st: float, higher: bool) -> int:
     """Complete months running, newest first, that met the [ST] target."""
     n = 0
-    for v in reversed(vals[:-1]):
+    for v in reversed(_done(vals)):
         if v is None or not (v >= st if higher else v <= st):
             break
         n += 1
@@ -303,7 +369,7 @@ def _build_candidates(windows: list[dict], ops: list[dict], loss: list[dict], so
     n = len(windows)
     wl = windows[-1]
     _USE_CURRENT.on = (not wl["open"]) or (wl["to"] - wl["from"]).days + 1 >= MIN_STATUS_DAYS
-    rate = next((_f(l.get("rate")) for l in reversed(loss) if _f(l.get("rate"))), 0.0)
+    _LAST_DONE.on = not wl["open"]
     out: list[dict] = []
 
     def plan_ent(_st):
@@ -320,14 +386,13 @@ def _build_candidates(windows: list[dict], ops: list[dict], loss: list[dict], so
             k = next((x for x in o["kpis"] if x["key"] == key), None)
             vals.append(_f(k["attainment"]) if k and k.get("attainment") is not None else None)
             plans.append(_f(k["plan"]) if k and k.get("plan") else None)
-        done_plans = [p for p in plans[:-1] if p]
+        done_plans = [p for p in _done(plans) if p]
         avg_plan = sum(done_plans) / len(done_plans) if done_plans else 0.0
-        # Rs only where the IBM weighted ore rate applies: ore tonnes.
-        valued = uom == "MT" and key in ("ore", "hg", "mg", "lg") and rate
+        # No rupee value: an attainment gap prices ALL ore not mined, rain and
+        # other non-controllable causes included. The portfolio's money is the
+        # controllable LCM loss heads (and AMIRA) only.
         out.append(_candidate(
             f"att:{key}", "Attainment", f"{label} attainment", "% of plan", True, vals, plan_ent,
-            value_fn=(lambda b, t, p=avg_plan: (t - b) / 100 * p * rate / 1e5) if valued else None,
-            value_source="Ore at IBM rate", overlaps=True,
             extra={"activity_uom": uom, "avg_monthly_plan": _r(avg_plan, 0)}))
 
     # 2. Every loss head the Lost Cost Matrix priced, in Rs lakh per month.
@@ -345,6 +410,10 @@ def _build_candidates(windows: list[dict], ops: list[dict], loss: list[dict], so
     month_days = (_add_months(w_last["from"], 1) - w_last["from"]).days
     run_rate = month_days / ((w_last["to"] - w_last["from"]).days + 1)
     for label, meta in heads.items():
+        # Only what the mine can control is a project: a loss head the LCM
+        # classes non-controllable (as of its newest month) is left out.
+        if not meta.get("controllable"):
+            continue
         vals = []
         for i, l in enumerate(loss):
             if not l["attributed"]:
@@ -553,7 +622,28 @@ SYSTEM_PROMPT = (
 )
 
 
+def _committed(c: dict) -> float:
+    return _f((c.get("savings") or {}).get("committed"))
+
+
+def _lcm_vital_few(cands: list[dict]) -> list[dict]:
+    """The controllable Lost Cost Matrix loss heads that together carry LCM_PARETO
+    of the committed rupees, biggest first. They are always in the portfolio, so
+    its money is the LCM's money whichever other rows BAL-AI picks."""
+    pool = sorted((c for c in cands if c["family"] == "Loss" and c.get("controllable") and _committed(c) > 0),
+                  key=lambda c: -_committed(c))
+    total = sum(_committed(c) for c in pool)
+    out, acc = [], 0.0
+    for c in pool:
+        if out and acc >= LCM_PARETO * total:
+            break
+        out.append(c)
+        acc += _committed(c)
+    return out[:LCM_MAX_FIXED]
+
+
 def _prompt(cands: list[dict], roster: list[dict], windows: list[dict], kams: list[dict]) -> str:
+    must = [c["key"] for c in _lcm_vital_few(cands)]
     rows = []
     for c in cands:
         rows.append({k: c.get(k) for k in (
@@ -579,6 +669,8 @@ def _prompt(cands: list[dict], roster: list[dict], windows: list[dict], kams: li
         "Candidates whose value_source is AMIRA are chromium lost between two weighing or "
         "processing stages, priced as ferro-chrome contribution forgone: the company-profit "
         "view. Include the large ones.\n\n"
+        "MANDATORY: these Lost Cost Matrix loss heads are the vital few (they carry most of the "
+        f"controllable LCM loss) and MUST each be one of your projects: {json.dumps(must, ensure_ascii=False)}\n\n"
         f"Choose between 6 and {MAX_PROJECTS} Six Sigma projects. Rules:\n"
         "- Each project tracks exactly ONE candidate by its exact `key`. Do not repeat a key.\n"
         "- Prefer controllable losses, large gain_lakh_month, large gaps, worsening trends and "
@@ -625,7 +717,7 @@ def _ask_ai(cands: list[dict], roster: list[dict], windows: list[dict], kams: li
         model=cfg.qwen_model,
         messages=[{"role": "system", "content": SYSTEM_PROMPT},
                   {"role": "user", "content": _prompt(cands, roster, windows, kams)}],
-        temperature=0.2, max_tokens=3000)
+        temperature=0, max_tokens=3000)
     picks = _parse_ai(resp.choices[0].message.content or "")
     return picks, {"model": resp.model or cfg.qwen_model,
                    "tokens": resp.usage.total_tokens if resp.usage else None}
@@ -662,8 +754,27 @@ def _assemble(cands: list[dict], roster: list[dict], picks: list[dict] | None,
                 chosen.append((by_key[k], p))
     else:
         pool = [c for c in cands if c["status"] != "On target" or c.get("worsening")]
-        chosen = [(c, {}) for c in pool[:MAX_PROJECTS]]
-    chosen = chosen[:MAX_PROJECTS]
+        for c in pool:
+            if c["key"] not in seen:
+                seen.add(c["key"])
+                chosen.append((c, {}))
+    # The LCM's vital few are always in, whatever the model chose; the rest of
+    # the rows fill the remaining places in the model's (or the ranking's) order.
+    must = {c["key"] for c in _lcm_vital_few(cands)}
+    for c in cands:
+        if c["key"] in must and c["key"] not in seen:
+            seen.add(c["key"])
+            chosen.append((c, {}))
+    room = MAX_PROJECTS - len(must)
+    kept = []
+    for c, p in chosen:
+        if c["key"] in must:
+            kept.append((c, p))
+        elif room > 0:
+            kept.append((c, p))
+            room -= 1
+    # Rupee rows first, biggest committed saving first; the rest keep their order.
+    chosen = sorted(kept, key=lambda cp: -(0.0 if cp[0].get("overlaps") else _committed(cp[0])))
 
     rows = []
     for i, (c, p) in enumerate(chosen, start=1):
@@ -689,6 +800,7 @@ def _assemble(cands: list[dict], roster: list[dict], picks: list[dict] | None,
             "champion_root": ln["champion"], "champion_root_role": ln["champion_role"],
             "constraint": str(p.get("constraint") or "").strip()[:400] or None,
             "why": str(p.get("why") or "").strip()[:400] or None,
+            "lcm_vital_few": c["key"] in must,
             **c,
         })
     return rows
@@ -732,6 +844,14 @@ def _run(job: dict, td: date, ai: bool) -> None:
         kams = _kam_master(windows[-1]["from"])
         _second_line_options(roster, kams)
 
+        def make(projects: list[dict], ai_info: dict) -> dict:
+            return _result(td, windows, cands, projects, roster, ops, loss, amira, ai_info)
+
+        # The figures are ready before the model answers: show them now, ranked
+        # by the data (the LCM vital few always in), and swap in BAL-AI's choice
+        # and wording when it comes. The money rows do not depend on the model.
+        if ai and cands:
+            job["partial"] = make(_assemble(cands, roster, None, kams), {"used": False, "pending": True})
         ai_info: dict[str, Any] = {"used": False}
         picks = None
         if ai and cands:
@@ -748,51 +868,13 @@ def _run(job: dict, td: date, ai: bool) -> None:
             ai_info = {"used": False, "error": "The model chose no candidate the data holds"}
             projects = _assemble(cands, roster, None, kams)
 
-        errors = sorted({e for o in ops for e in o.get("errors") or []})
-        unattributed = [w["label"] for w, l in zip(windows, loss) if not l["attributed"]]
-        # Savings step by step across the portfolio, by where the rupee comes from.
-        # Overlapping rows (ore attainment) are left out of every total.
-        steps = ("identified", "committed", "realised", "sustained")
-        by_src: dict[str, dict[str, float]] = {}
-        for p in projects:
-            if not p.get("savings") or p.get("overlaps"):
-                continue
-            row = by_src.setdefault(p["value_source"], {s_: 0.0 for s_ in steps})
-            for s_ in steps:
-                row[s_] += _f(p["savings"].get(s_))
-        savings = {"steps": list(steps),
-                   "by_source": [{"source": k, **{s_: _r(v[s_], 2) for s_ in steps}} for k, v in by_src.items()],
-                   "total": {s_: _r(sum(v[s_] for v in by_src.values()), 2) for s_ in steps},
-                   "sustain_months": SUSTAIN_MONTHS}
-        done_pairs = [(w, a) for w, a in zip(windows[:-1], amira[:-1]) if a.get("chains")]
-        last_w, last_a = done_pairs[-1] if done_pairs else (None, {})
-        amira_info = {"month": last_w["label"] if last_w else None,
-                      "rate_source": last_a.get("rate_source"),
-                      "contribution_per_mt_fecr": last_a.get("contribution_per_mt_fecr"),
-                      "chains": [{"label": c["label"],
-                                  "lakh": _r(sum(_f(x.get("lakh")) for x in c["stages"]
-                                                 if x.get("lakh") is not None and x["key"] not in AMIRA_RESTATED), 2)}
-                                 for c in last_a.get("chains") or []]}
-        job["result"] = {
-            "to_date": td.isoformat(),
-            "months": [w["label"] for w in windows],
-            "projects": projects,
-            "candidates": [{k: c[k] for k in ("key", "label", "family", "status", "score")} for c in cands],
-            "roster": roster,
-            "savings": savings,
-            "amira": amira_info,
-            "ai": ai_info,
-            "unattributed_months": unattributed,
-            "errors": errors,
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "config": {"trend_months": TREND_MONTHS, "gap_close": GAP_CLOSE, "loss_cut": LOSS_CUT,
-                       "min_months": MIN_MONTHS, "max_projects": MAX_PROJECTS,
-                       "loss_run_rate": _r(run_rate_of(windows), 3),
-                       "min_status_days": MIN_STATUS_DAYS},
-            "status_month": windows[-1]["label"] if getattr(_USE_CURRENT, "on", True) else windows[-2]["label"],
-        }
+        job["result"] = make(projects, ai_info)
         job["status"] = "ready"
         job["finished"] = time.monotonic()
+        job.pop("partial", None)
+        job.pop("previous", None)
+        if ai_info.get("used"):                 # only a full answer is worth keeping
+            _disk_put(f"p-{td.isoformat()}", job["result"])
     except Exception as exc:  # noqa: BLE001 — reported to the page
         log.exception("six sigma projects build failed")
         job["status"] = "error"
@@ -800,11 +882,88 @@ def _run(job: dict, td: date, ai: bool) -> None:
         job["finished"] = time.monotonic()
 
 
+def _result(td: date, windows: list[dict], cands: list[dict], projects: list[dict], roster: list[dict],
+            ops: list[dict], loss: list[dict], amira: list[dict], ai_info: dict) -> dict:
+    errors = sorted({e for o in ops for e in o.get("errors") or []})
+    unattributed = [w["label"] for w, l in zip(windows, loss) if not l["attributed"]]
+    # Savings step by step across the portfolio, by where the rupee comes from.
+    steps = ("identified", "committed", "realised", "sustained")
+    by_src: dict[str, dict[str, float]] = {}
+    for p in projects:
+        if not p.get("savings") or p.get("overlaps"):
+            continue
+        row = by_src.setdefault(p["value_source"], {s_: 0.0 for s_ in steps})
+        for s_ in steps:
+            row[s_] += _f(p["savings"].get(s_))
+    # Every controllable Lost Cost Matrix head, project or not: what the
+    # portfolio's LCM rows cover out of it.
+    lcm_c = [c for c in cands if c["family"] == "Loss" and c.get("savings")]
+    in_port = {p["key"] for p in projects}
+    port_c = [c for c in lcm_c if c["key"] in in_port]
+
+    def _sum(rows, f):
+        return _r(sum(_f(f(c)) for c in rows), 2)
+    lcm_pool = {
+        "heads": len(lcm_c),
+        "months": [w["label"] for w, l in zip(windows, loss) if l["attributed"]],
+        "baseline": _sum(lcm_c, lambda c: c.get("baseline")),
+        "identified": _sum(lcm_c, lambda c: c["savings"].get("identified")),
+        "committed": _sum(lcm_c, lambda c: c["savings"].get("committed")),
+        "in_portfolio": len(port_c),
+        "in_portfolio_committed": _sum(port_c, lambda c: c["savings"].get("committed")),
+        "pareto": LCM_PARETO,
+    }
+    savings = {"steps": list(steps), "lcm": lcm_pool,
+               "by_source": [{"source": k, **{s_: _r(v[s_], 2) for s_ in steps}} for k, v in by_src.items()],
+               "total": {s_: _r(sum(v[s_] for v in by_src.values()), 2) for s_ in steps},
+               "sustain_months": SUSTAIN_MONTHS}
+    done_pairs = [(w, a) for w, a in zip(windows[:-1], amira[:-1]) if a.get("chains")]
+    last_w, last_a = done_pairs[-1] if done_pairs else (None, {})
+    amira_info = {"month": last_w["label"] if last_w else None,
+                  "rate_source": last_a.get("rate_source"),
+                  "contribution_per_mt_fecr": last_a.get("contribution_per_mt_fecr"),
+                  "chains": [{"label": c["label"],
+                              "lakh": _r(sum(_f(x.get("lakh")) for x in c["stages"]
+                                             if x.get("lakh") is not None and x["key"] not in AMIRA_RESTATED), 2)}
+                             for c in last_a.get("chains") or []]}
+    return {
+        "to_date": td.isoformat(),
+        "months": [w["label"] for w in windows],
+        "projects": projects,
+        "candidates": [{k: c[k] for k in ("key", "label", "family", "status", "score")} for c in cands],
+        "roster": roster,
+        "savings": savings,
+        "amira": amira_info,
+        "ai": ai_info,
+        "unattributed_months": unattributed,
+        "errors": errors,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "config": {"trend_months": TREND_MONTHS, "gap_close": GAP_CLOSE, "loss_cut": LOSS_CUT,
+                   "min_months": MIN_MONTHS, "max_projects": MAX_PROJECTS,
+                   "loss_run_rate": _r(run_rate_of(windows), 3),
+                   "min_status_days": MIN_STATUS_DAYS},
+        "status_month": windows[-1]["label"] if getattr(_USE_CURRENT, "on", True) else windows[-2]["label"],
+    }
+
+
 def get_projects(td: date, refresh: bool = False) -> dict:
-    """Return the portfolio if built, else start (or report) the build."""
+    """Return the portfolio if built, else start (or report) the build.
+
+    Never makes the page wait when it need not: a portfolio another worker or
+    an earlier run left on disk is served at once; an expired one is served
+    while its replacement builds (`refreshing`); and during a build the
+    computed figures are served as soon as they exist, before BAL-AI answers
+    (`ai.pending`). Only "Ask AI again" shows the progress bar from the start."""
     key = _job_key(td)
     with _JOBS_LOCK:
         job = _JOBS.get(key)
+        if job is None and not refresh:
+            disk = _disk_get(f"p-{key}", _RESULT_SECONDS)
+            if disk:
+                age, res = disk
+                job = {"status": "ready", "result": res, "started": time.monotonic() - age,
+                       "finished": time.monotonic() - age}
+                _JOBS[key] = job
         stale = job and job["status"] in ("ready", "error") and (
             refresh or time.monotonic() - job.get("finished", 0) > (
                 _RESULT_SECONDS if job["status"] == "ready" else 60))
@@ -813,8 +972,9 @@ def get_projects(td: date, refresh: bool = False) -> dict:
             for k in sorted(_JOBS, key=lambda k: _JOBS[k].get("started", 0))[:-8]:
                 if _JOBS[k]["status"] != "building":
                     _JOBS.pop(k, None)
+            previous = job.get("result") if (job and job["status"] == "ready" and not refresh) else None
             job = {"status": "building", "stage": "data", "done": 0, "total": 0,
-                   "started": time.monotonic()}
+                   "started": time.monotonic(), "previous": previous}
             _JOBS[key] = job
             threading.Thread(target=_run, args=(job, td, True), daemon=True,
                              name=f"ss-projects-{key}").start()
@@ -822,5 +982,9 @@ def get_projects(td: date, refresh: bool = False) -> dict:
         return {"status": "ready", **job["result"]}
     if job["status"] == "error":
         return {"status": "error", "error": job.get("error")}
+    if job.get("previous"):
+        return {"status": "ready", **job["previous"], "refreshing": True}
+    if job.get("partial"):
+        return {"status": "ready", **job["partial"], "refreshing": True}
     return {"status": "building", "stage": job["stage"], "done": job["done"], "total": job["total"],
             "elapsed": int(time.monotonic() - job["started"])}

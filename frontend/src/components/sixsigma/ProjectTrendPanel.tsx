@@ -35,6 +35,8 @@ export interface PortfolioProject {
   /** Savings step by step, ₹ L / month (null where the Y has no rupee value). */
   savings: { identified: number; committed: number; realised: number | null; sustained: number; held_months: number } | null;
   value_source: string | null; overlaps: boolean; chain?: string;
+  /** One of the controllable LCM loss heads always kept in the portfolio. */
+  lcm_vital_few?: boolean;
   kam_first: { name: string | null; title: string; vacant: boolean } | null;
   kam_second: { name: string | null; title: string | null; vacant: boolean; source: string } | null;
   champion_root: string | null; champion_root_role: string | null;
@@ -45,12 +47,20 @@ interface Savings {
   steps: Step[]; sustain_months: number;
   by_source: ({ source: string } & Record<Step, number>)[];
   total: Record<Step, number>;
+  /** Every Lost Cost Matrix loss head, project or not (₹ L / month). */
+  lcm?: {
+    heads: number; months: string[]; baseline: number; controllable_baseline: number;
+    identified: number; committed: number; controllable_committed: number;
+    in_portfolio: number; in_portfolio_committed: number; pareto: number;
+  };
 }
 
 interface PortfolioReady {
   status: "ready"; to_date: string; months: string[]; projects: PortfolioProject[];
+  /** A newer list is being built; this one is shown meanwhile. */
+  refreshing?: boolean;
   candidates: { key: string; label: string; family: string; status: string; score: number }[];
-  ai: { used: boolean; model?: string; tokens?: number | null; error?: string };
+  ai: { used: boolean; model?: string; tokens?: number | null; error?: string; pending?: boolean };
   unattributed_months: string[]; errors: string[]; generated_at: string; status_month: string;
   config: { trend_months: number; gap_close: number; loss_cut: number; min_months: number; max_projects: number; min_status_days: number };
   savings: Savings;
@@ -115,7 +125,12 @@ export default function ProjectTrendPanel({ toDate }: { toDate: string }) {
   const q = useQuery<Portfolio>({
     queryKey: ["six-sigma-projects", toDate],
     queryFn: async () => (await api.get("/six-sigma/projects", { params: { to_date: toDate } })).data,
-    refetchInterval: (query) => (query.state.data?.status === "building" ? 4000 : false),
+    // Poll while it builds, and while a ready list is being replaced (an expired
+    // portfolio served during its rebuild, or the figures before BAL-AI answers).
+    refetchInterval: (query) => {
+      const s = query.state.data;
+      return s?.status === "building" ? 4000 : s?.status === "ready" && s.refreshing ? 6000 : false;
+    },
     staleTime: 10 * 60 * 1000,
   });
 
@@ -202,8 +217,9 @@ function ProfitLink({ d }: { d: PortfolioReady }) {
             long-term target is worth; <b>Committed</b> is the short-term target the charter promises; <b>Realised</b> is what the latest
             month actually saved against the baseline; <b>Sustained</b> counts only savings that have held the target for{" "}
             {S.sustain_months} months running. Colours show where the rupee comes from: the Lost Cost Matrix (ore not mined) or AMIRA
-            (chromium lost between stages, priced as ferro-chrome contribution). Ore-attainment rows are left out of the totals because
-            the LCM already prices the same tonnes.</>}
+            (chromium lost between stages, priced as ferro-chrome contribution). Only <b>controllable</b> losses carry money: the LCM
+            heads it classes non-controllable (rain, for one) are not projects, and attainment rows carry no rupee value because an
+            attainment gap prices every tonne not mined, whatever the cause.</>}
           now={<>Identified <b>₹{fmt(S.total.identified, 1)} L/month</b> (₹{fmt(crYear(S.total.identified), 2)} Cr a year), committed{" "}
             ₹{fmt(S.total.committed, 1)} L/month (₹{fmt(crYear(S.total.committed), 2)} Cr a year), realised{" "}
             ₹{fmt(S.total.realised, 1)} L/month, sustained ₹{fmt(S.total.sustained, 1)} L/month.
@@ -275,7 +291,7 @@ function Portfolio({ d, title, actions }: { d: PortfolioReady; title: string; ac
 
   return (
     <Panel title={title} icon={FolderKanban} actions={actions}
-           subtitle={`${d.months[0]} → ${cur} · ${d.candidates.length} gaps measured · ${d.ai.used ? `projects chosen by BAL-AI (${d.ai.model})` : "ranked by ₹ at stake and gap (AI not used)"} · built ${d.generated_at}`}>
+           subtitle={`${d.months[0]} → ${cur} · ${d.candidates.length} gaps measured · ${d.ai.used ? `projects chosen by BAL-AI (${d.ai.model})` : d.ai.pending ? "ranked by ₹ at stake and gap — BAL-AI is reviewing the list…" : "ranked by ₹ at stake and gap (AI not used)"} · built ${d.generated_at}${d.refreshing && !d.ai.pending ? " · updating in the background…" : ""}`}>
       <StatBar items={[
         { label: "Project lines", value: String(P.length), tone: "navy",
           hint: belts.map((b) => `${P.filter((p) => p.belt === b).length} ${b}`).join(" · ") },
@@ -286,8 +302,8 @@ function Portfolio({ d, title, actions }: { d: PortfolioReady; title: string; ac
           hint: `₹${fmt(d.savings.total.identified, 1)} L/month at the [LT] targets` },
         { label: "Committed savings", value: `₹${fmt(crYear(d.savings.total.committed), 2)} Cr/yr`, tone: "indigo",
           hint: `₹${fmt(d.savings.total.committed, 1)} L/month at the [ST] targets` },
-        { label: "AI", value: d.ai.used ? "BAL-AI" : "Not used", tone: d.ai.used ? "violet" : "slate",
-          hint: d.ai.used ? d.ai.model : (d.ai.error ?? "") },
+        { label: "AI", value: d.ai.used ? "BAL-AI" : d.ai.pending ? "Reviewing…" : "Not used", tone: d.ai.used || d.ai.pending ? "violet" : "slate",
+          hint: d.ai.used ? d.ai.model : d.ai.pending ? "figures are final; titles and belts follow" : (d.ai.error ?? "") },
       ]} />
 
       {!d.ai.used && d.ai.error && (
@@ -298,6 +314,17 @@ function Portfolio({ d, title, actions }: { d: PortfolioReady; title: string; ac
                      focus={focus} onFocus={setFocus} />
 
       <ProfitLink d={d} />
+
+      {d.savings.lcm && d.savings.lcm.heads > 0 && (
+        <p className="mt-2 text-[12px] text-txt-secondary">
+          <b className="text-navy">Lost Cost Matrix, all {d.savings.lcm.heads} controllable loss heads</b> ({d.savings.lcm.months.join(", ")}):
+          average controllable loss ₹{fmt(d.savings.lcm.baseline, 1)} L/month (₹{fmt(crYear(d.savings.lcm.baseline), 2)} Cr a year).
+          Closing every one to its short-term target is worth ₹{fmt(d.savings.lcm.committed, 1)} L/month
+          (₹{fmt(crYear(d.savings.lcm.committed), 2)} Cr a year). The <b>{d.savings.lcm.in_portfolio}</b> in this portfolio commit
+          ₹{fmt(d.savings.lcm.in_portfolio_committed, 1)} L/month; the heads carrying {Math.round(d.savings.lcm.pareto * 100)}% of it
+          are always included. Non-controllable heads are not shown.
+        </p>
+      )}
 
       {d.unattributed_months.length > 0 && (
         <p className="mt-2 text-[11.5px] text-txt-light">No loss attribution in the LCM for {d.unattributed_months.join(", ")} (no excavation plan or shift
@@ -348,6 +375,12 @@ function Portfolio({ d, title, actions }: { d: PortfolioReady; title: string; ac
                   <Td className="font-mono">{p.sn}</Td>
                   <Td className="min-w-[220px]">
                     <div className="font-semibold text-navy">{p.title}</div>
+                    {p.lcm_vital_few && (
+                      <span className="mr-1 inline-block rounded bg-gold/15 px-1.5 text-[10.5px] font-semibold text-gold-dark"
+                            title="One of the controllable LCM loss heads that together carry most of the LCM's rupees: always in the portfolio">
+                        LCM vital few
+                      </span>
+                    )}
                     <div className="text-[11.5px] text-txt-muted">{p.family} · {p.label} · {p.uom}{p.dir === "Lower" ? " · lower is better" : ""}</div>
                   </Td>
                   <Td className="whitespace-nowrap text-[12px]">

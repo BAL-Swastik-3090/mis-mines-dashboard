@@ -141,6 +141,7 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   "entry-shifting-plan":   ["shifting.view", "shifting.edit"],
   "entry-dewatering":      ["dewatering.view", "dewatering.edit"],
   "entry-hourly":          ["hourly.view", "hourly.edit"],   // migration 146
+  "entry-dsr":             ["dsr.view", "dsr.edit"],         // migration 152
   /* NOT an entry permission borrowed from a dashboard, and deliberately not
      dashboard.amira either. Reading what a loss WAS worth is a different
      right from deciding what it IS worth -- the 38 people who may read AMIRA
@@ -203,6 +204,10 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   // superadmins and Management by default, anyone else through the "Six Sigma
   // Analysis" role. The enforcement is on /api/six-sigma in main.py.
   "six-sigma": ["dashboard.sixsigma"],
+  // Its own permission (migration 151): it rates each KAM by name, so it is
+  // not opened to everyone who types the hourly sheet. Enforced on
+  // /api/hourly-mis in main.py.
+  "hourly-mis": ["dashboard.hourly"],
   // The executive summary DOES ride on dashboard.mis, and that is right: it
   // shows nothing the MIS dashboard does not already show, only on one screen.
   // Unlike AMIRA there is no narrower audience to separate, so a permission of
@@ -279,6 +284,8 @@ const LANDING_RANK: Record<AppPage, number> = {
   "amira": 32,
   // Directly below AMIRA Accounting, where it was asked for.
   "six-sigma": 33,
+  // Directly below Six Sigma Analysis, where it was asked for.
+  "hourly-mis": 34,
   // Sits with the dashboards, right after Intelligence: what the fleet did,
   // then what the ore it produced is worth.
   "market": 35,
@@ -335,6 +342,7 @@ const LANDING_RANK: Record<AppPage, number> = {
   "entry-shifting-plan": 108,
   "entry-dewatering": 109,
   "entry-hourly": 109.5,   // between Dewatering and the rate, which stays last
+  "entry-dsr": 109.7,      // after Hourly Production, before the rate
   // Last of the eleven, matching its place on the rail: a rate is set a few
   // times a year, not daily.
   "entry-fecr-rate": 110,

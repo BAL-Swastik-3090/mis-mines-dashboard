@@ -130,6 +130,9 @@ export interface PlantCr {
 export interface BdWindow {
   from: string | null; to: string | null; extent_from: string | null; extent_to: string | null;
   clamped: boolean; no_overlap: boolean; empty: boolean;
+  /** Which source each part of the period came from: the Why-Why register
+   *  (with its RCA) or, where the register has no entries yet, SAP IW29. */
+  sources?: { source: "register" | "sap"; from: string; to: string; n: number }[];
 }
 
 export interface Breakdowns {

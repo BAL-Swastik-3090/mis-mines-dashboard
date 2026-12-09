@@ -33,6 +33,14 @@ def six_sigma(
         raise HTTPException(422, "to_date is before from_date")
     if (to_date - from_date) > timedelta(days=MAX_SPAN_DAYS):
         raise HTTPException(422, f"range exceeds {MAX_SPAN_DAYS} days")
+    # The project portfolio on the Analyze tab is keyed on the same to_date and
+    # takes minutes to build cold: start it now, in the background, so it is
+    # ready (or nearly) by the time the page asks. Never fails this request.
+    try:
+        from app.services.six_sigma_projects import get_projects
+        get_projects(to_date)
+    except Exception:  # noqa: BLE001
+        pass
     return get_six_sigma(db, from_date, to_date, plant)
 
 
