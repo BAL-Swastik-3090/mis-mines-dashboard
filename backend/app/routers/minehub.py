@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.minehub_db import get_minehub_db, test_connection
 from app.services import people
+from app.services.telematics_match import Candidate, suggest
 
 router = APIRouter(prefix="/api/minehub", tags=["MineHub"])
 
@@ -1327,12 +1328,48 @@ def remove_identity(asset_identity_id: int, request: Request,
 
 
 # ------------------------------------------------------- unmapped telematics
+def _link_candidates(db: Session) -> list[Candidate]:
+    """Machines a telematics name could still be pointed at.
+
+    A machine that already carries a TELEMATICS identity is left out: one feed
+    name per machine, and once MAN-11 is spoken for it should stop being
+    offered for anything else.
+
+    RETIRED MACHINES STAY IN. The first version of this filtered them out, on
+    the reasoning that you should not point a live feed at a scrapped machine.
+    That is backwards. What is queued here is history -- EX-6 ran until it was
+    cannibalised, and those hours are EX-6's whether or not it will run again.
+    Dropping retired machines left its feed with nothing to attach to and no
+    way for a person to attach it by hand either.
+    """
+    return [Candidate(
+        asset_id=r["asset_id"], fleet_code=r["fleet_code"],
+        nickname=r["nickname"] or "", registration_no=r["registration_no"] or "",
+        model=r["model"] or "", asset_type=r["asset_type"] or "",
+    ) for r in db.execute(text("""
+        SELECT a.asset_id, a.fleet_code, a.nickname, a.registration_no, a.model,
+               t.name AS asset_type
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+         WHERE NOT EXISTS (SELECT 1 FROM asset_identity i
+                            WHERE i.asset_id = a.asset_id AND i.system = 'TELEMATICS')
+    """)).mappings().all()]
+
+
 @router.get("/unmapped-telematics")
 def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
-    """Machines transmitting telematics that no registered asset claims.
+    """Telematics names the platform cannot attribute to any machine.
 
-    This is the working list for the registry: every row here is a real machine
-    whose data the platform cannot currently attribute to anything.
+    THIS IS A LINKING QUEUE, NOT A REGISTRATION QUEUE. Nearly every name here
+    belongs to a machine the register already holds under a different spelling:
+    the feed says MAN11, the register says MAN-11. Registering them would hand
+    the mine a second record for a tipper it already owns and split that
+    tipper's history across both -- so each row carries the machine it most
+    likely means, and the action is to link it.
+
+    The suggestion comes with its reason because a suggestion nobody can check
+    is worse than none. Where the name could mean more than one machine there
+    is no suggestion and a person decides.
     """
     rows = db.execute(text("""
         WITH seen AS (
@@ -1343,14 +1380,105 @@ def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
             SELECT vehicle_desc, 'EQUIPMENT', count(*), max(trip_date)
             FROM technoton_rest_equipment_utilization GROUP BY vehicle_desc
         )
-        SELECT s.vehicle_desc, s.feed, s.rows_, s.last_seen
+        SELECT s.vehicle_desc, s.feed, s.rows_, s.last_seen,
+               (CURRENT_DATE - s.last_seen::date) AS days_silent
         FROM seen s
         WHERE NOT EXISTS (
             SELECT 1 FROM asset_identity i
             WHERE i.system = 'TELEMATICS' AND i.external_code = s.vehicle_desc)
         ORDER BY s.feed, s.vehicle_desc
     """)).mappings().all()
-    return [dict(r) for r in rows]
+
+    candidates = _link_candidates(db)
+    out = []
+    for r in rows:
+        d = dict(r)
+        s = suggest(d["vehicle_desc"], candidates)
+        d["suggested_asset_id"] = s.asset_id if s else None
+        d["suggested_fleet_code"] = s.fleet_code if s else None
+        d["suggested_nickname"] = s.nickname if s else None
+        d["suggested_reason"] = s.reason if s else None
+        out.append(d)
+    return out
+
+
+@router.get("/telematics-feed-health")
+def telematics_feed_health(db: Session = Depends(get_minehub_db)) -> dict:
+    """When each feed last delivered anything.
+
+    The unmapped list used to be headed "machines transmitting", which was
+    true when it was written. Whether it is still true is a question only the
+    feed can answer, so it is asked rather than assumed.
+    """
+    rows = db.execute(text("""
+        SELECT 'MAN' AS feed, count(*) AS rows_, count(DISTINCT vehicle_desc) AS names,
+               max(trip_date) AS last_seen,
+               (CURRENT_DATE - max(trip_date)::date) AS days_silent
+          FROM technoton_man_utilization
+        UNION ALL
+        SELECT 'EQUIPMENT', count(*), count(DISTINCT vehicle_desc), max(trip_date),
+               (CURRENT_DATE - max(trip_date)::date)
+          FROM technoton_rest_equipment_utilization
+    """)).mappings().all()
+    feeds = [dict(r) for r in rows]
+    silent = [f["days_silent"] for f in feeds if f["days_silent"] is not None]
+    return {"feeds": feeds, "days_silent": min(silent) if silent else None}
+
+
+@router.post("/telematics/link")
+def link_telematics(request: Request, body: dict = Body(...),
+                    db: Session = Depends(get_minehub_db)) -> dict:
+    """Point telematics names at machines already in the register.
+
+    Takes a batch because the sensible way to clear this queue is to confirm
+    the obvious ones together. One bad row does not abort the rest -- it comes
+    back named in `skipped`, so a partial success is visible rather than
+    silently total or silently nothing.
+    """
+    links = body.get("links") or []
+    if not isinstance(links, list) or not links:
+        raise HTTPException(400, "Nothing to link.")
+    if len(links) > 200:
+        raise HTTPException(400, "Too many at once; link 200 or fewer.")
+
+    actor = _actor(request)
+    linked: list[dict] = []
+    skipped: list[dict] = []
+
+    for item in links:
+        code = (str(item.get("external_code") or "")).strip()
+        asset_id = item.get("asset_id")
+        if not code or not asset_id:
+            skipped.append({"external_code": code, "why": "Needs both a name and a machine."})
+            continue
+
+        target = db.execute(text(
+            "SELECT fleet_code FROM asset WHERE asset_id = :a"
+        ), {"a": asset_id}).first()
+        if not target:
+            skipped.append({"external_code": code, "why": "That machine is not in the register."})
+            continue
+
+        clash = db.execute(text("""
+            SELECT a.fleet_code FROM asset_identity i JOIN asset a ON a.asset_id = i.asset_id
+            WHERE i.system = 'TELEMATICS' AND i.external_code = :c
+        """), {"c": code}).first()
+        if clash:
+            skipped.append({"external_code": code,
+                            "why": f"Already linked to {clash[0]}."})
+            continue
+
+        db.execute(text("""
+            INSERT INTO asset_identity (asset_id, system, external_code, created_by)
+            VALUES (:a, 'TELEMATICS', :c, :by)
+        """), {"a": asset_id, "c": code, "by": actor})
+        _activity(db, request, "ASSET_IDENTITY_LINKED", asset_id=asset_id,
+                  payload={"system": "TELEMATICS", "external_code": code,
+                           "via": "telematics queue"})
+        linked.append({"external_code": code, "fleet_code": target[0]})
+
+    db.commit()
+    return {"ok": True, "linked": linked, "skipped": skipped}
 
 
 # -------------------------------------------------------------- contractors

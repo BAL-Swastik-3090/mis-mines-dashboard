@@ -44,7 +44,16 @@ interface Asset {
   last_changed_by?: string | null; last_changed_name?: string | null;
 }
 interface Identity { asset_identity_id: number; system: string; external_code: string }
-interface Unmapped { vehicle_desc: string; feed: string; rows_: number; last_seen: string }
+interface Unmapped {
+  vehicle_desc: string; feed: string; rows_: number; last_seen: string;
+  days_silent: number | null;
+  suggested_asset_id: number | null; suggested_fleet_code: string | null;
+  suggested_nickname: string | null; suggested_reason: string | null;
+}
+interface FeedHealth {
+  feeds: { feed: string; rows_: number; names: number; last_seen: string; days_silent: number | null }[];
+  days_silent: number | null;
+}
 
 /** Approval state is separate from operating state — a machine can be running
     while its record is still awaiting review. */
@@ -225,6 +234,12 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const [summary, setSummary] = useState<Summary | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [unmapped, setUnmapped] = useState<Unmapped[]>([]);
+  const [feedHealth, setFeedHealth] = useState<FeedHealth | null>(null);
+  //: Which machine each queued name will be linked to. Seeded from the
+  //: server's suggestion, overridable per row, so a disagreement costs one
+  //: dropdown rather than abandoning the queue.
+  const [linkTo, setLinkTo] = useState<Record<string, number | null>>({});
+  const [linking, setLinking] = useState(false);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -331,12 +346,16 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [s, a, u] = await Promise.all([
+      const [s, a, u, h] = await Promise.all([
         api.get("/minehub/summary"),
         api.get("/minehub/assets"),
         api.get("/minehub/unmapped-telematics"),
+        api.get("/minehub/telematics-feed-health"),
       ]);
-      setSummary(s.data); setAssets(a.data ?? []); setUnmapped(u.data ?? []);
+      setSummary(s.data); setAssets(a.data ?? []); setFeedHealth(h.data ?? null);
+      const rows: Unmapped[] = u.data ?? [];
+      setUnmapped(rows);
+      setLinkTo(Object.fromEntries(rows.map((r) => [r.vehicle_desc, r.suggested_asset_id])));
     } catch (e: unknown) {
       const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
       setError(d ?? "Could not reach the platform database.");
@@ -549,6 +568,41 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const startRegister = (u?: Unmapped) => {
     setPrefill(u ? { fleet_code: u.vehicle_desc, telematics_code: u.vehicle_desc } : {});
     onAddOpenChange?.(true);
+  };
+
+  /** Point queued telematics names at machines already in the register.
+
+      Linking is the common case and registering is the exception, which is
+      the opposite of how this queue used to read. Every name here already has
+      a machine; creating a second record for it would split that machine's
+      hours and fuel across two rows with nothing to say they are one. */
+  const suggestedNames = useMemo(
+    () => unmapped
+      .filter((u) => u.suggested_asset_id && linkTo[u.vehicle_desc] === u.suggested_asset_id)
+      .map((u) => u.vehicle_desc),
+    [unmapped, linkTo],
+  );
+
+  const linkQueued = async (names: string[]) => {
+    const links = names
+      .map((n) => ({ external_code: n, asset_id: linkTo[n] }))
+      .filter((l): l is { external_code: string; asset_id: number } => !!l.asset_id);
+    if (!links.length) return;
+    setLinking(true);
+    try {
+      const { data } = await api.post("/minehub/telematics/link", { links });
+      const done = data?.linked?.length ?? 0;
+      const skipped = data?.skipped ?? [];
+      setNotice(
+        skipped.length
+          ? `Linked ${done}. ${skipped.length} skipped — ${skipped[0].why}`
+          : `Linked ${done} ${done === 1 ? "machine" : "machines"} to their telematics.`,
+      );
+      await load();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(d ?? "Could not link those names.");
+    } finally { setLinking(false); }
   };
 
   const addAlias = async (assetId: number, system: string, code: string) => {
@@ -1060,40 +1114,140 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
         </div>
         )}
       </Card>
-      {/* The queue: telematics with nothing to attribute it to */}
+      {/* The queue: telematics names with nothing to attribute them to.
+
+          This is a LINKING queue. It used to be headed "machines transmitting
+          but unregistered" with a Register button on every row, which was two
+          mistakes in one line: the machines are nearly all in the register
+          already, and registering from here would have created a second record
+          for each -- 43 duplicates on a fleet of 97, every tipper's hours and
+          fuel split across two rows that nothing joins back together.
+
+          So each row now names the machine it means and why, and the action is
+          to link. Registering stays available for a name that really is new. */}
       {unmapped.length > 0 && (
         <div ref={queue}>
         <Card tone="amber">
-          <CardHeader title={`${unmapped.length} machines transmitting but unregistered`}
+          <CardHeader
+            title={`${unmapped.length} telematics ${unmapped.length === 1 ? "name" : "names"} not linked to a machine`}
             icon={Radio} tone="amber"
-            subtitle="These send telematics the platform cannot attribute to anything. Registering one links its history in the same action."
-            actions={unmapped.length > 8 && (
-              <Button size="sm" variant="secondary" onClick={() => setAllUnmapped((v) => !v)}>
-                {allUnmapped ? "Show fewer" : `Show all ${unmapped.length}`}
-              </Button>
-            )} />
+            subtitle="Their running hours, fuel and utilisation cannot reach any machine until they are linked. Linking points the feed at a machine the register already holds — it does not create a second record."
+            actions={
+              <div className="flex items-center gap-2">
+                {suggestedNames.length > 0 && mayManage && (
+                  <Button size="sm" variant="primary" disabled={linking}
+                    onClick={() => void linkQueued(suggestedNames)}>
+                    {linking ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                             : <Link2 className="w-3.5 h-3.5" />}
+                    Link all {suggestedNames.length} suggested
+                  </Button>
+                )}
+                {unmapped.length > 8 && (
+                  <Button size="sm" variant="secondary" onClick={() => setAllUnmapped((v) => !v)}>
+                    {allUnmapped ? "Show fewer" : `Show all ${unmapped.length}`}
+                  </Button>
+                )}
+              </div>
+            } />
+
+          {/* Whether anything is still arriving is a fact about the feed, not
+              about this list, and it changes what the list means: a name that
+              stopped sending a month ago is not a machine waiting to be linked,
+              it is a feed somebody needs to go and look at. */}
+          {feedHealth?.days_silent != null && feedHealth.days_silent > 2 && (
+            <div className="px-5 py-3 border-b border-border-light bg-rose/[0.06]
+                            flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px]">
+              <CircleSlash className="w-4 h-4 text-rose shrink-0" />
+              <span className="font-semibold text-rose-dark">
+                Nothing has arrived from the telematics feed for {feedHealth.days_silent} days.
+              </span>
+              <span className="text-txt-muted">
+                Last record {String(feedHealth.feeds[0]?.last_seen ?? "").slice(0, 16).replace("T", " ")}.
+                Linking still works, but no new hours will follow until the feed runs again.
+              </span>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[560px]">
+            <table className="w-full min-w-[720px]">
               <thead>
                 <tr><Th>Telematics name</Th><Th>Feed</Th><Th className="text-right">Records</Th>
-                    <Th>Last seen</Th><Th className="text-right">Action</Th></tr>
+                    <Th>Last record</Th><Th>Link to machine</Th><Th className="text-right">Action</Th></tr>
               </thead>
               <tbody>
-                {(allUnmapped ? unmapped : unmapped.slice(0, 8)).map((u) => (
-                  <tr key={`${u.feed}-${u.vehicle_desc}`} className="hover:bg-bg-light transition-colors">
+                {(allUnmapped ? unmapped : unmapped.slice(0, 8)).map((u) => {
+                  const chosen = linkTo[u.vehicle_desc] ?? null;
+                  return (
+                  <tr key={`${u.feed}-${u.vehicle_desc}`} className="hover:bg-bg-light transition-colors align-top">
                     <Td className="font-mono text-[12px] text-navy font-semibold">{u.vehicle_desc}</Td>
                     <Td><Chip tone={u.feed === "MAN" ? "sky" : "violet"} dot={false}>{u.feed}</Chip></Td>
                     <Td className="text-right tabular-nums">{u.rows_.toLocaleString()}</Td>
-                    <Td className="text-txt-muted">{String(u.last_seen ?? "").slice(0, 16).replace("T", " ")}</Td>
-                    <Td className="text-right">
+                    <Td className="text-txt-muted whitespace-nowrap">
+                      {String(u.last_seen ?? "").slice(0, 10)}
+                    </Td>
+                    <Td>
+                      {mayManage ? (
+                        <>
+                          <select
+                            value={chosen ?? ""}
+                            onChange={(e) => setLinkTo((m) => ({
+                              ...m,
+                              [u.vehicle_desc]: e.target.value ? Number(e.target.value) : null,
+                            }))}
+                            className="w-full max-w-[260px] px-2 py-1.5 text-[12.5px] rounded-md
+                                       border border-border bg-white text-navy
+                                       focus:outline-none focus:ring-2 focus:ring-gold/40">
+                            <option value="">— choose a machine —</option>
+                            {assets.map((a) => (
+                              <option key={a.asset_id} value={a.asset_id}>
+                                {a.fleet_code}
+                                {a.nickname && a.nickname !== a.fleet_code ? ` · ${a.nickname}` : ""}
+                                {/* A retired machine is still the right answer for
+                                    history, but whoever picks it should know. */}
+                                {a.status && a.status !== "ACTIVE" ? ` (${a.status.toLowerCase().replace("_", " ")})` : ""}
+                              </option>
+                            ))}
+                          </select>
+                          {/* The reason, not just the answer. A suggestion
+                              nobody can check is worse than none. */}
+                          <div className="mt-1 text-[11.5px] leading-snug">
+                            {u.suggested_reason && chosen === u.suggested_asset_id ? (
+                              <span className="text-emerald-dark">{u.suggested_reason}</span>
+                            ) : u.suggested_reason ? (
+                              <span className="text-txt-muted">
+                                suggested {u.suggested_fleet_code} — {u.suggested_reason}
+                              </span>
+                            ) : (
+                              <span className="text-amber-dark">
+                                No clear match — more than one machine could be meant.
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-[12.5px] text-txt-muted">
+                          {u.suggested_fleet_code ?? "—"}
+                        </span>
+                      )}
+                    </Td>
+                    <Td className="text-right whitespace-nowrap">
                       {mayManage && (
-                        <Button size="sm" variant="primary" onClick={() => startRegister(u)}>
-                          <Plus className="w-3.5 h-3.5" /> Register
-                        </Button>
+                        <div className="inline-flex flex-col items-end gap-1">
+                          <Button size="sm" variant="primary" disabled={!chosen || linking}
+                            onClick={() => void linkQueued([u.vehicle_desc])}>
+                            <Link2 className="w-3.5 h-3.5" /> Link
+                          </Button>
+                          <button type="button" onClick={() => startRegister(u)}
+                            className="text-[11.5px] text-txt-muted hover:text-navy underline
+                                       underline-offset-2 transition-colors">
+                            register as new
+                          </button>
+                        </div>
                       )}
                     </Td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1101,7 +1255,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             <button type="button" onClick={() => setAllUnmapped(true)}
               className="w-full px-5 py-3 text-[12.5px] font-semibold text-gold-dark
                          border-t border-border-light hover:bg-gold/[0.05] transition-colors">
-              {unmapped.length - 8} more waiting to be registered
+              {unmapped.length - 8} more waiting to be linked
             </button>
           )}
         </Card>
