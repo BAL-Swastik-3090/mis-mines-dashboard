@@ -20,16 +20,17 @@
  * the Equipment Registry the whole point of the screen is to add machines.
  */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Boxes, Cpu, Activity, Plus, AlertTriangle, MessageSquare } from "lucide-react";
+import { Boxes, Cpu, Activity, Plus, AlertTriangle, ClipboardList, MessageSquare } from "lucide-react";
 import { useAuth } from "@/contexts/useAuth";
 import EquipmentPanel from "@/components/minehub/EquipmentPanel";
 import ActivityPanel from "@/components/minehub/ActivityPanel";
 import AlertsPanel from "@/components/minehub/AlertsPanel";
+import ClassPapersPanel from "@/components/minehub/ClassPapersPanel";
 import { Button, Card, PageHeader, Tabs, type Tone } from "@/components/minehub/ui";
 import api from "@/lib/api";
 import NotesFeed from "@/components/comments/NotesFeed";
 
-type TabId = "equipment" | "notes" | "alerts" | "activity";
+type TabId = "equipment" | "notes" | "alerts" | "standards" | "activity";
 
 const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hint: string }[] = [
   { id: "equipment", label: "Equipment Registry", icon: Cpu, tone: "sky",
@@ -38,6 +39,8 @@ const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hin
     hint: "What people have said about machines, crews and shifts — and what is still open" },
   { id: "alerts", label: "Alerts", icon: AlertTriangle, tone: "rose",
     hint: "Documents expiring and services falling due" },
+  { id: "standards", label: "Class sheet", icon: ClipboardList, tone: "emerald",
+    hint: "Which papers each kind of machine must carry — the mine's word where it has given one" },
   { id: "activity", label: "Activity", icon: Activity, tone: "violet",
     hint: "Everything recorded on the platform, as it happens" },
 ];
@@ -70,6 +73,10 @@ export default function MineHubSection() {
     equipment: mayBrowse,
     notes: true,
     alerts: mayBrowse,        // the alerts are document expiry on machines
+    // The sheet decides what counts as a gap for a whole class, so it is
+    // read by anyone who can read the register and written only by someone
+    // who can change it — the panel enforces the second gate itself.
+    standards: mayBrowse,
     activity: mayBrowse,
   };
   const openTabs = useMemo(
@@ -156,6 +163,7 @@ export default function MineHubSection() {
       )}
       {tab === "notes" && <NotesFeed />}
       {mayBrowse && tab === "alerts" && <AlertsPanel onChanged={loadAlerts} />}
+      {mayBrowse && tab === "standards" && <ClassPapersPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "activity" && <ActivityPanel />}
     </div>
   );
