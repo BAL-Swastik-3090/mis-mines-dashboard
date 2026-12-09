@@ -533,6 +533,13 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/api/equipment-plan", ("oeemaster.view", "oeemaster.edit")),
     ("/api/shifting", ("shifting.view", "shifting.edit")),
     ("/api/dewatering-entry", ("dewatering.view", "dewatering.edit")),
+    ("/api/hourly-production", ("hourly.view", "hourly.edit", "hourly.manage")),
+    ("/api/daily-shift-report", ("dsr.view", "dsr.edit", "dsr.manage")),
+    # Six Sigma Analysis: its own permission (migration 150), not dashboard.mis.
+    ("/api/six-sigma", ("dashboard.sixsigma",)),
+    # Hourly Production MIS: its own permission (migration 151) -- the KAM
+    # scorecard rates named people, so not everyone who types the sheet.
+    ("/api/hourly-mis", ("dashboard.hourly",)),
 
     # The day-wise SAP figures the Est Actual form compares against. The MIS
     # dashboard's own right comes first and is unchanged; the two entry codes
@@ -795,6 +802,7 @@ from app.routers import desilting_plan
 from app.routers import plan_entry
 from app.routers import shifting
 from app.routers import dewatering_entry
+from app.routers import hourly_production  # noqa: E402
 from app.routers import equipment_plan
 from app.routers import pr_po
 from app.routers import oee_settings
@@ -856,6 +864,7 @@ app.include_router(desilting_plan.router)
 app.include_router(plan_entry.router)
 app.include_router(shifting.router)
 app.include_router(dewatering_entry.router)
+app.include_router(hourly_production.router)   # Daily Entry Hub: hourly production (migration 146)
 app.include_router(equipment_plan.router)
 app.include_router(pr_po.router)
 app.include_router(oee_settings.router)
@@ -872,3 +881,9 @@ app.include_router(access.router)
 app.include_router(ev_vehicle.router)      # self-prefixed: /api/ev
 app.include_router(cost_plan.router)       # self-prefixed: /api/cost-plan
 app.include_router(costing.router,       prefix="/api/costing", tags=["Product Costing"])
+from app.routers import six_sigma  # noqa: E402
+app.include_router(six_sigma.router)       # self-prefixed: /api/six-sigma
+from app.routers import hourly_mis  # noqa: E402
+app.include_router(hourly_mis.router)      # self-prefixed: /api/hourly-mis (migration 151)
+from app.routers import daily_shift_report  # noqa: E402
+app.include_router(daily_shift_report.router)  # Daily Entry Hub: daily shift report (migration 152)

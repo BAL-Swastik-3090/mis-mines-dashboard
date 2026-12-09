@@ -1,5 +1,5 @@
 import {
-  Boxes, Droplet, Droplets, Hammer, IndianRupee, Layers, Mountain,
+  Boxes, ClipboardList, Clock, Droplet, Droplets, Hammer, IndianRupee, Layers, Mountain,
   PencilLine, Pickaxe, Shuffle,
 } from "lucide-react";
 import type { AppPage } from "@/contexts/useAppPage";
@@ -110,6 +110,18 @@ export const ENTRY_TABS: EntryTab[] = [
     title: "Enter Daily Dewatering Data",
     blurb: "One day of the dewatering sheet: twenty-one figures typed, six "
          + "computed from them.",
+  },
+  {
+    id: "entry-hourly", label: "Hourly Production", icon: Clock,
+    title: "Enter Hourly Production",
+    blurb: "One day of the hourly production report: trips by hour and "
+         + "working point, with the remark and KAM against each hour.",
+  },
+  {
+    id: "entry-dsr", label: "Daily Shift Report", icon: ClipboardList,
+    title: "Enter Daily Shift Report",
+    blurb: "One shift of the daily shift report: each machine's hour meter, "
+         + "material handled and loss hours, and each dumper's trips.",
   },
   {
     // LAST, AND NOT LIKE THE OTHERS. Every form above records something that

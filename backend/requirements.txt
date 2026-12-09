@@ -23,6 +23,9 @@ openpyxl==3.1.5
 psycopg==3.3.5
 psycopg-binary==3.3.5
 numpy==2.2.0
+# Six Sigma Analysis: normality, chi-square, Kruskal-Wallis, Weibull fit and
+# the paired tests behind the measurement-system check.
+scipy==1.15.3
 python-multipart==0.0.20
 pymssql==2.4.1
 # Market prices: IBM publishes Average Sale Price as PDF tables, and the
