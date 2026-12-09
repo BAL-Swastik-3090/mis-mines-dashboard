@@ -11,15 +11,16 @@
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Search, Link2, Trash2, Check, Loader2, Radio, ChevronDown, ChevronRight,
-  Cpu, Zap, Plus, Building2, X, Rows3, LayoutGrid, CircleSlash, Gauge,
-  SlidersHorizontal, Layers, Download, CheckSquare, MessageSquare,
+  Building2, Check, CheckSquare, ChevronDown, ChevronRight, CircleSlash, Cpu, Download, Gauge, Layers, LayoutGrid, Link2, Loader2, MessageSquare, Plus, Radio, Rows3, Search, SlidersHorizontal, Tag, Trash2, X, Zap,
 } from "lucide-react";
 import api from "@/lib/api";
 import ColumnFilter, {
   optionsFrom, matches, SortHeader, type SortDir,
 } from "./ColumnFilter";
 import CommentThread from "@/components/comments/CommentThread";
+import {
+  TagChips, TagEditor, TagManager, useTagCatalogue, type AssetTag,
+} from "./AssetTags";
 import { useAuth } from "@/contexts/useAuth";
 import AssetForm from "./AssetForm";
 import { toCsv, download } from "./spreadsheet";
@@ -42,6 +43,9 @@ interface Asset {
   version?: number; approval_status?: string;
   updated_at?: string | null; created_at?: string | null;
   last_changed_by?: string | null; last_changed_name?: string | null;
+  /** What the mine calls it — new, hired, carrying a breaker. Several at
+   *  once, which is why it is a list and not a column. */
+  tags?: AssetTag[] | null;
 }
 interface Identity { asset_identity_id: number; system: string; external_code: string }
 interface Unmapped {
@@ -286,6 +290,12 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const [expanded, setExpanded] = useState<number | null>(null);
   const [propulsion, setPropulsion] = useState("");
+  /** Labels the register is narrowed to. Several narrow rather than widen:
+   *  NEW and CRUSHER means the new machines carrying a crusher, which is
+   *  what somebody ticking both actually wants. */
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const [labelsOpen, setLabelsOpen] = useState(false);
+  const catalogue = useTagCatalogue();
   // The register opens on the machines that still work. Everything ever
   // registered is one click away, but a list that leads with four scrapped
   // lorries is a list people stop trusting to show them the fleet.
@@ -369,7 +379,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const narrowed = Boolean(by.type || by.owner || by.make || by.model
     || by.linked || by.category || by.fuel || by.approval
-    || propulsion || query.trim() || stage !== "IN_SERVICE");
+    || propulsion || tagFilter.length || query.trim() || stage !== "IN_SERVICE");
 
   const evCount = React.useMemo(
     () => assets.filter((a) => a.propulsion === "EV" || a.propulsion === "HYBRID").length,
@@ -429,10 +439,14 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
       if (by.linked === "NONE" && a.alias_count) return false;
       if (propulsion === "EV" && a.propulsion !== "EV" && a.propulsion !== "HYBRID") return false;
       if (propulsion === "NON_EV" && a.propulsion === "EV") return false;
+      if (tagFilter.length) {
+        const worn = new Set((a.tags ?? []).map((t) => t.code));
+        if (!tagFilter.every((c) => worn.has(c))) return false;
+      }
       if (!q) return true;
       return matchesSearch(q, [a.fleet_code, a.nickname, a.registration_no, a.make, a.model, a.asset_type]);
     });
-  }, [assets, query, propulsion, stage, by]);
+  }, [assets, query, propulsion, tagFilter, stage, by]);
 
   // Ordered after filtering, so the sort applies to what is on screen rather
   // than to a list most of which is not.
@@ -876,6 +890,49 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
               value={by.approval} options={menus.approval} onChange={set("approval")} />
           )}
 
+          {/* Labels narrow like any other filter, but they are chips
+              rather than a dropdown: there are few of them, they are
+              coloured, and the colour is how people recognise them on the
+              rows above. A dropdown would hide exactly the thing that makes
+              them readable. */}
+          {catalogue.tags.some((t) => t.is_active && t.machines > 0) && (
+            <>
+              <span className="w-px self-stretch bg-border-light mx-1" />
+              <span className="inline-flex items-center gap-1.5 text-[11px]
+                               font-semibold text-txt-light">
+                <Tag className="w-3.5 h-3.5" /> Labelled
+              </span>
+              {catalogue.tags.filter((t) => t.is_active && t.machines > 0)
+                .map((t) => {
+                  const on = tagFilter.includes(t.code);
+                  return (
+                    <button key={t.code} type="button"
+                      onClick={() => setTagFilter(on
+                        ? tagFilter.filter((c) => c !== t.code)
+                        : [...tagFilter, t.code])}
+                      title={on ? `Stop narrowing to ${t.label}`
+                                : `${t.machines} machine${t.machines === 1 ? "" : "s"}`}
+                      className={on ? "" : "opacity-55 hover:opacity-100"}>
+                      <Chip tone={t.tone} dot={false} className={on ? "ring-2" : ""}>
+                        {t.label}
+                        <span className="ml-1 tabular-nums opacity-70">{t.machines}</span>
+                      </Chip>
+                    </button>
+                  );
+                })}
+            </>
+          )}
+
+          <span className="w-px self-stretch bg-border-light mx-1" />
+          <button type="button" onClick={() => setLabelsOpen(!labelsOpen)}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1
+                        text-[11px] font-semibold transition-colors
+                        ${labelsOpen ? "bg-navy text-white"
+                                     : "text-txt-light hover:text-navy hover:bg-bg-soft"}`}>
+            <Tag className="w-3.5 h-3.5" />
+            {labelsOpen ? "Done" : "Manage labels"}
+          </button>
+
           <span className="w-px self-stretch bg-border-light mx-1" />
 
           {/* Grouping is not a filter — nothing is hidden by it — so it sits
@@ -901,6 +958,17 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             </span>
           )}
         </div>
+
+        {labelsOpen && (
+          <div className="px-5 py-4 border-b border-border-light bg-bg-light">
+            <TagManager tags={catalogue.tags} mayManage={mayManage}
+              onChanged={() => { void catalogue.reload(); void load(); }}
+              onFilter={(code) => {
+                setTagFilter([code]);
+                setLabelsOpen(false);
+              }} />
+          </div>
+        )}
 
         {/* Set in the column headings, shown together here. Five filters you
             can only see by opening five menus is five filters somebody
@@ -1063,9 +1131,14 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                           <span>{a.fleet_code}{a.registration_no ? ` · ${a.registration_no}` : ""}</span>
                         </div>
                       </button>
-                      <NoteBadge count={notes[String(a.asset_id)]}
-                        onOpen={() => setExpanded(
-                          expanded === a.asset_id ? null : a.asset_id)} />
+                      <span className="flex items-center gap-1.5 flex-wrap mt-1">
+                        <NoteBadge count={notes[String(a.asset_id)]}
+                          onOpen={() => setExpanded(
+                            expanded === a.asset_id ? null : a.asset_id)} />
+                        {/* Three, then a count. A machine wearing six labels
+                            must not push the fleet code out of its column. */}
+                        <TagChips tags={a.tags} max={3} />
+                      </span>
                     </Td>
                     <Td>
                       <span className="inline-flex items-center gap-1.5">
@@ -1151,6 +1224,24 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                           </div>
                         )}
                         {mayManage && <AliasAdder onAdd={(s, c) => addAlias(a.asset_id, s, c)} />}
+
+                        {/* What the mine calls it. Here rather than on a
+                            settings screen, because the moment somebody
+                            decides a machine is "the one with the crusher"
+                            is the moment they are looking at it. */}
+                        <div className="mt-4">
+                          <div className="text-[10.5px] font-bold uppercase
+                                          tracking-[.12em] text-txt-light mb-2
+                                          font-condensed">
+                            What the mine calls it
+                          </div>
+                          <TagEditor assetId={a.asset_id}
+                            fleetCode={a.fleet_code || a.asset_ref || "this machine"}
+                            tags={a.tags} catalogue={catalogue.tags}
+                            mayManage={mayManage}
+                            onChanged={() => void load()}
+                            onCatalogueChanged={() => void catalogue.reload()} />
+                        </div>
 
                         {/* Notes live where the machine is, not on a screen
                             somebody has to remember to open. */}

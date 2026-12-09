@@ -51,3 +51,54 @@ def names_for(db: Session, emp_ids: list[str]) -> dict[str, str]:
         logger.warning("Could not read employee names; falling back to ids", exc_info=True)
 
     return out
+
+
+# ── department and designation ───────────────────────────────────────────────
+# THE SAME TABLE names_for READS, deliberately. The workforce and usage routers
+# take these two columns from sap_employee_details_new, and the obvious move was
+# to follow them — but that table holds 1,306 people against this one's 1,340,
+# and a picker that knows somebody's name and not their department because two
+# employee views disagree is a picker that looks broken for exactly the people
+# who joined most recently.
+#
+# One source for a person, then. The columns are on both.
+#
+# They are worth the extra lookup because a name is not an identity here.
+# Several Sahoos, several Beheras, several Dases hold platform access, and a
+# mention picker that shows four identical rows makes the writer guess —
+# which is how a request for the workshop reaches somebody in stores.
+DETAIL_TBL = EMP_TBL
+_detail_cache: dict[str, tuple[dict, float]] = {}
+
+
+def details_for(db: Session, emp_ids: list[str]) -> dict[str, dict]:
+    """Department and designation for the ones that can be found.
+
+    Never raises: a picker without departments is worse than one with them
+    and far better than a screen that will not open. The same reasoning, and
+    the same shared-connection pressure, as names_for above.
+    """
+    wanted = {e for e in emp_ids if e and e.strip()}
+    if not wanted:
+        return {}
+
+    now = time.monotonic()
+    out = {e: v for e, (v, at) in _detail_cache.items()
+           if e in wanted and now - at < _TTL}
+    missing = sorted(wanted - out.keys())
+    if not missing:
+        return out
+
+    try:
+        stmt = text(f"SELECT EMPID, EMPDEPT, EMPDESG FROM {DETAIL_TBL} "
+                    f"WHERE EMPID IN :ids").bindparams(
+            bindparam("ids", expanding=True))
+        for row in db.execute(stmt, {"ids": missing}).mappings():
+            got = {"department": (row["EMPDEPT"] or "").strip() or None,
+                   "designation": (row["EMPDESG"] or "").strip() or None}
+            out[row["EMPID"]] = got
+            _detail_cache[row["EMPID"]] = (got, now)
+    except Exception:                   # noqa: BLE001 — the name still works
+        logger.warning("Could not read employee departments", exc_info=True)
+
+    return out

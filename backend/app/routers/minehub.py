@@ -255,6 +255,7 @@ def update_asset_type(asset_type_id: int, request: Request, body: dict = Body(..
 def list_assets(q: str = Query(""), status: str = Query(""),
                 asset_type_id: int | None = Query(None),
                 propulsion: str = Query(""),
+                tag: str = Query(""),
                 db: Session = Depends(get_minehub_db),
                 corp: Session = Depends(get_db)) -> list[dict]:
     where, params = ["1=1"], {}
@@ -279,6 +280,21 @@ def list_assets(q: str = Query(""), status: str = Query(""),
         else:
             where.append("a.propulsion = :prop")
             params["prop"] = propulsion.upper()
+    if tag.strip():
+        # Several labels narrow rather than widen: somebody asking for NEW and
+        # CRUSHER wants the new machines that carry a crusher, not every new
+        # machine plus every crusher. Widening is what a filter that returns
+        # more rows than you started with feels like, and nobody means it.
+        codes = sorted({t.strip().upper() for t in tag.split(",") if t.strip()})
+        if codes:
+            where.append("""a.asset_id IN (
+                SELECT l.asset_id FROM asset_tag_link l
+                  JOIN asset_tag g ON g.asset_tag_id = l.asset_tag_id
+                 WHERE g.code = ANY(:tagcodes)
+                 GROUP BY l.asset_id
+                HAVING count(DISTINCT g.code) = :tagn)""")
+            params["tagcodes"] = codes
+            params["tagn"] = len(codes)
 
     rows = db.execute(text(f"""
         SELECT a.asset_id, a.asset_ref, a.fleet_code, a.registration_no, a.make, a.model,
@@ -300,7 +316,8 @@ def list_assets(q: str = Query(""), status: str = Query(""),
                t.asset_type_id, t.name AS asset_type, t.category,
                o.display_name AS owner,
                COALESCE(ident.alias_count, 0) AS alias_count,
-               ident.alias_systems
+               ident.alias_systems,
+               COALESCE(tg.tags, '[]'::json) AS tags
         FROM asset a
         -- LEFT, because a draft is allowed to have no equipment type yet. An
         -- inner join dropped exactly the rows someone still has to finish, so
@@ -318,6 +335,21 @@ def list_assets(q: str = Query(""), status: str = Query(""),
                    string_agg(system, ',' ORDER BY system) AS alias_systems
             FROM asset_identity GROUP BY asset_id
         ) ident ON ident.asset_id = a.asset_id
+        -- Aggregated here for the same reason the aliases are: one grouped
+        -- join for the page, not a query per row. Retired labels come too —
+        -- a machine does not stop carrying a label because the mine stopped
+        -- offering it to new ones, and silently dropping it would be the
+        -- register quietly editing history.
+        LEFT JOIN (
+            SELECT l.asset_id,
+                   json_agg(json_build_object(
+                       'code', g.code, 'label', g.label, 'tone', g.tone,
+                       'is_active', g.is_active)
+                       ORDER BY g.label) AS tags
+              FROM asset_tag_link l
+              JOIN asset_tag g ON g.asset_tag_id = l.asset_tag_id
+             GROUP BY l.asset_id
+        ) tg ON tg.asset_id = a.asset_id
         WHERE {' AND '.join(where)}
         ORDER BY a.fleet_code
     """), params).mappings().all()
@@ -2233,3 +2265,224 @@ def create_asset_type(request: Request, body: dict = Body(...),
         "cat": (body.get("category") or "OTHER").upper(), "by": _actor(request)}).first()
     db.commit()
     return {"ok": True, "asset_type_id": row[0], "name": row[1], "existed": False}
+
+
+# ── the labels the mine puts on machines ─────────────────────────────────────
+#
+# The daily pre-deployment sheet carries them already, typed into the machine
+# names because there was nowhere else: "SANY 480 (EXCAVATOR) (NEW)", "Excavator
+# Zaxis-220-8 (Crusher)", "Tata Hitachi 490-Geocore". A label inside a name
+# cannot be filtered, cannot be counted, and has to be retyped identically by
+# every person who makes a list — so it never is.
+
+TONES = ("navy", "gold", "violet", "indigo", "teal", "rose",
+         "amber", "sky", "emerald", "slate")
+
+
+@router.get("/tags")
+def list_tags(include_retired: bool = Query(True),
+              db: Session = Depends(get_minehub_db)) -> list[dict]:
+    """The catalogue, with how many machines carry each label.
+
+    The count is what makes the screen honest. A label on nothing is either
+    new or abandoned, and the mine cannot tell which without being told how
+    many machines wear it.
+    """
+    rows = db.execute(text(f"""
+        SELECT g.asset_tag_id, g.code, g.label, g.tone, g.note, g.is_active,
+               g.created_by, g.created_at,
+               count(l.asset_id)                                   AS machines,
+               count(l.asset_id) FILTER (
+                   WHERE a.status = 'IN_OPERATION')                AS in_operation
+          FROM asset_tag g
+          LEFT JOIN asset_tag_link l ON l.asset_tag_id = g.asset_tag_id
+          LEFT JOIN asset a ON a.asset_id = l.asset_id
+         {"" if include_retired else "WHERE g.is_active"}
+         GROUP BY g.asset_tag_id
+         ORDER BY g.is_active DESC, count(l.asset_id) DESC, g.label
+    """)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.post("/tags")
+def create_tag(request: Request, body: dict = Body(...),
+               db: Session = Depends(get_minehub_db)) -> dict:
+    """Add a label to the catalogue."""
+    _require_manage(request, "add a label")
+
+    label = (body.get("label") or "").strip()
+    if not label:
+        raise HTTPException(400, "A label needs a name.")
+    if len(label) > 40:
+        raise HTTPException(400, "A label's name is at most 40 characters.")
+
+    # The code is derived rather than asked for. Two fields where one will do
+    # is two chances to disagree, and nobody filling in "Eddy pump" has an
+    # opinion about what its code should be.
+    code = (body.get("code") or label).strip().upper()
+    code = re.sub(r"[^A-Z0-9]+", "_", code).strip("_")[:24]
+    if len(code) < 2:
+        raise HTTPException(400, "That name has too few letters to make a code from.")
+
+    tone = (body.get("tone") or "slate").lower()
+    if tone not in TONES:
+        raise HTTPException(400, f"'{tone}' is not one of the interface's colours.")
+
+    existing = db.execute(text(
+        "SELECT asset_tag_id, label, is_active FROM asset_tag WHERE code = :c"
+    ), {"c": code}).mappings().first()
+    if existing:
+        # Including a retired one. Making a second NEW because the first was
+        # retired is how a catalogue ends up with the duplicates it exists to
+        # prevent.
+        raise HTTPException(409, (
+            f"'{existing['label']}' already uses that code"
+            + ("; it is retired, so bring it back rather than making a second one."
+               if not existing["is_active"] else ".")))
+
+    row = db.execute(text("""
+        INSERT INTO asset_tag (code, label, tone, note, created_by)
+        VALUES (:c, :l, :t, :n, :by)
+        RETURNING asset_tag_id, code, label, tone, note, is_active
+    """), {"c": code, "l": label, "t": tone,
+           "n": (body.get("note") or "").strip() or None,
+           "by": _actor(request)}).mappings().first()
+    _activity(db, request, "ASSET_TAG_CREATED", payload=dict(row))
+    db.commit()
+    return {**dict(row), "machines": 0, "in_operation": 0,
+            "message": f"'{label}' can now be put on machines."}
+
+
+@router.patch("/tags/{asset_tag_id}")
+def update_tag(asset_tag_id: int, request: Request, body: dict = Body(...),
+               db: Session = Depends(get_minehub_db)) -> dict:
+    """Rename, recolour, or retire a label.
+
+    Renaming corrects every machine carrying it at once, which is the whole
+    reason the catalogue exists. Retiring takes it out of the picker and
+    leaves the machines alone: a label is withdrawn from future use, not
+    erased from the machines that already wear it.
+    """
+    _require_manage(request, "change a label")
+
+    before = db.execute(text(
+        "SELECT code, label, tone, note, is_active FROM asset_tag WHERE asset_tag_id = :id"
+    ), {"id": asset_tag_id}).mappings().first()
+    if not before:
+        raise HTTPException(404, "That label is no longer in the catalogue.")
+
+    label = body.get("label")
+    tone = body.get("tone")
+    if tone is not None and str(tone).lower() not in TONES:
+        raise HTTPException(400, f"'{tone}' is not one of the interface's colours.")
+    if label is not None and not str(label).strip():
+        raise HTTPException(400, "A label needs a name.")
+
+    row = db.execute(text("""
+        UPDATE asset_tag
+           SET label     = COALESCE(:l, label),
+               tone      = COALESCE(:t, tone),
+               note      = CASE WHEN :has_note THEN :n ELSE note END,
+               is_active = COALESCE(CAST(:act AS boolean), is_active),
+               updated_at = now()
+         WHERE asset_tag_id = :id
+        RETURNING asset_tag_id, code, label, tone, note, is_active
+    """), {"l": str(label).strip() if label is not None else None,
+           "t": str(tone).lower() if tone is not None else None,
+           "has_note": "note" in body,
+           "n": (body.get("note") or "").strip() or None,
+           "act": body.get("is_active"), "id": asset_tag_id}).mappings().first()
+
+    carried = db.execute(text(
+        "SELECT count(*) FROM asset_tag_link WHERE asset_tag_id = :id"
+    ), {"id": asset_tag_id}).scalar() or 0
+    _activity(db, request, "ASSET_TAG_CHANGED",
+              payload={"before": dict(before), "after": dict(row),
+                       "machines": carried})
+    db.commit()
+
+    plural = "s" if carried != 1 else ""
+    if before["is_active"] and not row["is_active"]:
+        said = (f"'{row['label']}' is retired. "
+                + (f"The {carried} machine{plural} carrying it "
+                   f"{'keep' if carried != 1 else 'keeps'} it."
+                   if carried else "No machine was carrying it."))
+    elif not before["is_active"] and row["is_active"]:
+        said = f"'{row['label']}' is back in the picker."
+    elif before["label"] != row["label"]:
+        said = (f"Renamed to '{row['label']}'"
+                + (f" on {carried} machine{plural}." if carried else "."))
+    else:
+        said = f"'{row['label']}' updated."
+    return {**dict(row), "machines": carried, "message": said}
+
+
+@router.put("/assets/{asset_id}/tags")
+def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
+                   db: Session = Depends(get_minehub_db)) -> dict:
+    """Say which labels a machine carries. The whole set, not one at a time.
+
+    Sent as a set because that is what the screen knows: the user ticked and
+    unticked until the chips read right, and replaying that as a stream of
+    adds and removes invents an order of events that never happened and
+    leaves the register in a state nobody chose if one of them fails.
+    """
+    _require_manage(request, "label a machine")
+
+    held = db.execute(text(
+        "SELECT fleet_code, asset_ref FROM asset WHERE asset_id = :id"
+    ), {"id": asset_id}).mappings().first()
+    if not held:
+        raise HTTPException(404, "That machine is not on the register.")
+    thing = held["fleet_code"] or held["asset_ref"] or "the machine"
+
+    wanted = sorted({str(c).strip().upper() for c in (body.get("codes") or [])
+                     if str(c).strip()})
+    found = {r["code"]: r["asset_tag_id"] for r in db.execute(text(
+        "SELECT asset_tag_id, code FROM asset_tag WHERE code = ANY(:c)"
+    ), {"c": wanted or [""]}).mappings()}
+    unknown = [c for c in wanted if c not in found]
+    if unknown:
+        raise HTTPException(400, f"No label with the code {', '.join(unknown)}.")
+
+    was = set(db.execute(text("""
+        SELECT g.code FROM asset_tag_link l JOIN asset_tag g USING (asset_tag_id)
+         WHERE l.asset_id = :id
+    """), {"id": asset_id}).scalars().all())
+
+    db.execute(text("""
+        DELETE FROM asset_tag_link
+         WHERE asset_id = :id AND asset_tag_id <> ALL(:keep)
+    """), {"id": asset_id, "keep": sorted(found.values()) or [0]})
+    if found:
+        db.execute(text("""
+            INSERT INTO asset_tag_link (asset_id, asset_tag_id, tagged_by)
+            SELECT :id, unnest(CAST(:ids AS bigint[])), :by
+            ON CONFLICT DO NOTHING
+        """), {"id": asset_id, "ids": sorted(found.values()), "by": _actor(request)})
+
+    now = set(wanted)
+    added, removed = sorted(now - was), sorted(was - now)
+    if added or removed:
+        _activity(db, request, "ASSET_TAGGED", asset_id=asset_id,
+                  payload={"added": added, "removed": removed,
+                           "now": sorted(now)})
+    db.commit()
+
+    rows = db.execute(text("""
+        SELECT g.code, g.label, g.tone, g.is_active
+          FROM asset_tag_link l JOIN asset_tag g USING (asset_tag_id)
+         WHERE l.asset_id = :id ORDER BY g.label
+    """), {"id": asset_id}).mappings().all()
+
+    if not added and not removed:
+        said = f"Nothing changed on {thing}."
+    else:
+        parts = []
+        if added:
+            parts.append("now " + ", ".join(added))
+        if removed:
+            parts.append("no longer " + ", ".join(removed))
+        said = f"{thing} is " + " and ".join(parts) + "."
+    return {"asset_id": asset_id, "tags": [dict(r) for r in rows],
+            "added": added, "removed": removed, "message": said}

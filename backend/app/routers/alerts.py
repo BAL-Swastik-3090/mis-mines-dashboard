@@ -278,7 +278,7 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
     """), {"e": me}).all()}
 
     rows = pg.execute(text("""
-        SELECT alert_id, alert_key, kind, title, detail, severity,
+        SELECT alert_id, alert_key, kind, title, detail, severity, audience,
                opened_at, since_at, resolved_at,
                EXTRACT(EPOCH FROM (now() - COALESCE(since_at, opened_at)))
                    AS running_seconds,
@@ -286,16 +286,44 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
                                    - COALESCE(since_at, opened_at))) AS ran_seconds
           FROM platform_alert
          WHERE (resolved_at IS NULL OR resolved_at > now() - :window)
-           AND (alert_key LIKE 'wb-agent-%' OR alert_key LIKE 'compliance-%')
+           AND (alert_key LIKE 'wb-agent-%' OR alert_key LIKE 'compliance-%'
+                OR alert_key LIKE 'note-%')
+           -- NULL audience is every alert this estate has ever raised: a
+           -- weighbridge going down is nobody's in particular. An addressed
+           -- one reaches the people named and no one else, which is the
+           -- whole difference between a notification and a broadcast.
+           AND (audience IS NULL OR :me = ANY(audience))
          ORDER BY resolved_at NULLS FIRST, opened_at DESC
-    """), {"window": RECOVERED_FOR}).mappings().all()
+    """), {"window": RECOVERED_FOR, "me": me}).mappings().all()
+
+    # Where each note alert should land. The alert key carries the note id and
+    # nothing else, because a key that encoded the thread would have to be
+    # rewritten the day a note moves; the thread is looked up instead, in one
+    # query for the whole bell rather than one per row.
+    note_ids = [int(r["alert_key"][5:]) for r in rows
+                if r["alert_key"].startswith("note-")
+                and r["alert_key"][5:].isdigit()]
+    threads: dict[int, dict] = {}
+    if note_ids:
+        threads = {r["comment_id"]: dict(r) for r in pg.execute(text("""
+            SELECT comment_id, entity_type, entity_id,
+                   COALESCE(parent_id, comment_id) AS top_id
+              FROM comment WHERE comment_id = ANY(:ids)
+        """), {"ids": note_ids}).mappings()}
 
     out: list[dict] = []
     for r in rows:
         is_compliance = r["alert_key"].startswith("compliance-")
+        is_note = r["alert_key"].startswith("note-")
         if is_compliance and not may_see_compliance:
             continue
-        if not is_compliance and not may_see_wb:
+        # A note addressed to you reaches you because it names you, not
+        # because of what your role lets you browse — being asked a question
+        # is not a privilege. One addressed to nobody is the mine at large,
+        # so it goes to the people who work with the register and stops there.
+        if is_note and r["audience"] is None and not may_see_compliance:
+            continue
+        if not is_compliance and not is_note and not may_see_wb:
             continue
         seen_at = acked.get(r["alert_id"])
         # Cleared, and no worse than when it was cleared -> stays cleared.
@@ -303,23 +331,35 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
             continue
         resolved = r["resolved_at"] is not None
         mins, said = _ago(r["running_seconds"])
-        out.append({
+        plain = is_compliance or is_note
+        item = {
             "id": r["alert_id"],
             "key": r["alert_key"],
             "severity": "OK" if resolved else r["severity"],
             "kind": r["kind"],
-            "title": (r["title"] if is_compliance or not resolved else
+            "title": (r["title"] if plain or not resolved else
                       r["title"].replace("is not sending readings",
                                          "is sending readings again")),
             "detail": (
-                r["detail"] if is_compliance or not resolved else
+                r["detail"] if plain or not resolved else
                 f"Back at {r['resolved_at']:%d %b %H:%M}. It was out for "
                 f"{_span(r['ran_seconds'])}."),
             "since": (r["since_at"] or r["opened_at"]).isoformat(),
             "minutes": None if mins == float("inf") else round(mins),
-            "page": "equipment" if is_compliance else "weighbridge",
+            "page": "weighbridge" if not plain else "equipment",
             "resolved": resolved,
-        })
+        }
+        if is_note:
+            # Enough for the bell to open the thread itself rather than drop
+            # the reader on a tab and leave them to find it.
+            where = threads.get(int(r["alert_key"][5:])
+                                if r["alert_key"][5:].isdigit() else -1)
+            item["focus"] = ({"tab": "notes",
+                              "entity_type": where["entity_type"],
+                              "entity_id": where["entity_id"],
+                              "comment_id": where["top_id"]} if where else
+                             {"tab": "notes"})
+        out.append(item)
 
     # Computed families that keep no episode row — appended here rather than
     # read back from platform_alert, which holds only the ones that do.

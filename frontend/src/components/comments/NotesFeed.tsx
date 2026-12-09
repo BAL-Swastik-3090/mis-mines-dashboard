@@ -99,7 +99,12 @@ function openFor(iso: string): number {
   return Math.round((today.getTime() - then.getTime()) / 86400000);
 }
 
-export default function NotesFeed() {
+export default function NotesFeed({ openAt }: {
+  /** A thread to unfold on arrival, when something linked here — the bell,
+   *  usually. Read once by the effect below and then left alone, so that
+   *  closing it stays closed. */
+  openAt?: { entity_type?: string; entity_id?: number } | null;
+} = {}) {
   const [rows, setRows] = useState<FeedNote[]>([]);
   const [summary, setSummary] = useState<Summary>({});
   const [mayWrite, setMayWrite] = useState(false);
@@ -112,7 +117,9 @@ export default function NotesFeed() {
   /** The thread unfolded under a note, as entity_type:entity_id, and what
    *  that thing is called -- a compose box headed only "Notes" does not say
    *  which machine you are about to write on. */
-  const [openThread, setOpenThread] = useState<string | null>(null);
+  const [openThread, setOpenThread] = useState<string | null>(
+    openAt?.entity_type && openAt?.entity_id
+      ? `${openAt.entity_type}:${openAt.entity_id}` : null);
   const [openLabel, setOpenLabel] = useState<string>("");
 
   /** Starting a note from here: what kind of thing, and which one. */
@@ -384,7 +391,8 @@ export default function NotesFeed() {
                         ) : null}
                       </span>
                       <span className={`mt-0.5 block ${n.is_resolved ? "opacity-60" : ""}`}>
-                        <Body text={n.body} names={n.mention_names ?? {}} />
+                        <Body text={n.body} names={n.mention_names ?? {}}
+                              machines={n.asset_mention_names ?? {}} />
                       </span>
                     </span>
                   </button>

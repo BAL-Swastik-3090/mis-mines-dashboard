@@ -37,6 +37,7 @@ import api from "@/lib/api";
 import { useAppPage, type AppPage } from "@/contexts/useAppPage";
 import { useAuth } from "@/contexts/useAuth";
 import { canOpen } from "@/contexts/pageAccess";
+import { useEquipmentFocus } from "@/contexts/useEquipmentFocus";
 
 interface Alert {
   id: number; key: string;
@@ -44,6 +45,12 @@ interface Alert {
   kind: string; title: string; detail: string;
   since: string | null; minutes: number | null;
   page?: string | null; resolved?: boolean;
+  /** Where on that page this came from, for alerts that point at one thing
+   *  rather than at a screen. A bell that names a note and then leaves the
+   *  reader to find it has not really told them anything. */
+  focus?: {
+    tab?: string; entity_type?: string; entity_id?: number; comment_id?: number;
+  } | null;
 }
 interface Episode {
   alert_id: number; alert_key: string; kind: string; title: string;
@@ -60,6 +67,7 @@ const when = (iso: string | null) =>
 export default function AlertsBell() {
   const user = useAuth((s) => s.user);
   const setPage = useAppPage((s) => s.setPage);
+  const goToEquipment = useEquipmentFocus((s) => s.goTo);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [worst, setWorst] = useState<string | null>(null);
   const [past, setPast] = useState<Episode[] | null>(null);
@@ -214,7 +222,16 @@ export default function AlertsBell() {
                       className={`px-4 py-3 ${goable ? "hover:bg-bg-soft cursor-pointer" : ""}`}
                       onClick={() => {
                         if (!goable) return;
-                        setPage(a.page as AppPage);
+                        if (a.focus) {
+                          goToEquipment(a.page as AppPage, {
+                            tab: a.focus.tab as never,
+                            entity_type: a.focus.entity_type,
+                            entity_id: a.focus.entity_id,
+                            comment_id: a.focus.comment_id,
+                          });
+                        } else {
+                          setPage(a.page as AppPage);
+                        }
                         setOpen(false);
                       }}>
                       <div className="flex items-start gap-2.5">

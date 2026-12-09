@@ -29,6 +29,8 @@ import ClassPapersPanel from "@/components/minehub/ClassPapersPanel";
 import { Button, Card, PageHeader, Tabs, type Tone } from "@/components/minehub/ui";
 import api from "@/lib/api";
 import NotesFeed from "@/components/comments/NotesFeed";
+import { useEquipmentFocus, type EquipmentFocus }
+  from "@/contexts/useEquipmentFocus";
 
 type TabId = "equipment" | "notes" | "alerts" | "standards" | "activity";
 
@@ -49,6 +51,16 @@ const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hin
 export default function MineHubSection() {
   const can = useAuth((s) => s.can);
   const [tab, setTab] = useState<TabId>("equipment");
+  // Where a link sent us, if anything did. Taken once — see useEquipmentFocus
+  // for why a filter that arrived by a link must not outlive the journey.
+  const [landedOn, setLandedOn] = useState<EquipmentFocus | null>(null);
+  const takeFocus = useEquipmentFocus((s) => s.take);
+  useEffect(() => {
+    const f = takeFocus();
+    if (!f) return;
+    setLandedOn(f);
+    if (f.tab) setTab(f.tab as TabId);
+  }, [takeFocus]);
   const [addOpen, setAddOpen] = useState(false);
   // While the sheet is open, "Register machine" would start a second one over
   // the top of what is being filled in.
@@ -161,7 +173,7 @@ export default function MineHubSection() {
         <EquipmentPanel addOpen={addOpen} onAddOpenChange={setAddOpen}
           onFormOpenChange={setFormOpen} onChanged={loadAlerts} />
       )}
-      {tab === "notes" && <NotesFeed />}
+      {tab === "notes" && <NotesFeed openAt={landedOn} />}
       {mayBrowse && tab === "alerts" && <AlertsPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "standards" && <ClassPapersPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "activity" && <ActivityPanel />}
