@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.minehub_db import get_minehub_db, test_connection
 from app.services import people
+from app.services import compliance_digest as compliance_digest_svc
 from app.services.telematics_match import Candidate, suggest
 
 router = APIRouter(prefix="/api/minehub", tags=["MineHub"])
@@ -1325,6 +1326,51 @@ def remove_identity(asset_identity_id: int, request: Request,
               payload={"system": row[1], "external_code": row[2]})
     db.commit()
     return {"ok": True}
+
+
+# ----------------------------------------------------- the weekly digest
+@router.get("/compliance-digest")
+def compliance_digest(db: Session = Depends(get_minehub_db)) -> dict:
+    """This week's paper position, as the bell would put it.
+
+    Readable on demand so the wording can be seen without waiting for a
+    Monday, and so a reader who wants the summary rather than the list has
+    somewhere to get it.
+    """
+    d = compliance_digest_svc.build(db)
+    return {
+        "week_of": d.week_of.isoformat(),
+        "severity": d.severity,
+        "title": d.title(),
+        "detail": d.detail(),
+        "blocked_machines": d.blocked_machines,
+        "blocked_papers": d.blocked_papers,
+        "expiring_machines": d.expiring_machines,
+        "lapsed_this_week": d.lapsed_this_week,
+        "renewed_this_week": d.renewed_this_week,
+        "in_hand": d.in_hand,
+        "stalled": d.stalled,
+        "fleet_in_operation": d.fleet_in_operation,
+        "worst": d.worst,
+    }
+
+
+@router.post("/compliance-digest/send")
+def send_compliance_digest(request: Request,
+                           db: Session = Depends(get_minehub_db)) -> dict:
+    """Raise this week's digest into the bell now, rather than on Monday.
+
+    The scheduler calls the same two functions. This exists so the first one
+    does not have to wait for a Monday to be seen, and so a week that moved
+    a lot can be pushed out again without a deployment.
+    """
+    d = compliance_digest_svc.build(db)
+    key = compliance_digest_svc.raise_episode(db, d)
+    _activity(db, request, "COMPLIANCE_DIGEST_SENT",
+              payload={"alert_key": key, "title": d.title()})
+    db.commit()
+    return {"ok": True, "raised": key is not None, "alert_key": key,
+            "title": d.title(), "detail": d.detail()}
 
 
 # ------------------------------------------------- acting from the alert row

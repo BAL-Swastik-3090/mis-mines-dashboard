@@ -260,6 +260,10 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
     held = _held(request)
     me = _me(request)
     may_see_wb = bool(held & {"wb.view", "access.users.view"})
+    # The same permission that opens Equipment 360. Somebody who cannot see
+    # the paper register has no use for a summary of it.
+    may_see_compliance = bool(held & {"platform.registry.browse",
+                                      "access.users.view"})
 
     current = _current(pg, held)
     # Only families this caller was actually allowed to look for. A
@@ -282,13 +286,16 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
                                    - COALESCE(since_at, opened_at))) AS ran_seconds
           FROM platform_alert
          WHERE (resolved_at IS NULL OR resolved_at > now() - :window)
-           AND alert_key LIKE 'wb-agent-%'
+           AND (alert_key LIKE 'wb-agent-%' OR alert_key LIKE 'compliance-%')
          ORDER BY resolved_at NULLS FIRST, opened_at DESC
     """), {"window": RECOVERED_FOR}).mappings().all()
 
     out: list[dict] = []
     for r in rows:
-        if not may_see_wb:
+        is_compliance = r["alert_key"].startswith("compliance-")
+        if is_compliance and not may_see_compliance:
+            continue
+        if not is_compliance and not may_see_wb:
             continue
         seen_at = acked.get(r["alert_id"])
         # Cleared, and no worse than when it was cleared -> stays cleared.
@@ -301,15 +308,16 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
             "key": r["alert_key"],
             "severity": "OK" if resolved else r["severity"],
             "kind": r["kind"],
-            "title": (r["title"].replace("is not sending readings", "is sending readings again")
-                      if resolved else r["title"]),
+            "title": (r["title"] if is_compliance or not resolved else
+                      r["title"].replace("is not sending readings",
+                                         "is sending readings again")),
             "detail": (
+                r["detail"] if is_compliance or not resolved else
                 f"Back at {r['resolved_at']:%d %b %H:%M}. It was out for "
-                f"{_span(r['ran_seconds'])}."
-                if resolved else r["detail"]),
+                f"{_span(r['ran_seconds'])}."),
             "since": (r["since_at"] or r["opened_at"]).isoformat(),
             "minutes": None if mins == float("inf") else round(mins),
-            "page": "weighbridge",
+            "page": "equipment" if is_compliance else "weighbridge",
             "resolved": resolved,
         })
 

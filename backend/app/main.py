@@ -93,6 +93,47 @@ async def _daily_insights_digest():
             logger.error(f"❌ 7AM digest failed: {exc}")
 
 
+async def _weekly_compliance_digest():
+    """Put the mine's paper position in the bell every Monday at 07:00.
+
+    Its own loop rather than a branch inside the 07:00 insights digest, which
+    sits on a 25-second LLM call that can and does fail. Folding this into it
+    would mean a bad week for the model is also a week nobody hears that
+    eleven machines are grounded. They share the hour, not the failure.
+
+    Monday because the week's first shift is when somebody can still do
+    something about a paper that went out over the weekend.
+    """
+    from app.minehub_db import SessionLocal as MinehubSession
+    from app.services import compliance_digest
+
+    while True:
+        now = datetime.now()
+        # The next Monday 07:00 that has not already passed.
+        days_ahead = (0 - now.weekday()) % 7
+        nxt = datetime.combine((now + timedelta(days=days_ahead)).date(), time(7, 5))
+        if nxt <= now:
+            nxt = datetime.combine((now + timedelta(days=days_ahead + 7)).date(),
+                                   time(7, 5))
+        logger.info(f"Compliance digest: next run at {nxt:%Y-%m-%d %H:%M} (Monday)")
+        await asyncio.sleep((nxt - now).total_seconds())
+
+        try:
+            if MinehubSession is None:
+                logger.error("Compliance digest skipped: no minehub connection.")
+                continue
+            with MinehubSession() as mh:
+                d = compliance_digest.build(mh)
+                key = compliance_digest.raise_episode(mh, d)
+                mh.commit()
+            if key:
+                logger.info(f"Compliance digest raised as {key}: {d.title()}")
+            else:
+                logger.info("Compliance digest: nothing worth a bell this week.")
+        except Exception as exc:
+            logger.error(f"Compliance digest failed: {exc}")
+
+
 async def _market_collector():
     """Fetch prices and news on each source's own schedule.
 
@@ -367,6 +408,10 @@ async def lifespan(app: FastAPI):
 
     # Start 7AM digest scheduler as a background task
     digest_task = asyncio.create_task(_daily_insights_digest())
+    # Separate from the 07:00 insights digest on purpose: that one is a
+    # 25-second LLM call, and a bad week for the model should not also be a
+    # week nobody hears that machines are grounded.
+    compliance_task = asyncio.create_task(_weekly_compliance_digest())
     market_task = asyncio.create_task(_market_collector())
     # Our own copy of the sign-in log, so the usage screen never reads a
     # table twenty-five other applications are writing to.
@@ -384,6 +429,7 @@ async def lifespan(app: FastAPI):
     # ── Shutdown ─────────────────────────────────────────────
     activity_task.cancel()
     digest_task.cancel()
+    compliance_task.cancel()
     market_task.cancel()
     usage_task.cancel()
     fuel_task.cancel()
