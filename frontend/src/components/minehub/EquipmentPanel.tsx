@@ -13,7 +13,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Search, Link2, Trash2, Check, Loader2, Radio, ChevronDown, ChevronRight,
   Cpu, Zap, Plus, Building2, X, Rows3, LayoutGrid, CircleSlash, Gauge,
-  SlidersHorizontal, Layers, Download, CheckSquare,
+  SlidersHorizontal, Layers, Download, CheckSquare, MessageSquare,
 } from "lucide-react";
 import api from "@/lib/api";
 import ColumnFilter, {
@@ -222,6 +222,38 @@ const SORT_WORDS: Record<SortKey, [string, string]> = {
   status:    ["Working first", "Scrapped first"],
 };
 
+/** Notes on a machine, on the row rather than inside it.
+ *
+ *  An open note is amber: somebody asked for something and nobody has closed
+ *  it. Once they are all closed the badge stays, in grey, because "this
+ *  machine has been talked about" is itself worth seeing before you expand.
+ *  Unread is marked with a dot rather than a second number -- two numbers on
+ *  a badge this size is a puzzle, not a signal. */
+function NoteBadge({ count, onOpen }: {
+  count?: { total: number; open: number; unread: number };
+  onOpen: () => void;
+}) {
+  if (!count?.total) return null;
+  const open = count.open > 0;
+  return (
+    <button
+      onClick={onOpen}
+      title={`${count.total} note${count.total === 1 ? "" : "s"}`
+             + (count.open ? `, ${count.open} still open` : "")
+             + (count.unread ? `, ${count.unread} you have not read` : "")}
+      className={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5
+                  text-[10.5px] font-semibold ring-1 transition-colors
+                  ${open ? "bg-amber-bg ring-amber-ring text-amber hover:bg-amber/15"
+                         : "bg-slate-bg ring-slate-ring text-slate hover:bg-slate/15"}`}>
+      <MessageSquare className="w-3 h-3" />
+      {open ? `${count.open} open` : count.total}
+      {count.unread > 0 && (
+        <span className="w-1.5 h-1.5 rounded-full bg-rose" aria-label="unread" />
+      )}
+    </button>
+  );
+}
+
 export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenChange, onChanged }: {
   addOpen?: boolean; onAddOpenChange?: (v: boolean) => void;
   /** The registration sheet is on screen — editing counts, not just adding. */
@@ -233,6 +265,13 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const [summary, setSummary] = useState<Summary | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
+  /* How many notes each machine carries, and whether any are new to me.
+     The register is the only place notes are written, and until this badge
+     existed a machine with three open modification requests looked exactly
+     like one nobody had ever said anything about -- so the one person using
+     the feature was writing into a row nobody had reason to expand. */
+  const [notes, setNotes] = useState<Record<string,
+    { total: number; open: number; unread: number }>>({});
   const [unmapped, setUnmapped] = useState<Unmapped[]>([]);
   const [feedHealth, setFeedHealth] = useState<FeedHealth | null>(null);
   //: Which machine each queued name will be linked to. Seeded from the
@@ -457,6 +496,20 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   // A selection only ever means rows you can see. Filtering the list down and
   // then acting on something scrolled out of existence is the bug this avoids.
   const visible = useMemo(() => sections.flatMap((x) => x.rows), [sections]);
+
+  /* One call for the whole list rather than one per row -- the difference
+     between a badge and a slow page. Keyed by asset_id as a string, because
+     that is what JSON object keys are. */
+  useEffect(() => {
+    const ids = assets.map((a) => a.asset_id);
+    if (!ids.length) { setNotes({}); return; }
+    let dropped = false;
+    void api.get("/comments/meta/counts",
+                 { params: { entity_type: "ASSET", ids: ids.join(",") } })
+      .then((r) => { if (!dropped) setNotes(r.data ?? {}); })
+      .catch(() => { if (!dropped) setNotes({}); });
+    return () => { dropped = true; };
+  }, [assets]);
   const pickedHere = useMemo(
     () => visible.filter((a) => picked.has(a.asset_id)), [visible, picked]);
   const allPicked = visible.length > 0 && pickedHere.length === visible.length;
@@ -1010,6 +1063,9 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                           <span>{a.fleet_code}{a.registration_no ? ` · ${a.registration_no}` : ""}</span>
                         </div>
                       </button>
+                      <NoteBadge count={notes[String(a.asset_id)]}
+                        onOpen={() => setExpanded(
+                          expanded === a.asset_id ? null : a.asset_id)} />
                     </Td>
                     <Td>
                       <span className="inline-flex items-center gap-1.5">

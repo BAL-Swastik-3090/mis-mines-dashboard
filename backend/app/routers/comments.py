@@ -335,28 +335,43 @@ def feed(request: Request,
          entity_type: str | None = Query(None),
          mine: bool = Query(False),
          unresolved: bool = Query(False),
-         days: int = Query(30, ge=1, le=365),
+         days: int = Query(30, ge=1, le=3650),
          limit: int = Query(100, ge=1, le=300),
          db: Session = Depends(get_minehub_db),
          corp: Session = Depends(get_db)) -> dict:
-    """Everything said lately, across the whole platform.
+    """Everything said lately, plus everything still waiting.
 
-    This is the screen people actually open: not "notes on machine EX-04" but
-    "what has anybody said this week". Filters narrow it to one kind of thing,
-    to notes addressed to you, or to the ones still open.
+    ── AN OPEN NOTE NEVER FALLS OUT OF THIS LIST ───────────────────────────
+    It used to. The window was thirty days and it was applied to every row,
+    so on 9 December 2026 this endpoint returned nothing at all: the only
+    three notes on the platform were written on 2 November, thirty-seven days
+    earlier. The screen said "No notes yet" — to a mine where somebody had
+    written three equipment modification requests and was waiting on them.
+
+    An age filter is right for chatter and wrong for a question nobody has
+    answered. The whole point of marking a note resolved is that resolving is
+    what takes it off the list; letting the calendar do it instead means the
+    oldest unanswered request is the first to disappear, which is precisely
+    backwards.
+
+    So the window selects recent activity, and anything still open comes too,
+    however old. When the list IS the open ones, they are ordered oldest
+    first — what has waited longest is what to deal with, and newest-first
+    buries it under this morning's.
     """
     me = _actor(request)
-    rows = [dict(r) for r in db.execute(text("""
+    rows = [dict(r) for r in db.execute(text(f"""
         SELECT comment_id, entity_type, entity_id, parent_id, body, mentions,
                is_resolved, resolved_by, resolved_at, is_pinned,
                author_emp_id, created_at, edited_at
         FROM comment
         WHERE deleted_at IS NULL
-          AND created_at >= now() - make_interval(days => :days)
+          AND (created_at >= now() - make_interval(days => :days)
+               OR (is_resolved = FALSE AND parent_id IS NULL))
           AND (CAST(:kind AS text) IS NULL OR entity_type = CAST(:kind AS text))
           AND (NOT :mine OR :me = ANY(mentions) OR author_emp_id = :me)
           AND (NOT :unresolved OR (is_resolved = FALSE AND parent_id IS NULL))
-        ORDER BY created_at DESC
+        ORDER BY created_at {"ASC" if unresolved else "DESC"}
         LIMIT :limit
     """), {"days": days, "kind": entity_type.upper() if entity_type else None,
            "mine": mine, "unresolved": unresolved, "me": me,
@@ -365,13 +380,21 @@ def feed(request: Request,
     _decorate(rows, corp)
     _label(db, rows)
 
+    # TWO OF THESE THREE ARE STATES, NOT EVENTS, so only one of them is
+    # windowed. "Still open" counted inside thirty days read 0 while three
+    # notes sat open, which is the tile contradicting the list below it.
+    # Being open has no date, and neither does somebody waiting on you.
     counts = db.execute(text("""
         SELECT
-          count(*) FILTER (WHERE :me = ANY(mentions))                     AS mentioning_me,
+          count(*) FILTER (WHERE :me = ANY(mentions)
+                             AND is_resolved = FALSE)                     AS mentioning_me,
           count(*) FILTER (WHERE is_resolved = FALSE AND parent_id IS NULL) AS open,
-          count(*)                                                        AS total
+          count(*) FILTER (WHERE created_at
+                                 >= now() - make_interval(days => :days))  AS total,
+          max(CURRENT_DATE - created_at::date) FILTER (
+              WHERE is_resolved = FALSE AND parent_id IS NULL)             AS oldest_open_days
         FROM comment
-        WHERE deleted_at IS NULL AND created_at >= now() - make_interval(days => :days)
+        WHERE deleted_at IS NULL
     """), {"me": me, "days": days}).mappings().first()
 
     return {"comments": rows, "days": days, "me": me,
@@ -431,3 +454,32 @@ def mentionable(request: Request, q: str = Query(""),
         out = [p for p in out
                if term in p["emp_id"].lower() or term in p["name"].lower()]
     return sorted(out, key=lambda p: p["name"])[:50]
+
+
+@router.get("/meta/things")
+def things(entity_type: str = Query(...),
+           limit: int = Query(300, ge=1, le=500),
+           db: Session = Depends(get_minehub_db)) -> list[dict]:
+    """What a note can be written about, for the picker on the feed.
+
+    Until this existed, writing a note meant finding the machine in the
+    register first, expanding its row, and scrolling past the identity
+    aliases to reach the box. That is why every note on this platform was
+    written by somebody who was already in the register for another reason:
+    the thought "the bucket on that excavator should be a crusher" does not
+    arrive while you are editing a chassis number.
+
+    Reading is not gated here for the same reason the thread is not: a
+    register people can read but cannot see the notes on is one where the
+    notes go back to WhatsApp.
+    """
+    kind = _kind(entity_type)
+    source, key, name = ENTITIES[kind]
+    try:
+        rows = db.execute(text(
+            f"SELECT {key} AS id, {name} AS label FROM {source} "
+            f"ORDER BY 2 LIMIT :limit"), {"limit": limit}).mappings().all()
+    except Exception:                                 # noqa: BLE001
+        db.rollback()                                 # a picker is not worth a 500
+        return []
+    return [{"id": r["id"], "label": r["label"]} for r in rows]
