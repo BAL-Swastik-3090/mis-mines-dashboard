@@ -2535,8 +2535,13 @@ def predeployment_declare(request: Request,
         raise HTTPException(400, "A breakdown needs a reason — what is wrong "
                                  "with it? That line is what the workshop reads.")
 
-    out = predeployment.declare(db, asset_id=asset_id, declaration=said,
-                                reason=reason, day=on, who=_actor(request))
+    try:
+        out = predeployment.declare(db, asset_id=asset_id, declaration=said,
+                                    reason=reason, day=on, who=_actor(request))
+    except predeployment.NotInService as why:
+        raise HTTPException(409, str(why))
+    except LookupError as why:
+        raise HTTPException(404, str(why))
     if out["changed"]:
         _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
                   payload={"declaration": said, "reason": reason,

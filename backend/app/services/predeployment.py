@@ -169,6 +169,10 @@ def _summary(machines: list[dict]) -> list[dict]:
     return out
 
 
+class NotInService(Exception):
+    """Asked to declare a status for a machine the sheet does not carry."""
+
+
 def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
             day: date, who: str, shift_instance_id: int | None = None) -> dict:
     """Record what a machine is, and say plainly what changed."""
@@ -184,8 +188,25 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
          ORDER BY started_at DESC LIMIT 1
     """), {"a": asset_id}).mappings().first()
 
-    name = db.execute(text("SELECT fleet_code FROM asset WHERE asset_id = :a"),
-                      {"a": asset_id}).scalar() or f"machine {asset_id}"
+    machine = db.execute(text("""
+        SELECT fleet_code, status FROM asset WHERE asset_id = :a
+    """), {"a": asset_id}).mappings().first()
+    if not machine:
+        raise LookupError(f"No machine {asset_id} in the register.")
+    name = machine["fleet_code"] or f"machine {asset_id}"
+
+    # THE SHEET ONLY SHOWS MACHINES IN SERVICE, so recording against one that
+    # is not would save something nobody can ever see again. That happened
+    # while building this: BD-65-1 was declared a long breakdown, saved
+    # cleanly, and was simply absent from the sheet afterwards -- because the
+    # register has it SCRAPPED, while the mine's own paper still lists it as a
+    # machine with a transmission failure. The disagreement is worth knowing
+    # about; silently swallowing the declaration is not.
+    if machine["status"] not in IN_SERVICE:
+        raise NotInService(
+            f"{name} is {str(machine['status']).lower().replace('_', ' ')} in "
+            f"the register, so it is not on this sheet. If it is still a "
+            f"machine the mine runs, change its status in the register first.")
 
     if declaration == READY:
         if not was:
