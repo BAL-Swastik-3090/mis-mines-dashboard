@@ -115,7 +115,11 @@ export default function PreDeploymentPanel() {
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
+  // The message AND whether it carried a clash with another record. A line
+  // saying the handover still holds the machine over a critical brake defect
+  // is not good news, and rendering it in the same green as "saved" is how a
+  // warning gets read as a tick.
+  const [said, setSaid] = useState<{ text: string; clash: boolean } | null>(null);
   const [find, setFind] = useState("");
   const [only, setOnly] = useState<"all" | "down" | "todo" | "clash">("all");
   const [saving, setSaving] = useState<number | null>(null);
@@ -158,7 +162,9 @@ export default function PreDeploymentPanel() {
       const r = await api.post("/minehub/predeployment/declare", {
         asset_id: m.asset_id, declaration: said, reason, day,
       });
-      setSaid(r.data?.message ?? null);
+      setSaid(r.data?.message
+        ? { text: r.data.message, clash: Boolean(r.data.clash) }
+        : null);
       await load();
     } catch (e) {
       const detail = (e as { response?: { data?: { detail?: string } } })
@@ -237,7 +243,9 @@ export default function PreDeploymentPanel() {
         </div>
       </Card>
 
-      {said && <Alert tone="success">{said}</Alert>}
+      {said && (
+        <Alert tone={said.clash ? "warning" : "success"}>{said.text}</Alert>
+      )}
       {error && <Alert tone="error">{error}</Alert>}
 
       {/* ── narrow it down ──────────────────────────────────────────────── */}
