@@ -2,29 +2,34 @@
 /**
  * Equipment 360 — everything known about a machine, on one screen.
  *
- * Called MineHub Platform until the name stopped describing it. The screen
- * is the equipment register and what hangs off it — notes, alerts, activity
- * and the modules that read it — and "the platform" named the software
- * rather than the thing the software is about.
+ * Called MineHub Platform until the name stopped describing it: "the
+ * platform" named the software rather than the thing the software is about.
+ * The screen is the equipment register and what hangs off it — notes, alerts
+ * and activity.
  *
- * Where the mine's own work lives: registering equipment, and the operational
- * modules built on top of it. Access administration is a separate screen —
- * that is an IT concern answered rarely, this is daily work.
+ * It also carried a Modules tab listing which phases of the build were live
+ * and which were planned. That was a roadmap, and a roadmap is something a
+ * team tells itself; it was removed in December 2026 because it answered
+ * nobody's question about a machine, and because a tab reading "planned"
+ * beside four others that work makes the whole screen feel unfinished.
+ *
+ * Access administration is a separate screen — that is an IT concern answered
+ * rarely, this is daily work.
  *
  * The primary action lives in the page header, not buried in a card, because on
  * the Equipment Registry the whole point of the screen is to add machines.
  */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Boxes, Cpu, Activity, LayoutGrid, Plus, AlertTriangle, MessageSquare } from "lucide-react";
+import { Boxes, Cpu, Activity, Plus, AlertTriangle, MessageSquare } from "lucide-react";
 import { useAuth } from "@/contexts/useAuth";
 import EquipmentPanel from "@/components/minehub/EquipmentPanel";
 import ActivityPanel from "@/components/minehub/ActivityPanel";
 import AlertsPanel from "@/components/minehub/AlertsPanel";
-import { Button, Card, CardHeader, Chip, PageHeader, Tabs, type Tone } from "@/components/minehub/ui";
+import { Button, Card, PageHeader, Tabs, type Tone } from "@/components/minehub/ui";
 import api from "@/lib/api";
 import NotesFeed from "@/components/comments/NotesFeed";
 
-type TabId = "equipment" | "notes" | "alerts" | "activity" | "modules";
+type TabId = "equipment" | "notes" | "alerts" | "activity";
 
 const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hint: string }[] = [
   { id: "equipment", label: "Equipment Registry", icon: Cpu, tone: "sky",
@@ -35,24 +40,8 @@ const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hin
     hint: "Documents expiring and services falling due" },
   { id: "activity", label: "Activity", icon: Activity, tone: "violet",
     hint: "Everything recorded on the platform, as it happens" },
-  { id: "modules", label: "Modules", icon: LayoutGrid, tone: "teal",
-    hint: "What is built, and what comes next" },
 ];
 
-const ROADMAP: { phase: string; status: "live" | "next" | "planned"; items: string[] }[] = [
-  { phase: "Registry", status: "live",
-    items: ["Equipment register", "System identity mapping", "Compliance & maintenance", "Activity log"] },
-  { phase: "People", status: "live",
-    items: ["Operator register", "Competency and machine understanding", "Licence and medical expiry"] },
-  { phase: "Deployment", status: "planned",
-    items: ["One handover replacing nine forms", "Shift deployment plan", "Attendance link"] },
-  { phase: "Operations", status: "planned",
-    items: ["Production from the weighbridge", "Utilisation and OEE", "Fuel reconciliation"] },
-  { phase: "Planning", status: "planned",
-    items: ["Work orders", "Plan versus actual", "Capacity gap and loss attribution"] },
-];
-
-const STATUS_TONE = { live: "emerald", next: "amber", planned: "slate" } as const;
 
 export default function MineHubSection() {
   const can = useAuth((s) => s.can);
@@ -82,7 +71,6 @@ export default function MineHubSection() {
     notes: true,
     alerts: mayBrowse,        // the alerts are document expiry on machines
     activity: mayBrowse,
-    modules: true,
   };
   const openTabs = useMemo(
     () => TABS.filter((t) => TAB_PERMISSION[t.id]),
@@ -169,23 +157,6 @@ export default function MineHubSection() {
       {tab === "notes" && <NotesFeed />}
       {mayBrowse && tab === "alerts" && <AlertsPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "activity" && <ActivityPanel />}
-      {tab === "modules" && (
-        <Card tone="teal">
-          <CardHeader title="Platform modules" icon={LayoutGrid} tone="teal"
-            subtitle="Where the build actually stands. Each phase is usable on its own — nothing here exists only to enable the next." />
-          <div className="divide-y divide-border-light">
-            {ROADMAP.map((r) => (
-              <div key={r.phase} className="flex flex-wrap items-center gap-4 px-5 py-4">
-                <Chip tone={STATUS_TONE[r.status]}>{r.status}</Chip>
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold text-[13.5px] text-navy">{r.phase}</div>
-                  <div className="text-[12px] text-txt-muted mt-0.5">{r.items.join(" · ")}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
     </div>
   );
 }
