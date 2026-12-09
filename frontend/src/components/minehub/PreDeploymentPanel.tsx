@@ -109,7 +109,7 @@ export default function PreDeploymentPanel() {
   const load = useCallback(async () => {
     setBusy(true); setError(null);
     try {
-      const r = await api.get("/api/minehub/predeployment",
+      const r = await api.get("/minehub/predeployment",
                               { params: { day, shift } });
       setSheet(r.data);
     } catch {
@@ -140,7 +140,7 @@ export default function PreDeploymentPanel() {
   async function declare(m: Machine, said: Declaration, reason: string) {
     setSaving(m.asset_id); setError(null);
     try {
-      const r = await api.post("/api/minehub/predeployment/declare", {
+      const r = await api.post("/minehub/predeployment/declare", {
         asset_id: m.asset_id, declaration: said, reason, day,
       });
       setSaid(r.data?.message ?? null);
@@ -166,38 +166,46 @@ export default function PreDeploymentPanel() {
           subtitle="What each machine is, before the shift starts. Type what changed — the rest carries forward."
           icon={CalendarDays}
           tone="gold"
-          actions={
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="date"
-                value={day}
-                onChange={(e) => setDay(e.target.value)}
-                className={inputClass + " w-auto"}
-                aria-label="Which day"
-              />
-              <div className="flex gap-1">
-                {SHIFTS.map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => setShift(s)}
-                    className={filterSelectClass(shift === s, true)}
-                  >
-                    {s === "GENERAL" ? "Gen" : s}
-                  </button>
-                ))}
-              </div>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  const q = new URLSearchParams({ day, shift }).toString();
-                  window.open(`/api/minehub/predeployment/export?${q}`, "_blank");
-                }}
-              >
-                <Download className="w-3.5 h-3.5" /> Excel
-              </Button>
-            </div>
-          }
         />
+
+        {/* Which day, which shift.
+            These live on their own row rather than in the header's actions
+            slot: a date field, four shift buttons and an export are a toolbar,
+            and squeezed in beside a title they ran off the left edge of the
+            card the first time this was opened in a narrow pane. */}
+        <div className="px-5 py-3 border-b border-border-light
+                        flex flex-wrap items-center gap-2">
+          <input
+            type="date"
+            value={day}
+            onChange={(e) => setDay(e.target.value)}
+            className={inputClass + " !w-[10.5rem] flex-none"}
+            aria-label="Which day"
+          />
+          <div className="flex flex-wrap gap-1">
+            {SHIFTS.map((s) => (
+              <button
+                key={s}
+                onClick={() => setShift(s)}
+                className={filterSelectClass(shift === s, true)}
+                aria-pressed={shift === s}
+              >
+                {s === "GENERAL" ? "Gen" : s}
+              </button>
+            ))}
+          </div>
+          <div className="ml-auto">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                const q = new URLSearchParams({ day, shift }).toString();
+                window.open(`/api/minehub/predeployment/export?${q}`, "_blank");
+              }}
+            >
+              <Download className="w-3.5 h-3.5" /> Excel
+            </Button>
+          </div>
+        </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 p-4 pt-0">
           {(sheet?.summary ?? []).map((b) => (
@@ -366,11 +374,14 @@ function Row({ m, onDeclare, saving, mayDeclare }: {
           )}
         </Td>
         <Td className="text-right tabular-nums">
-          {m.down_days ? (
-            <span className={m.down_days >= 14 ? "text-danger font-medium" : ""}>
-              {m.down_days}d
-            </span>
-          ) : "—"}
+          {m.declaration === "READY" ? "—"
+            : m.down_days === null ? "—"
+            : m.down_days === 0 ? <span className="text-txt-muted">today</span>
+            : (
+              <span className={m.down_days >= 14 ? "text-danger font-medium" : ""}>
+                {m.down_days}d
+              </span>
+            )}
         </Td>
       </tr>
 
