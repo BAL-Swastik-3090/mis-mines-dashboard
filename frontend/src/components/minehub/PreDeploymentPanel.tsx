@@ -27,8 +27,8 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle, CalendarDays, CheckCircle2, Download, Info, Loader2, Search,
-  Truck, Wrench, X,
+  AlertTriangle, CalendarDays, CheckCircle2, Download, Info, Layers, Loader2,
+  Search, Truck, Wrench, X,
 } from "lucide-react";
 
 import api from "@/lib/api";
@@ -90,9 +90,19 @@ interface Box {
   total: number; running: number; down: number; long_down: number;
 }
 
+interface ClassBox {
+  name: string; is_tipper: boolean;
+  total: number; running: number; down: number; long_down: number;
+  hired: number;
+}
+
 interface Sheet {
   day: string; shift: string | null;
   machines: Machine[]; summary: Box[];
+  // Counted by equipment class, worst-affected first. Not derived in the
+  // browser: the figures have to agree with the export and the summary, and
+  // three places counting the same machines is three places to disagree.
+  classes: ClassBox[];
   disagreements: number;
 }
 
@@ -112,7 +122,11 @@ export default function PreDeploymentPanel() {
   const mayDeclare = can("platform.registry.manage");
 
   const [day, setDay] = useState(today());
-  const [shift, setShift] = useState("A");
+  // EMPTY MEANS "WHICHEVER IS ON NOW". The sheet used to open on A whatever
+  // the hour, so at half past ten at night a supervisor on C was filling in
+  // A's sheet unless he spotted it. The browser does not work the shift out —
+  // the mine's shift_calendar does, and the first response says which it was.
+  const [shift, setShift] = useState("");
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +137,9 @@ export default function PreDeploymentPanel() {
   const [said, setSaid] = useState<{ text: string; clash: boolean } | null>(null);
   const [find, setFind] = useState("");
   const [only, setOnly] = useState<"all" | "down" | "todo" | "clash">("all");
+  // One equipment class, or all of them. Set by clicking a class card, which
+  // is what makes those cards worth the space they take.
+  const [cls, setCls] = useState<string | null>(null);
   const [saving, setSaving] = useState<number | null>(null);
 
   // Which machine's history is open beside the sheet. The row opens it; the
@@ -142,6 +159,9 @@ export default function PreDeploymentPanel() {
       const r = await api.get("/minehub/predeployment",
                               { params: { day, shift } });
       setSheet(r.data);
+      // Only on the first load, when nothing was asked for. Afterwards the
+      // buttons are the user's choice and the server echoes it back.
+      if (!shift && r.data?.shift) setShift(r.data.shift);
     } catch {
       setError("The sheet could not be loaded. It may just need another go.");
     } finally {
@@ -159,11 +179,12 @@ export default function PreDeploymentPanel() {
       // confirmed it today. This is the list somebody actually works through.
       if (only === "todo" && !m.carried_over) return false;
       if (only === "clash" && !m.disagrees) return false;
+      if (cls && (m.type_name || "Unclassified") !== cls) return false;
       if (!q) return true;
       return [m.fleet_code, m.asset_ref, m.type_name, m.reason]
         .some((v) => (v ?? "").toLowerCase().includes(q));
     });
-  }, [sheet, find, only, ]);
+  }, [sheet, find, only, cls]);
 
   const tippers = machines.filter((m) => m.is_tipper);
   const rest = machines.filter((m) => !m.is_tipper);
@@ -238,73 +259,123 @@ export default function PreDeploymentPanel() {
     }
   }
 
-  const down = (sheet?.machines ?? []).filter((m) => m.declaration !== "READY");
-  const todo = (sheet?.machines ?? []).filter((m) => m.carried_over);
+  // THE FILTER COUNTS HAVE TO AGREE WITH WHAT PRESSING THE FILTER SHOWS. The
+  // class cards and these buttons narrow different things, so counting the
+  // whole sheet here meant selecting Dozer and still reading "Everything · 78"
+  // above three rows.
+  const inClass = useMemo(
+    () => (sheet?.machines ?? []).filter(
+      (m) => !cls || (m.type_name || "Unclassified") === cls),
+    [sheet, cls]);
+
+  // Is anything at all narrowing the list right now?
+  const narrowed = Boolean(cls) || only !== "all" || find.trim() !== "";
+
+  const down = inClass.filter((m) => m.declaration !== "READY");
+  const todo = inClass.filter((m) => m.carried_over);
+  const clashes = inClass.filter((m) => m.disagrees);
 
   return (
     <div className="space-y-4">
       {/* ── which day, which shift ─────────────────────────────────────── */}
       <Card>
+        {/* THE TOOLBAR SITS ON THE TITLE ROW, AND THE EXPLANATION BEHIND THE
+            ICON. These were two stacked rows plus three lines of subtitle —
+            about a hundred and forty pixels spent, every time anybody opened
+            the screen, on a sentence worth reading once. Tucked on the icon
+            the sentence is still a hover away, and the summary starts where
+            the subtitle used to end.
+
+            The toolbar went on its own row originally because it ran off the
+            edge of a narrow pane. CardHeader's action slot wraps now, so it
+            drops to a second line there instead of disappearing. */}
         <CardHeader
           title="Pre-deployment status"
           subtitle="What each machine is, before the shift starts. Click the name for its history, the status to change it — what nobody changes carries forward."
+          subtitleOnIcon
           icon={CalendarDays}
           tone="gold"
+          actions={
+            <>
+              <input
+                type="date"
+                value={day}
+                onChange={(e) => setDay(e.target.value)}
+                className={inputClass + " !w-[10.5rem] flex-none"}
+                aria-label="Which day"
+              />
+              <div className="flex flex-wrap gap-1">
+                {SHIFTS.map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => setShift(s)}
+                    className={filterSelectClass(shift === s, true)}
+                    aria-pressed={shift === s}
+                    title={s === "GENERAL" ? "General shift" : `${s} shift`}
+                  >
+                    {s === "GENERAL" ? "Gen" : s}
+                  </button>
+                ))}
+              </div>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  const q = new URLSearchParams({ day, shift }).toString();
+                  window.open(`/api/minehub/predeployment/export?${q}`, "_blank");
+                }}
+              >
+                <Download className="w-3.5 h-3.5" /> Excel
+              </Button>
+            </>
+          }
         />
 
-        {/* Which day, which shift.
-            These live on their own row rather than in the header's actions
-            slot: a date field, four shift buttons and an export are a toolbar,
-            and squeezed in beside a title they ran off the left edge of the
-            card the first time this was opened in a narrow pane. */}
-        <div className="px-5 py-3 border-b border-border-light
-                        flex flex-wrap items-center gap-2">
-          <input
-            type="date"
-            value={day}
-            onChange={(e) => setDay(e.target.value)}
-            className={inputClass + " !w-[10.5rem] flex-none"}
-            aria-label="Which day"
-          />
-          <div className="flex flex-wrap gap-1">
-            {SHIFTS.map((s) => (
-              <button
-                key={s}
-                onClick={() => setShift(s)}
-                className={filterSelectClass(shift === s, true)}
-                aria-pressed={shift === s}
-              >
-                {s === "GENERAL" ? "Gen" : s}
-              </button>
-            ))}
-          </div>
-          <div className="ml-auto">
-            <Button
-              variant="secondary"
-              onClick={() => {
-                const q = new URLSearchParams({ day, shift }).toString();
-                window.open(`/api/minehub/predeployment/export?${q}`, "_blank");
-              }}
-            >
-              <Download className="w-3.5 h-3.5" /> Excel
-            </Button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 p-4 pt-0">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 p-4">
           {(sheet?.summary ?? []).map((b) => (
             <Tile
               key={`${b.owner}-${b.kind}`}
               label={`${b.owner} ${b.kind}`}
               value={`${b.running} / ${b.total}`}
+              // SAY IT THE WAY THE ROWS SAY IT. This read "11 down, 1 long",
+              // and "long" is a word that appears nowhere else on the screen
+              // — the status on every row is "Long B/D". A count nobody can
+              // name is a count nobody trusts.
               hint={b.down
-                ? `${b.down} down${b.long_down ? `, ${b.long_down} long` : ""}`
+                ? `${b.down} down${b.long_down ? `, ${b.long_down} long B/D` : ""}`
                 : "all working"}
               tone={b.long_down ? "rose" : b.down ? "gold" : "emerald"}
             />
           ))}
         </div>
       </Card>
+
+      {/* ── by what the machines ARE ────────────────────────────────────── */}
+      {(sheet?.classes?.length ?? 0) > 0 && (
+        <Card>
+          <CardHeader
+            title="By class"
+            subtitle="The same machines counted by what they are. One dozer down out of three is not one tipper down out of forty — the owned/hired boxes above cannot show that. Click a class to see only those."
+            subtitleOnIcon
+            icon={Layers}
+            tone="indigo"
+            actions={cls ? (
+              <Button variant="secondary" onClick={() => setCls(null)}>
+                <X className="w-3.5 h-3.5" /> All classes
+              </Button>
+            ) : undefined}
+          />
+          <div className="flex flex-wrap gap-2 p-4">
+            {(sheet?.classes ?? []).map((c) => (
+              <ClassCard
+                key={c.name}
+                box={c}
+                on={cls === c.name}
+                onClick={() => setCls(cls === c.name ? null : c.name)}
+              />
+            ))}
+          </div>
+        </Card>
+      )}
 
       {said && (
         <Alert tone={said.clash ? "warning" : "success"}>{said.text}</Alert>
@@ -323,7 +394,7 @@ export default function PreDeploymentPanel() {
           />
         </div>
         <button onClick={() => setOnly("all")} className={filterSelectClass(only === "all")}>
-          Everything · {sheet?.machines.length ?? 0}
+          Everything · {inClass.length}
         </button>
         <button onClick={() => setOnly("down")} className={filterSelectClass(only === "down")}>
           Not working · {down.length}
@@ -338,7 +409,7 @@ export default function PreDeploymentPanel() {
           className={filterSelectClass(only === "clash")}
           title="Machines this sheet and the handover describe differently"
         >
-          Differs from handover · {sheet?.disagreements ?? 0}
+          Differs from handover · {clashes.length}
         </button>
       </div>
 
@@ -360,6 +431,13 @@ export default function PreDeploymentPanel() {
 
       {sheet && (
         <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
+          {/* AN EMPTY GROUP IS ONLY WORTH SHOWING WHEN NOTHING IS NARROWING.
+              Pick the Dozer card and a class that cannot contain a tipper has
+              still reserved half the width for "Tippers · 0 — Nothing here",
+              which is not an answer to anything. With no filter on, an empty
+              side means the estate really has none, and that is worth saying
+              once. */}
+          {(tippers.length > 0 || !narrowed) && (
           <Group
             title="Tippers"
             icon={Truck}
@@ -372,6 +450,8 @@ export default function PreDeploymentPanel() {
             onPick={toggle}
             onPickMany={toggleMany}
           />
+          )}
+          {(rest.length > 0 || !narrowed) && (
           <Group
             title="Machines"
             icon={Wrench}
@@ -384,6 +464,7 @@ export default function PreDeploymentPanel() {
             onPick={toggle}
             onPickMany={toggleMany}
           />
+          )}
         </div>
       )}
 
@@ -399,6 +480,50 @@ export default function PreDeploymentPanel() {
 
       <MachineDrawer assetId={looking} onClose={() => setLooking(null)} />
     </div>
+  );
+}
+
+/* ── one class, as a card you can press ───────────────────────────────────── */
+
+function ClassCard({ box, on, onClick }: {
+  box: ClassBox; on: boolean; onClick: () => void;
+}) {
+  // Colour says only one thing: is anything in this class not working. A
+  // class with a long breakdown in it is a different problem from one with a
+  // machine in for a service, so those two do not share a colour.
+  const tone: Tone = box.long_down ? "rose" : box.down ? "gold" : "emerald";
+  const t = {
+    rose:    "border-rose-ring bg-rose-bg text-rose",
+    gold:    "border-gold/25 bg-gold/10 text-gold-dark",
+    emerald: "border-emerald-ring bg-emerald-bg text-emerald",
+  }[tone as "rose" | "gold" | "emerald"];
+
+  return (
+    <button
+      onClick={onClick}
+      aria-pressed={on}
+      title={box.hired ? `${box.hired} of them hired` : undefined}
+      className={`text-left rounded-xl border px-3 py-2 min-w-[8.5rem]
+                  transition-all hover:shadow-sm
+                  ${on ? "ring-2 ring-gold ring-offset-1" : ""} ${t}`}
+    >
+      <div className="flex items-baseline gap-1.5">
+        <span className="text-[17px] font-semibold tabular-nums leading-none">
+          {box.running}
+        </span>
+        <span className="text-[11px] opacity-70 tabular-nums">
+          / {box.total}
+        </span>
+      </div>
+      <div className="text-[11.5px] font-medium text-txt-primary mt-1 truncate">
+        {box.name}
+      </div>
+      <div className="text-[10px] opacity-80">
+        {box.down
+          ? `${box.down} down${box.long_down ? ` · ${box.long_down} long B/D` : ""}`
+          : "all working"}
+      </div>
+    </button>
   );
 }
 

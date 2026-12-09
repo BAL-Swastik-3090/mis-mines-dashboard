@@ -44,7 +44,7 @@ merely still typed.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -116,6 +116,52 @@ TIPPER_CATEGORY = "HAULAGE"
 # cannibalised or in long-term maintenance -- a sheet listing them would ask
 # the mine to declare a status for a machine that was sold.
 IN_SERVICE = ("ACTIVE", "MAINTENANCE")
+
+
+# The day-staff shift. It overlaps the operating shifts rather than tiling the
+# clock with them -- 09:00 to 17:30 sits inside both A and B -- so when the
+# question is "which shift takes the machines now", it is not the answer.
+# Named here rather than guessed at, the same way HAULAGE is.
+OFFICE_SHIFT = "GENERAL"
+
+
+def shift_now(db: Session) -> str | None:
+    """The shift that is running at this moment, by the mine's own calendar.
+
+    WHY THE SERVER DECIDES. The sheet opened on A every morning and on A every
+    evening too, so at 22:30 a supervisor on C was filling in A's sheet unless
+    he noticed. The obvious fix -- hard-code 06/14/22 in the browser -- puts a
+    second copy of the shift times somewhere nobody will think to change when
+    admin moves them, and shift_calendar exists precisely so they can be moved.
+
+    Read from the calendar, so changing a shift's hours changes this with it.
+    """
+    rows = db.execute(text("""
+        SELECT code, start_time, end_time, crosses_midnight
+          FROM shift_calendar
+         WHERE valid_to IS NULL OR valid_to >= CURRENT_DATE
+         ORDER BY start_time
+    """)).mappings().all()
+    if not rows:
+        return None
+
+    now = datetime.now().time()
+    running = []
+    for r in rows:
+        start, end = r["start_time"], r["end_time"]
+        # A shift over midnight is two windows in one row: tonight's tail and
+        # this morning's head. Comparing start <= now < end would make C shift
+        # the only one that is never on.
+        inside = (start <= now or now < end) if r["crosses_midnight"]             else (start <= now < end)
+        if inside:
+            running.append(r["code"])
+
+    if not running:
+        return None
+    for code in running:
+        if code != OFFICE_SHIFT:
+            return code
+    return running[0]
 
 
 def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
@@ -231,13 +277,54 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
 
     return {
         "day": day.isoformat(),
-        "shift": shift_code,
+        # ASKED FOR NOTHING IN PARTICULAR MEANS "THE SHIFT ON NOW". The screen
+        # sends no shift on its first load and takes back whichever one the
+        # calendar says is running, so the sheet opens on C at half past ten
+        # at night instead of on A, as it did.
+        "shift": shift_code or shift_now(db),
         "machines": machines,
         "summary": _summary(machines),
+        # The same machines counted by what they ARE rather than by who owns
+        # them: 28 of 30 tippers, 8 of 9 excavators. The owned/hired split
+        # answers a commercial question; this one answers the morning's.
+        "classes": _by_class(machines),
         # The number worth a look every morning: how many machines the sheet
         # and the handover describe differently.
         "disagreements": sum(1 for m in machines if m["disagrees"]),
     }
+
+
+def _by_class(machines: list[dict]) -> list[dict]:
+    """One card per equipment class, worst-affected first.
+
+    "Tippers and machines" is the shape of the mine's paper and the shape of
+    the two tables, and it is the right shape for filling the sheet in. It is
+    the wrong shape for reading it: thirty-four "machines" covering excavators,
+    dozers, drills, graders and a water tanker tells a planner nothing, and one
+    excavator down out of nine matters more than one tipper down out of forty.
+
+    Ordered by what is broken rather than alphabetically, because a class with
+    nothing wrong with it is the one nobody needs to look at.
+    """
+    seen: dict[str, dict] = {}
+    for m in machines:
+        name = m["type_name"] or "Unclassified"
+        box = seen.setdefault(name, {
+            "name": name, "is_tipper": m["is_tipper"],
+            "total": 0, "running": 0, "down": 0, "long_down": 0, "hired": 0,
+        })
+        box["total"] += 1
+        box["hired"] += 1 if m["hired"] else 0
+        if m["declaration"] in (RUNNING_BD, LONG_BD, MAINTENANCE):
+            box["down"] += 1
+            if m["declaration"] == LONG_BD:
+                box["long_down"] += 1
+        else:
+            box["running"] += 1
+
+    return sorted(seen.values(),
+                  key=lambda b: (-b["long_down"], -b["down"], -b["total"],
+                                 b["name"]))
 
 
 def _summary(machines: list[dict]) -> list[dict]:
