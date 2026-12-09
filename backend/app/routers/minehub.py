@@ -1327,6 +1327,168 @@ def remove_identity(asset_identity_id: int, request: Request,
     return {"ok": True}
 
 
+# ------------------------------------------------- acting from the alert row
+#: What the alert row offers. Each one is a thing somebody actually does
+#: about an expiring paper, named the way they would say it.
+COMPLIANCE_ACTIONS = (
+    "RENEWAL_APPLIED",    # sent off to the authority
+    "RENEWAL_PAID",       # money has gone out
+    "RENEWAL_RECEIVED",   # the paper is back, not yet filed
+    "RENEWAL_DROPPED",    # it was not actually in hand after all
+    "NOT_APPLICABLE",     # this machine does not carry this document
+    "REINSTATE",          # it does after all -- undo the above
+    "ASSIGN",             # somebody owns chasing it
+    "UNASSIGN",
+)
+
+#: The stage each renewal action moves the case to. RENEWAL_DROPPED clears it.
+_RENEWAL_STAGE = {
+    "RENEWAL_APPLIED": "APPLIED",
+    "RENEWAL_PAID": "PAID",
+    "RENEWAL_RECEIVED": "RECEIVED",
+    "RENEWAL_DROPPED": None,
+}
+
+
+@router.post("/compliance/{asset_compliance_id}/action")
+def compliance_action(asset_compliance_id: int, request: Request,
+                      body: dict = Body(...),
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """Do something about an alert without leaving the list.
+
+    Everything here was already possible by opening the machine, finding the
+    document among its others and editing a field. Nobody did, because the
+    alert list is where you find out and the register is where you act, and
+    the trip between them is long enough that a 30-second job becomes a
+    tomorrow job.
+
+    FILING A RENEWAL IS NOT HERE. That needs the new number and the new
+    dates, which is the document form's job -- and it supersedes this row
+    rather than editing it, so it would be the one action on this endpoint
+    that destroys the thing the others describe. What is here is the middle
+    of a renewal, which had nowhere to live at all.
+
+    Every change is written to asset_compliance_revision alongside the ones
+    the form makes. That is the whole reason these are columns rather than a
+    case table of their own: the audit trail already existed.
+    """
+    action = (body.get("action") or "").strip().upper()
+    if action not in COMPLIANCE_ACTIONS:
+        raise HTTPException(400, f"Unknown action. Expected one of {COMPLIANCE_ACTIONS}.")
+
+    row = db.execute(text("""
+        SELECT c.*, a.fleet_code
+          FROM asset_compliance c JOIN asset a ON a.asset_id = c.asset_id
+         WHERE c.asset_compliance_id = :id
+    """), {"id": asset_compliance_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such document.")
+    if row["superseded_at"] is not None:
+        raise HTTPException(409,
+            "That document has already been renewed; act on the current one.")
+
+    note = (body.get("note") or "").strip() or None
+    sets: dict[str, object] = {}
+
+    if action in _RENEWAL_STAGE:
+        if row["status"] != "ACTIVE":
+            raise HTTPException(409,
+                "This document is marked not applicable. Reinstate it before "
+                "recording a renewal against it.")
+        stage = _RENEWAL_STAGE[action]
+        sets["renewal_stage"] = stage
+        if stage is None:
+            sets["renewal_started_on"] = None
+            sets["renewal_ref"] = None
+        else:
+            # The clock starts when the renewal was first applied for, not
+            # each time it moves on. Overwriting it at PAID would make every
+            # case look a day old however long it has really been sitting.
+            if row["renewal_started_on"] is None:
+                sets["renewal_started_on"] = date.today()
+            ref = (body.get("renewal_ref") or "").strip()
+            if ref:
+                sets["renewal_ref"] = ref
+
+    elif action == "NOT_APPLICABLE":
+        reason = (body.get("reason") or "").strip()
+        if not reason:
+            raise HTTPException(400,
+                "Say why this machine does not need this document. A row that "
+                "leaves the list without a reason is one somebody has to "
+                "rediscover.")
+        sets["status"] = "NOT_APPLICABLE"
+        sets["excused_reason"] = reason
+        # A paper you do not need is not a paper you are chasing.
+        sets["renewal_stage"] = None
+        sets["renewal_started_on"] = None
+        sets["renewal_ref"] = None
+
+    elif action == "REINSTATE":
+        if row["status"] == "ACTIVE":
+            raise HTTPException(409, "That document is already on the list.")
+        sets["status"] = "ACTIVE"
+        sets["excused_reason"] = None
+
+    elif action == "ASSIGN":
+        who = (str(body.get("assigned_to") or "")).strip()
+        if not who:
+            raise HTTPException(400, "Who is it assigned to?")
+        sets["assigned_to"] = who
+
+    elif action == "UNASSIGN":
+        sets["assigned_to"] = None
+
+    # Nothing to do is not an error, and saying so beats writing an audit row
+    # that records no change.
+    diff = {k: {"from": _jsonable(row.get(k)), "to": _jsonable(v)}
+            for k, v in sets.items() if not _same(row.get(k), v)}
+    if not diff:
+        return {"ok": True, "changed": False, "message": "Already that way."}
+
+    assignments = ", ".join(f"{k} = :{k}" for k in sets)
+    db.execute(text(
+        f"UPDATE asset_compliance SET {assignments}, updated_at = now() "
+        f"WHERE asset_compliance_id = :id"), {**sets, "id": asset_compliance_id})
+
+    db.execute(text("""
+        INSERT INTO asset_compliance_revision
+            (asset_compliance_id, asset_id, changes, reason, changed_by)
+        VALUES (:c, :a, CAST(:ch AS jsonb), :why, :by)
+    """), {"c": asset_compliance_id, "a": row["asset_id"],
+           "ch": json.dumps(diff, default=_jsonable),
+           "why": note or action.replace("_", " ").lower(),
+           "by": _actor(request)})
+
+    _activity(db, request, f"COMPLIANCE_{action}", asset_id=row["asset_id"],
+              payload={"document_type": row["document_type"],
+                       "fleet_code": row["fleet_code"],
+                       "asset_compliance_id": asset_compliance_id,
+                       "note": note})
+    db.commit()
+    return {"ok": True, "changed": True,
+            "message": _action_message(action, row["fleet_code"], row["document_type"])}
+
+
+def _action_message(action: str, fleet_code: str, document_type: str) -> str:
+    """What to tell somebody who just pressed the button.
+
+    Named for what happened to the machine, not to the row -- "MAN-11 PUC"
+    is what they were looking at; asset_compliance_id is not.
+    """
+    what = f"{fleet_code} {document_type.replace('_', ' ').title()}"
+    return {
+        "RENEWAL_APPLIED": f"{what}: renewal applied.",
+        "RENEWAL_PAID": f"{what}: payment recorded.",
+        "RENEWAL_RECEIVED": f"{what}: paper received. File it to close the renewal.",
+        "RENEWAL_DROPPED": f"{what}: renewal cleared.",
+        "NOT_APPLICABLE": f"{what} is no longer on the list.",
+        "REINSTATE": f"{what} is back on the list.",
+        "ASSIGN": f"{what} assigned.",
+        "UNASSIGN": f"{what} unassigned.",
+    }.get(action, "Done.")
+
+
 # ------------------------------------------------------- unmapped telematics
 def _link_candidates(db: Session) -> list[Candidate]:
     """Machines a telematics name could still be pointed at.

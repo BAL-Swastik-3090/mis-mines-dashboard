@@ -37,6 +37,7 @@ import {
   FileQuestion, Loader2, Search, ShieldAlert, Wrench,
 } from "lucide-react";
 import api from "@/lib/api";
+import { useAuth } from "@/contexts/useAuth";
 import { Alert, Card, CardHeader, Chip, Td, Th, type Tone } from "./ui";
 
 interface AlertRow {
@@ -49,7 +50,27 @@ interface AlertRow {
   origin: "BACKLOG" | "CURRENT";
   blocks_operation: boolean;
   document_no: string | null;
+  asset_compliance_id: number | null;
+  /** Added by migration 153. Null stage means nothing is in hand. */
+  renewal_stage: "APPLIED" | "PAID" | "RECEIVED" | null;
+  renewal_started_on: string | null;
+  assigned_to: string | null;
 }
+
+/** What pressing the one obvious button does next.
+
+    A renewal only ever moves forward, so the row needs one button and not a
+    menu of four. The menu is for the things that are not the happy path. */
+const NEXT_STEP: Record<string, { action: string; label: string } | null> = {
+  "": { action: "RENEWAL_APPLIED", label: "Mark applied" },
+  APPLIED: { action: "RENEWAL_PAID", label: "Mark paid" },
+  PAID: { action: "RENEWAL_RECEIVED", label: "Mark received" },
+  RECEIVED: null,
+};
+
+const STAGE_SAID: Record<string, string> = {
+  APPLIED: "applied", PAID: "paid", RECEIVED: "received",
+};
 
 interface GapRow {
   asset_id: number; fleet_code: string; nickname: string | null;
@@ -123,6 +144,30 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<Set<number>>(new Set());
 
+  /** Whichever document is being acted on, so two clicks cannot race. */
+  const [busy, setBusy] = useState<number | null>(null);
+  //: Assigning to yourself is the common case by a long way, so it is a
+  //: button rather than a picker. Anyone else is assigned from the machine.
+  const me = useAuth((st) => st.user?.emp_id) ?? "";
+  const [said, setSaid] = useState<string | null>(null);
+
+  const act = useCallback(async (
+    complianceId: number, action: string, extra: Record<string, unknown> = {},
+  ) => {
+    setBusy(complianceId);
+    try {
+      const { data } = await api.post(
+        `/minehub/compliance/${complianceId}/action`, { action, ...extra });
+      setSaid(data?.message ?? "Done.");
+      await load();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(d ?? "Could not record that.");
+    } finally { setBusy(null); }
+  // load is declared below; the dependency is filled in by the hook order.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const load = useCallback(async () => {
     setError(null);
     try {
@@ -145,9 +190,15 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
      A row belongs to exactly one, so the counts add up to the work and a
      reader never wonders whether they are looking at the same item twice. */
   const buckets = useMemo(() => {
-    const stopped = rows.filter((r) => r.blocks_operation && r.origin === "CURRENT");
-    const backlog = rows.filter((r) => r.origin === "BACKLOG");
-    const soon = rows.filter(
+    /* Something somebody is already chasing sinks within its bucket: there
+       is nothing to do about it but wait. It does not leave the list, because
+       a renewal that has sat at "applied" since August is its own problem,
+       and hiding it is how it stays sat there. */
+    const inHand = (r: AlertRow) => (r.renewal_stage ? 1 : 0);
+    const ordered = [...rows].sort((a, b) => inHand(a) - inHand(b));
+    const stopped = ordered.filter((r) => r.blocks_operation && r.origin === "CURRENT");
+    const backlog = ordered.filter((r) => r.origin === "BACKLOG");
+    const soon = ordered.filter(
       (r) => r.origin === "CURRENT" && !r.blocks_operation);
     return { stopped, backlog, soon, missing: overview?.gaps ?? [] };
   }, [rows, overview]);
@@ -213,6 +264,20 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
   return (
     <div className="space-y-4">
       {error && <Alert tone="error">{error}</Alert>}
+      {/* Say what happened in the machine's own words. The list redraws
+          underneath and a row can move bucket or leave entirely, so without
+          this the only feedback for pressing a button is the row vanishing. */}
+      {said && (
+        <Alert tone="success">
+          <span className="flex items-center justify-between gap-3">
+            {said}
+            <button type="button" onClick={() => setSaid(null)}
+              className="text-[11.5px] underline underline-offset-2 shrink-0">
+              dismiss
+            </button>
+          </span>
+        </Alert>
+      )}
 
       {/* ── The sentence ────────────────────────────────────────────────────
           Not three counts of documents. One count of machines, which is the
@@ -395,8 +460,20 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
                       </Td>
                     </tr>
 
-                    {/* The papers behind the count, only when asked for. */}
-                    {isOpen && n > 1 && (g.items as (AlertRow & GapRow)[]).map((it, i) => (
+                    {/* The papers behind the count, and what to do about them.
+
+                        This used to render only when a machine had more than
+                        one document, on the reasoning that a single paper is
+                        already named on the line above. That was true when
+                        the rows were read-only. Now that they can be acted
+                        on, it meant a tipper with exactly one expired PUC was
+                        the one machine you could not do anything about. */}
+                    {isOpen && (g.items as (AlertRow & GapRow)[]).map((it, i) => {
+                      const cid = it.asset_compliance_id ?? null;
+                      const stage = it.renewal_stage ?? "";
+                      const next = NEXT_STEP[stage];
+                      const working = cid !== null && busy === cid;
+                      return (
                       <tr key={`${head.asset_id}-${i}`} className="bg-bg-light/60">
                         <Td />
                         <Td className="text-[12px] text-txt-secondary pl-8">
@@ -406,6 +483,24 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
                               {it.document_no}
                             </span>
                           )}
+                          {/* Who has it, and since when. "applied" on its own
+                              invites nobody to ask why it has been applied
+                              since August. */}
+                          {it.renewal_stage && (
+                            <span className="ml-2 inline-flex items-center gap-1
+                                             text-[10.5px] text-sky-dark font-semibold">
+                              <Clock className="w-3 h-3" />
+                              renewal {STAGE_SAID[it.renewal_stage]}
+                              {it.renewal_started_on
+                                ? ` since ${it.renewal_started_on.slice(0, 10)}`
+                                : ""}
+                            </span>
+                          )}
+                          {it.assigned_to && (
+                            <span className="ml-2 text-[10.5px] text-txt-light">
+                              · {it.assigned_to}
+                            </span>
+                          )}
                         </Td>
                         <Td className="text-[11.5px] text-txt-light tabular-nums">
                           {it.due_on ?? "—"}
@@ -413,8 +508,68 @@ export default function AlertsPanel({ onChanged }: { onChanged?: () => void }) {
                         <Td className="text-right text-[11.5px] text-txt-muted">
                           {bucket === "missing" ? "never filed" : ago(it.days_left)}
                         </Td>
+                        <Td className="text-right whitespace-nowrap" colSpan={2}>
+                          {/* A gap row is a document that was never filed, so
+                              there is nothing yet to renew or excuse. */}
+                          {cid === null ? (
+                            <span className="text-[11px] text-txt-light">
+                              {bucket === "missing" ? "add it on the machine" : "—"}
+                            </span>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5">
+                              {next && (
+                                <button type="button" disabled={working}
+                                  onClick={() => void act(cid, next.action)}
+                                  className="px-2 py-1 rounded-md text-[11px] font-semibold
+                                             bg-navy text-white hover:bg-navy-dark
+                                             disabled:opacity-40 transition-colors">
+                                  {working ? "…" : next.label}
+                                </button>
+                              )}
+                              {/* Received and not yet filed is the end of what
+                                  this row can do: filing needs the new number
+                                  and dates, which is the machine's own form. */}
+                              {stage === "RECEIVED" && (
+                                <span className="text-[11px] text-emerald-dark font-semibold">
+                                  file it on the machine
+                                </span>
+                              )}
+                              {stage && (
+                                <button type="button" disabled={working}
+                                  onClick={() => void act(cid, "RENEWAL_DROPPED")}
+                                  className="text-[11px] text-txt-muted hover:text-navy
+                                             underline underline-offset-2 disabled:opacity-40">
+                                  clear
+                                </button>
+                              )}
+                              <button type="button" disabled={working}
+                                onClick={() => {
+                                  const why = window.prompt(
+                                    `Why does ${head.fleet_code} not need ` +
+                                    `${(LABEL[it.document_type ?? it.alert_type]
+                                        ?? it.alert_type).toLowerCase()}?`);
+                                  if (why && why.trim()) {
+                                    void act(cid, "NOT_APPLICABLE", { reason: why.trim() });
+                                  }
+                                }}
+                                className="text-[11px] text-txt-muted hover:text-navy
+                                           underline underline-offset-2 disabled:opacity-40">
+                                not applicable
+                              </button>
+                              {!it.assigned_to && (
+                                <button type="button" disabled={working}
+                                  onClick={() => void act(cid, "ASSIGN", { assigned_to: me })}
+                                  className="text-[11px] text-txt-muted hover:text-navy
+                                             underline underline-offset-2 disabled:opacity-40">
+                                  assign to me
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </Td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </React.Fragment>
                 );
               })}
