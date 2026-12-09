@@ -586,6 +586,253 @@ def compliance_overview(db: Session = Depends(get_minehub_db)) -> dict:
     }
 
 
+# ------------------------------------------------------------- the class sheet
+#: Document types that are initials, not words. Without this, every message
+#: about a PUC reads "a puc", which looks like the system does not know what
+#: it is talking about.
+_PAPER_INITIALS = frozenset({"PUC", "NOC"})
+
+
+def _paper_label(document_type: str) -> str:
+    return " ".join(w if w in _PAPER_INITIALS else w.lower()
+                    for w in document_type.split("_"))
+
+
+@router.get("/class-papers")
+def class_papers(db: Session = Depends(get_minehub_db)) -> dict:
+    """What each class of machine is expected to carry, and who decided.
+
+    THE SHEET EXISTS TO SETTLE WHAT A COUNT CANNOT.
+
+    Every cell here already has an answer. 151 derives one from what two
+    thirds of the class already hold, and that answer does real work: it is
+    why fourteen tippers with no PUC are on the gap list and why no excavator
+    is there for having no road tax.
+
+    But a count cannot tell eleven uninsured excavators from eleven
+    unrecorded policies — three in fourteen is below the threshold either
+    way. So every cell is shown next to its source: DECLARED where the mine
+    has said so, DERIVED where the number is still answering on its behalf.
+    Declaring a cell is how a question comes off the derivation for good.
+
+    THE GRID IS THE WHOLE CATALOGUE, not the five document types anybody
+    currently holds. A paper nobody has filed yet is exactly the one worth
+    declaring: declare it and every machine of that class shows as a gap the
+    same day, instead of the first one surfacing whenever somebody happens to
+    file one.
+
+    Classes with no machines are returned too, with machines = 0. A
+    declaration made before the first bus arrives is the one that is waiting
+    when it does.
+    """
+    classes = db.execute(text("""
+        SELECT t.asset_type_id, t.name, t.category,
+               count(a.asset_id) FILTER (WHERE NOT s.retired)      AS machines,
+               count(a.asset_id) FILTER (WHERE NOT s.retired
+                                           AND s.in_operation)     AS in_operation
+          FROM asset_type t
+          LEFT JOIN asset a ON a.asset_type_id = t.asset_type_id
+          LEFT JOIN asset_paper_status s ON s.asset_id = a.asset_id
+         WHERE t.status = 'ACTIVE'
+         GROUP BY t.asset_type_id, t.name, t.category
+         ORDER BY machines DESC, t.name
+    """)).mappings().all()
+
+    norm = db.execute(text("""
+        SELECT asset_type_id, document_type, machines, machines_holding, pct_holding
+          FROM asset_paper_norm
+    """)).mappings().all()
+
+    # Read straight from the table rather than taking the view's word for it.
+    # asset_paper_norm is driven by machines that exist, so a declaration
+    # against a class with none would be invisible here — and that is exactly
+    # the declaration somebody made deliberately, in advance.
+    declarations = db.execute(text("""
+        SELECT asset_type_id, document_type, requirement, reminder_days, note,
+               updated_at, created_by
+          FROM asset_type_document
+    """)).mappings().all()
+
+    gaps = db.execute(text("""
+        SELECT asset_type_id, document_type, count(*) AS gaps,
+               count(*) FILTER (WHERE in_operation) AS gaps_in_operation
+          FROM asset_paper_gap
+         GROUP BY asset_type_id, document_type
+    """)).mappings().all()
+
+    by_count = {(r["asset_type_id"], r["document_type"]): r for r in norm}
+    by_decl = {(r["asset_type_id"], r["document_type"]): r for r in declarations}
+    by_gap = {(r["asset_type_id"], r["document_type"]): r for r in gaps}
+
+    # The catalogue first, in the order the document form offers it, then
+    # anything that got filed or declared outside it — rather than dropping a
+    # column because it is not on a list in the source.
+    extra = ({r["document_type"] for r in norm} | {r["document_type"] for r in declarations})
+    columns = list(DOCUMENT_TYPES) + sorted(extra - set(DOCUMENT_TYPES))
+
+    out: list[dict] = []
+    declared = 0
+    for c in classes:
+        cells = {}
+        for dt in columns:
+            key = (c["asset_type_id"], dt)
+            n, d, g = by_count.get(key), by_decl.get(key), by_gap.get(key)
+            total = int(n["machines"]) if n else int(c["machines"] or 0)
+            holding = int(n["machines_holding"]) if n else 0
+            # The derivation on its own, kept apart from the answer in force.
+            # Once a cell is declared the view's `expected` no longer reports
+            # what the fleet shows, and the sheet has to be able to say "you
+            # are overriding what your own machines do".
+            derived = total > 0 and holding * 3 >= total * 2
+            if d:
+                declared += 1
+            cells[dt] = {
+                "expected": (d["requirement"] == "REQUIRED") if d else derived,
+                "requirement": d["requirement"] if d else None,
+                "source": "DECLARED" if d else "DERIVED",
+                "derived_expected": derived,
+                "machines_holding": holding,
+                "pct_holding": int(n["pct_holding"]) if n and n["pct_holding"] is not None else 0,
+                "gaps": int(g["gaps"]) if g else 0,
+                "gaps_in_operation": int(g["gaps_in_operation"]) if g else 0,
+                "reminder_days": d["reminder_days"] if d else None,
+                "note": d["note"] if d else None,
+                "declared_by": d["created_by"] if d else None,
+                "declared_at": d["updated_at"] if d else None,
+            }
+        out.append({**dict(c), "cells": cells})
+
+    live = [c for c in out if (c["machines"] or 0) > 0]
+    return {
+        "document_types": columns,
+        "classes": out,
+        "progress": {
+            "cells": len(live) * len(columns),
+            "declared": declared,
+            "classes_with_machines": len(live),
+            "classes": len(out),
+        },
+    }
+
+
+@router.put("/class-papers/{asset_type_id}/{document_type}")
+def declare_class_paper(asset_type_id: int, document_type: str, request: Request,
+                        body: dict = Body(default={}),
+                        db: Session = Depends(get_minehub_db)) -> dict:
+    """Settle one cell of the sheet, or hand it back to the derivation.
+
+    REQUIRED and NOT_REQUIRED are the mine's word and override the count.
+    A null requirement DELETES the declaration, which is not the same as
+    NOT_REQUIRED: it puts the cell back under the two-thirds rule, so the
+    answer goes on tracking the fleet instead of being frozen at today's.
+
+    A NOT_REQUIRED that contradicts the fleet needs a reason. Declaring that
+    tippers do not need a PUC while thirty-nine of fifty-three carry one is a
+    claim about the law, not about the data, and in a year nobody will be
+    able to tell it from a misclick. Confirming what the machines already
+    show needs no reason — the friction belongs only where the surprise is.
+
+    The reply says how many machines moved on or off the gap list, because
+    that is the actual consequence and it is not obvious from the cell.
+    """
+    _require_manage(request, "set which papers a class of machine carries")
+
+    document_type = (document_type or "").strip().upper()
+    if document_type not in DOCUMENT_TYPES:
+        raise HTTPException(400, "A class cannot be made to carry a document the "
+                                 "register has no place to file. Expected one of "
+                                 f"{DOCUMENT_TYPES}.")
+
+    cls = db.execute(text("SELECT asset_type_id, name FROM asset_type "
+                          "WHERE asset_type_id = :id AND status = 'ACTIVE'"),
+                     {"id": asset_type_id}).mappings().first()
+    if not cls:
+        raise HTTPException(404, "No such class of machine.")
+
+    requirement = (body.get("requirement") or "").strip().upper() or None
+    if requirement not in (None, "REQUIRED", "NOT_REQUIRED"):
+        raise HTTPException(400, "requirement must be REQUIRED, NOT_REQUIRED or null.")
+
+    note = (body.get("note") or "").strip() or None
+    reminder_days = body.get("reminder_days")
+    if reminder_days in ("", None):
+        reminder_days = None
+    else:
+        try:
+            reminder_days = int(reminder_days)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "The warning window must be a whole number of days.")
+        if not 1 <= reminder_days <= 365:
+            raise HTTPException(400, "The warning window must be between 1 and 365 days.")
+
+    counts = db.execute(text("""
+        SELECT machines, machines_holding FROM asset_paper_norm
+         WHERE asset_type_id = :id AND document_type = :dt
+    """), {"id": asset_type_id, "dt": document_type}).mappings().first()
+    total = int(counts["machines"]) if counts else 0
+    holding = int(counts["machines_holding"]) if counts else 0
+    paper = _paper_label(document_type)
+
+    if requirement == "NOT_REQUIRED" and total and holding * 3 >= total * 2 and not note:
+        raise HTTPException(400,
+            f"{holding} of {total} carry a {paper} already. Say why the class "
+            "does not need one — next year nobody will be able to tell this "
+            "from a misclick.")
+
+    GAPS = ("SELECT count(*) FROM asset_paper_gap "
+            "WHERE asset_type_id = :id AND document_type = :dt")
+    args = {"id": asset_type_id, "dt": document_type}
+    before = db.execute(text(GAPS), args).scalar() or 0
+
+    if requirement is None:
+        db.execute(text("DELETE FROM asset_type_document "
+                        "WHERE asset_type_id = :id AND document_type = :dt"), args)
+    else:
+        db.execute(text("""
+            INSERT INTO asset_type_document (asset_type_id, document_type,
+                                             requirement, reminder_days, note, created_by)
+            VALUES (:id, :dt, :req, :days, :note, :by)
+            ON CONFLICT (asset_type_id, document_type) DO UPDATE
+               SET requirement   = EXCLUDED.requirement,
+                   reminder_days = EXCLUDED.reminder_days,
+                   note          = EXCLUDED.note,
+                   updated_at    = now()
+        """), {**args, "req": requirement, "days": reminder_days,
+               "note": note, "by": _actor(request)})
+
+    # The views read the table, so this sees the write it has not committed
+    # yet — which is the point: the number goes back with the answer rather
+    # than on the next page load.
+    after = db.execute(text(GAPS), args).scalar() or 0
+    moved = after - before
+
+    _activity(db, request, "CLASS_PAPER_DECLARED", payload={
+        "asset_type_id": asset_type_id, "asset_type": cls["name"],
+        "document_type": document_type, "requirement": requirement,
+        "reminder_days": reminder_days, "note": note,
+        "gaps_before": int(before), "gaps_after": int(after),
+    })
+    db.commit()
+
+    if moved > 0:
+        message = (f"Recorded. {moved} {cls['name']} "
+                   f"{'machines' if moved != 1 else 'machine'} with no {paper} "
+                   "on record now show as gaps.")
+    elif moved < 0:
+        message = (f"Recorded. {-moved} {paper} "
+                   f"{'gaps are' if moved != -1 else 'gap is'} no longer counted "
+                   f"against {cls['name']}.")
+    elif requirement is None:
+        message = "Back to the two-thirds rule. The gap list is unchanged."
+    else:
+        message = "Recorded. The gap list is unchanged."
+
+    return {"ok": True, "asset_type_id": asset_type_id,
+            "document_type": document_type, "requirement": requirement,
+            "gaps_before": int(before), "gaps_after": int(after),
+            "message": message}
+
+
 @router.put("/assets/{asset_id}")
 def update_asset(asset_id: int, request: Request, body: dict = Body(...),
                  db: Session = Depends(get_minehub_db)) -> dict:
