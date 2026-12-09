@@ -23,13 +23,13 @@ from uuid import uuid4
 
 from fastapi import (APIRouter, Body, Depends, File, HTTPException, Query,
                      Request, UploadFile)
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.minehub_db import get_minehub_db, test_connection
-from app.services import people
+from app.services import people, predeployment
 from app.services import compliance_digest as compliance_digest_svc
 from app.services.telematics_match import Candidate, suggest
 
@@ -2486,3 +2486,88 @@ def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
         said = f"{thing} is " + " and ".join(parts) + "."
     return {"asset_id": asset_id, "tags": [dict(r) for r in rows],
             "added": added, "removed": removed, "message": said}
+
+
+# ── the pre-deployment sheet ────────────────────────────────────────────────
+#
+# What the mine fills in before every shift. It writes through to
+# availability_event, so the fleet board and the handover see the same facts —
+# see app/services/predeployment.py for why it does not get a table of its own.
+
+@router.get("/predeployment")
+def predeployment_sheet(day: str = Query(""),
+                        shift: str = Query(""),
+                        db: Session = Depends(get_minehub_db)) -> dict:
+    """Every machine in service, with what it was last declared to be."""
+    try:
+        on = date.fromisoformat(day) if day else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{day!r} is not a date I can read.")
+    return predeployment.sheet(db, day=on, shift_code=(shift or None))
+
+
+@router.post("/predeployment/declare")
+def predeployment_declare(request: Request,
+                          body: dict = Body(...),
+                          db: Session = Depends(get_minehub_db)) -> dict:
+    """Say what one machine is, for a given day."""
+    try:
+        asset_id = int(body.get("asset_id") or 0)
+    except (TypeError, ValueError):
+        asset_id = 0
+    if not asset_id:
+        raise HTTPException(400, "Which machine? No asset_id was sent.")
+
+    said = str(body.get("declaration") or "").upper()
+    if said not in predeployment.DECLARATIONS:
+        known = ", ".join(sorted(predeployment.DECLARATIONS))
+        raise HTTPException(400, f"{said or 'nothing'} is not a status this "
+                                 f"sheet records. It takes one of: {known}.")
+
+    try:
+        on = date.fromisoformat(body["day"]) if body.get("day") else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{body.get('day')!r} is not a date I can read.")
+
+    # A breakdown with no reason is the row everybody argues about at 7am.
+    reason = str(body.get("reason") or "").strip()[:200]
+    if said in (predeployment.RUNNING_BD, predeployment.LONG_BD) and not reason:
+        raise HTTPException(400, "A breakdown needs a reason — what is wrong "
+                                 "with it? That line is what the workshop reads.")
+
+    out = predeployment.declare(db, asset_id=asset_id, declaration=said,
+                                reason=reason, day=on, who=_actor(request))
+    if out["changed"]:
+        _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
+                  payload={"declaration": said, "reason": reason,
+                           "day": on.isoformat()})
+    db.commit()
+    return out
+
+
+@router.get("/predeployment/export")
+def predeployment_export(day: str = Query(""),
+                         shift: str = Query(""),
+                         db: Session = Depends(get_minehub_db)):
+    """The sheet as the mine has always had it: one spreadsheet, one shift.
+
+    The screen replaces the typing, not the paper trail. The pre-deployment
+    sheet is circulated, printed and filed, so the export keeps the shape the
+    mine already reads — tippers, then machines, availability then breakdowns
+    then hire, with the four summary boxes at the foot.
+    """
+    try:
+        on = date.fromisoformat(day) if day else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{day!r} is not a date I can read.")
+
+    data = predeployment.sheet(db, day=on, shift_code=(shift or None))
+    stream = predeployment.to_xlsx(data)
+    name = f"pre-deployment-{on.isoformat()}"
+    if shift:
+        name += f"-shift-{shift.lower()}"
+    return StreamingResponse(
+        stream,
+        media_type="application/vnd.openxmlformats-officedocument."
+                   "spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'})

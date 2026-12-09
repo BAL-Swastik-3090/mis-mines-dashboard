@@ -25,10 +25,29 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 # Machine states that stop work outright. Everything else is a note.
+#
+# THESE MUST BE THE WORDS THAT ARE ACTUALLY WRITTEN. Every availability_event
+# in the estate is written by HOTO, which uses AVAILABLE / BREAKDOWN /
+# UNDER_MAINTENANCE / LOCKED / RESTRICTED — and this set used to list
+# MAINTENANCE, INSPECTION_HOLD, COMPLIANCE_HOLD and PLANNED_DOWN, of which
+# exactly none are ever written. Only BREAKDOWN overlapped.
+#
+# The effect was silent and total: MAN-11 was LOCKED by a handover and the
+# fleet board called it AVAILABLE. A machine the workshop has is not a machine
+# you can plan a shift around, and the board said you could. Two services
+# disagreeing about whether a machine can work is worse than either being
+# wrong, because each looks authoritative on its own screen.
+#
+# The four unused words are kept: they cost nothing, and a hold written by
+# some future source that does use them should still stop work.
 BLOCKING_MACHINE_STATES = {
-    "BREAKDOWN", "MAINTENANCE", "INSPECTION_HOLD", "COMPLIANCE_HOLD", "PLANNED_DOWN",
+    "BREAKDOWN", "UNDER_MAINTENANCE", "LOCKED",
+    "MAINTENANCE", "INSPECTION_HOLD", "COMPLIANCE_HOLD", "PLANNED_DOWN",
 }
-WARNING_MACHINE_STATES = {"FUEL_REQUIRED", "LOCATION_RESTRICTED"}
+# RESTRICTED is deliberately a warning, not a block: it means the machine
+# works with a limit on it (a face it may not enter, a load it may not carry),
+# which is a thing to tell the supervisor, not a reason to refuse the shift.
+WARNING_MACHINE_STATES = {"RESTRICTED", "FUEL_REQUIRED", "LOCATION_RESTRICTED"}
 
 # Operator states, likewise.
 BLOCKING_OPERATOR_STATES = {"ABSENT", "LEAVE", "MEDICAL_HOLD", "SUSPENDED"}

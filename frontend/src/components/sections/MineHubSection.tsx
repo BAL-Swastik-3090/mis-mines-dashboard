@@ -20,11 +20,13 @@
  * the Equipment Registry the whole point of the screen is to add machines.
  */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Boxes, Cpu, Activity, Plus, AlertTriangle, ClipboardList, MessageSquare } from "lucide-react";
+import { Boxes, Cpu, Activity, Plus, AlertTriangle, ClipboardCheck,
+         ClipboardList, MessageSquare } from "lucide-react";
 import { useAuth } from "@/contexts/useAuth";
 import EquipmentPanel from "@/components/minehub/EquipmentPanel";
 import ActivityPanel from "@/components/minehub/ActivityPanel";
 import AlertsPanel from "@/components/minehub/AlertsPanel";
+import PreDeploymentPanel from "@/components/minehub/PreDeploymentPanel";
 import ClassPapersPanel from "@/components/minehub/ClassPapersPanel";
 import { Button, Card, PageHeader, Tabs, type Tone } from "@/components/minehub/ui";
 import api from "@/lib/api";
@@ -32,11 +34,15 @@ import NotesFeed from "@/components/comments/NotesFeed";
 import { useEquipmentFocus, type EquipmentFocus }
   from "@/contexts/useEquipmentFocus";
 
-type TabId = "equipment" | "notes" | "alerts" | "standards" | "activity";
+type TabId = "equipment" | "predeployment" | "notes" | "alerts"
+  | "standards" | "activity";
 
 const TABS: { id: TabId; label: string; icon: React.ElementType; tone: Tone; hint: string }[] = [
   { id: "equipment", label: "Equipment Registry", icon: Cpu, tone: "sky",
     hint: "One identity per machine, across telematics, handover, weighbridge and RFID" },
+  { id: "predeployment", label: "Pre-deployment", icon: ClipboardCheck,
+    tone: "amber",
+    hint: "What each machine is before the shift starts" },
 { id: "notes", label: "Notes", icon: MessageSquare, tone: "gold",
     hint: "What people have said about machines, crews and shifts — and what is still open" },
   { id: "alerts", label: "Alerts", icon: AlertTriangle, tone: "rose",
@@ -85,6 +91,11 @@ export default function MineHubSection() {
     equipment: mayBrowse,
     notes: true,
     alerts: mayBrowse,        // the alerts are document expiry on machines
+    // Reading the sheet is reading the register. Declaring on it is a
+    // separate gate the panel enforces, so a supervisor without the
+    // right to change machines can still see what the shift is starting
+    // with -- which is most of the value and none of the risk.
+    predeployment: mayBrowse,
     // The sheet decides what counts as a gap for a whole class, so it is
     // read by anyone who can read the register and written only by someone
     // who can change it — the panel enforces the second gate itself.
@@ -183,6 +194,7 @@ export default function MineHubSection() {
             ? `${landedOn.entity_type}:${landedOn.entity_id}` : "feed"}
           openAt={landedOn} />
       )}
+      {mayBrowse && tab === "predeployment" && <PreDeploymentPanel />}
       {mayBrowse && tab === "alerts" && <AlertsPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "standards" && <ClassPapersPanel onChanged={loadAlerts} />}
       {mayBrowse && tab === "activity" && <ActivityPanel />}
