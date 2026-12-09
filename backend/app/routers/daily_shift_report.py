@@ -139,3 +139,10 @@ def update_location(request: Request, location_id: int, body: dict = Body(...), 
     """Rename, reorder, retire / bring back. Never deleted."""
     perm.require(request, MANAGE, "manage the daily shift report's locations")
     return _write(lambda: svc.update_location(pg, location_id, body, _actor(request)), "location", pg)
+
+
+@router.patch("/fixed-remark")
+def update_fixed_remark(request: Request, body: dict = Body(...), pg: Session = Depends(get_minehub_db)) -> dict:
+    """The REMARKS:- line printed under every shift (migration 162)."""
+    perm.require(request, MANAGE, "change the daily shift report's remark")
+    return _write(lambda: svc.set_fixed_remark(pg, body, _actor(request)), "remark", pg)
