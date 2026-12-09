@@ -283,7 +283,14 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
                EXTRACT(EPOCH FROM (now() - COALESCE(since_at, opened_at)))
                    AS running_seconds,
                EXTRACT(EPOCH FROM (COALESCE(resolved_at, now())
-                                   - COALESCE(since_at, opened_at))) AS ran_seconds
+                                   - COALESCE(since_at, opened_at))) AS ran_seconds,
+               -- CALENDAR days, not elapsed seconds divided by 86400. A note
+               -- written on 2 November is 37 days old on 9 December by the
+               -- calendar and 36.4 by the clock, and the Notes screen already
+               -- counts it the first way. Two screens disagreeing by one about
+               -- the same note is the kind of thing that makes somebody stop
+               -- believing both of them.
+               CURRENT_DATE - COALESCE(since_at, opened_at)::date AS waited_days
           FROM platform_alert
          WHERE (resolved_at IS NULL OR resolved_at > now() - :window)
            AND (alert_key LIKE 'wb-agent-%' OR alert_key LIKE 'compliance-%'
@@ -367,6 +374,16 @@ def live(request: Request, pg: Session = Depends(get_minehub_db),
             # distrust the rest of the line. The backend knows which it is,
             # because it knows whether anybody was named.
             item["badge"] = "for you" if r["audience"] else "new"
+            # HOW LONG IT HAS BEEN WAITING, which the bell does not show for
+            # itself — it renders a title, a detail and a kind, and nothing
+            # about age. For an unanswered question the age IS the news: three
+            # of these had sat for thirty-seven days, and a line that reads the
+            # same on day one and day thirty-seven is how that happened.
+            waited = int(r["waited_days"] or 0)
+            if waited >= 1:
+                item["detail"] = (f"{r['detail'] or ''} "
+                                  f"— asked {waited} day"
+                                  f"{'s' if waited != 1 else ''} ago").strip()
             # Enough for the bell to open the thread itself rather than drop
             # the reader on a tab and leave them to find it.
             where = threads.get(int(r["alert_key"][5:])
