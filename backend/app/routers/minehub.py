@@ -539,6 +539,117 @@ def get_asset(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
     return out
 
 
+@router.get("/assets/{asset_id}/history")
+def asset_history(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
+    """One machine's whole story, in the order it happened.
+
+    WHY THIS EXISTS. Every screen that lists machines eventually produces the
+    same question — what has actually been going on with this one? — and until
+    now the only way to answer it was to open four screens and line them up by
+    eye: the register for what the machine is, the fleet board for what it is
+    doing, HOTO for what the fitter found, the papers for whether it may
+    legally leave the yard. Nobody does that mid-shift, so nobody asks.
+
+    It takes an asset_id and nothing else, deliberately. It is not the
+    pre-deployment sheet's endpoint even though that screen opened it first:
+    the register, the fleet board and the handover list all show machines, and
+    all of them should be able to open the same drawer over one.
+
+    NOTHING HERE IS MERGED INTO A STATUS. Every availability row carries the
+    source that wrote it, because the whole reason the sheet and the handover
+    are kept apart is that you can see both and see where they part company. A
+    single resolved "status" column would throw away the only thing in the list
+    worth reading.
+    """
+    asset = db.execute(text("""
+        SELECT a.asset_id, a.fleet_code, a.asset_ref, a.registration_no,
+               a.nickname, a.make, a.model, a.year_of_make,
+               a.capacity, a.capacity_uom, a.ownership, a.status,
+               a.current_reading, a.reading_uom, a.reading_as_on,
+               a.commissioned_on, a.sap_equipment_no, a.contract_no,
+               a.po_valid_to, a.hire_rate, a.hire_rate_uom, a.remarks,
+               t.name AS type_name, t.category,
+               o.display_name  AS owner,
+               s.display_name  AS supplier,
+               l.name AS home_location, pl.name AS plant, ou.name AS department
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+          LEFT JOIN party o      ON o.party_id = a.owner_party_id
+          LEFT JOIN party s      ON s.party_id = a.supplier_party_id
+          LEFT JOIN location l   ON l.location_id = a.home_location_id
+          LEFT JOIN plant pl     ON pl.plant_id = a.plant_id
+          LEFT JOIN org_unit ou  ON ou.org_unit_id = a.org_unit_id
+         WHERE a.asset_id = :id
+    """), {"id": asset_id}).mappings().first()
+    if not asset:
+        raise HTTPException(404, "Machine not found.")
+
+    # Every episode, open and closed, newest first — and `days` counts to now
+    # for one still open, which is the number that says a breakdown has been
+    # sitting there for five weeks.
+    availability = [dict(r) for r in db.execute(text("""
+        SELECT e.availability_event_id, e.state, e.down_kind, e.reason,
+               e.remarks, e.source, e.started_at, e.ended_at, e.declared_for,
+               e.recorded_by, e.released_by,
+               (COALESCE(e.ended_at, now())::date - e.started_at::date) AS days
+          FROM availability_event e
+         WHERE e.asset_id = :id
+         ORDER BY e.started_at DESC
+         LIMIT 100
+    """), {"id": asset_id}).mappings().all()]
+
+    # Still-live defects first; after that, most recently raised. A closed
+    # defect from March is history, an open critical one is today's problem.
+    defects = [dict(r) for r in db.execute(text("""
+        SELECT d.defect_id, d.defect_ref, d.severity, d.description, d.state,
+               d.blocks_operation, d.item_label, d.raised_by, d.raised_at,
+               d.acknowledged_at, d.rectified_at, d.rectification_note,
+               d.verified_at, d.closed_at, d.target_date,
+               (d.state IN ('RAISED', 'ACKNOWLEDGED', 'RECTIFIED')) AS open
+          FROM hoto_defect d
+         WHERE d.asset_id = :id
+         ORDER BY (d.state IN ('RAISED', 'ACKNOWLEDGED', 'RECTIFIED')) DESC,
+                  d.raised_at DESC
+         LIMIT 50
+    """), {"id": asset_id}).mappings().all()]
+
+    handovers = [dict(r) for r in db.execute(text("""
+        SELECT h.session_id, h.session_ref, h.session_type, h.status,
+               h.shift_code, h.production_day, h.captured_at,
+               h.meter_reading, h.meter_uom, h.fuel_level,
+               h.operator_emp_id, p.display_name AS operator,
+               h.blocked_reason, h.reject_reason, h.remarks
+          FROM hoto_session h
+          LEFT JOIN operator op ON op.operator_id = h.operator_id
+          LEFT JOIN party p     ON p.party_id = op.party_id
+         WHERE h.asset_id = :id
+         ORDER BY h.captured_at DESC
+         LIMIT 30
+    """), {"id": asset_id}).mappings().all()]
+
+    papers = [dict(r) for r in db.execute(text("""
+        SELECT c.asset_compliance_id, c.document_type, c.document_no,
+               c.provider, c.valid_from, c.valid_upto, c.status,
+               (c.valid_upto - CURRENT_DATE) AS days_left
+          FROM asset_compliance c
+         WHERE c.asset_id = :id AND c.superseded_at IS NULL
+         ORDER BY c.valid_upto NULLS LAST
+    """), {"id": asset_id}).mappings().all()]
+
+    activity = [dict(r) for r in db.execute(text("""
+        SELECT e.event_id, e.event_type, e.occurred_at, e.recorded_by,
+               e.source, e.payload
+          FROM event e
+         WHERE e.asset_id = :id
+         ORDER BY e.occurred_at DESC
+         LIMIT 50
+    """), {"id": asset_id}).mappings().all()]
+
+    return {"asset": dict(asset), "availability": availability,
+            "defects": defects, "handovers": handovers,
+            "papers": papers, "activity": activity}
+
+
 @router.get("/alerts")
 def alerts(db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Documents expiring and services falling due, worst first.
@@ -2540,12 +2651,78 @@ def predeployment_declare(request: Request,
                                     reason=reason, day=on, who=_actor(request))
     except predeployment.NotInService as why:
         raise HTTPException(409, str(why))
+    except predeployment.HeldElsewhere as why:
+        # The row that closed this sheet's own episode has to go back: the
+        # declaration did not happen, and leaving it half-applied would take
+        # the machine off the sheet without putting it anywhere.
+        db.rollback()
+        raise HTTPException(409, str(why))
     except LookupError as why:
         raise HTTPException(404, str(why))
     if out["changed"]:
         _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
                   payload={"declaration": said, "reason": reason,
                            "day": on.isoformat()})
+    db.commit()
+    return out
+
+
+@router.post("/predeployment/declare-many")
+def predeployment_declare_many(request: Request,
+                               body: dict = Body(...),
+                               db: Session = Depends(get_minehub_db)) -> dict:
+    """Say the same thing about several machines at once.
+
+    The morning's work is mostly one word repeated: thirty machines are ready
+    and the same four are still broken. Declaring them one at a time is thirty
+    clicks to record the fact that nothing changed, which is how a sheet ends
+    up half-confirmed and nobody can tell which half.
+    """
+    raw = body.get("asset_ids")
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "Which machines? No asset_ids were sent.")
+
+    ids: list[int] = []
+    for v in raw:
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{v!r} is not a machine id.")
+        if n and n not in ids:
+            ids.append(n)
+    if not ids:
+        raise HTTPException(400, "Which machines? No asset_ids were sent.")
+    # The sheet holds 97 machines. A request for a thousand is a bug or a
+    # script, and either way it should not hold a write transaction open over
+    # every row in the table.
+    if len(ids) > 250:
+        raise HTTPException(400, f"{len(ids)} machines in one go is more than "
+                                 f"this sheet has. Select fewer.")
+
+    said = str(body.get("declaration") or "").upper()
+    if said not in predeployment.DECLARATIONS:
+        known = ", ".join(sorted(predeployment.DECLARATIONS))
+        raise HTTPException(400, f"{said or 'nothing'} is not a status this "
+                                 f"sheet records. It takes one of: {known}.")
+
+    try:
+        on = date.fromisoformat(body["day"]) if body.get("day") else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{body.get('day')!r} is not a date I can read.")
+
+    reason = str(body.get("reason") or "").strip()[:200]
+    if said in (predeployment.RUNNING_BD, predeployment.LONG_BD) and not reason:
+        raise HTTPException(400, "A breakdown needs a reason — what is wrong "
+                                 "with them? That line is what the workshop "
+                                 "reads.")
+
+    out = predeployment.declare_many(db, asset_ids=ids, declaration=said,
+                                     reason=reason, day=on,
+                                     who=_actor(request))
+    for asset_id in out["done"]:
+        _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
+                  payload={"declaration": said, "reason": reason,
+                           "day": on.isoformat(), "batch": len(ids)})
     db.commit()
     return out
 

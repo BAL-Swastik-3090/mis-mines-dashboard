@@ -47,6 +47,7 @@ from __future__ import annotations
 from datetime import date
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 # ── the words the sheet uses, and what they are in the register ─────────────
@@ -268,6 +269,20 @@ class NotInService(Exception):
     """Asked to declare a status for a machine the sheet does not carry."""
 
 
+class HeldElsewhere(Exception):
+    """Another record already holds this machine's only open window.
+
+    Only possible while migration 161 is outstanding. Until it is applied the
+    database allows one open availability row per machine FULL STOP, so the
+    sheet cannot open its own beside a handover's -- see the migration for why
+    that rule is the one that gives way rather than this feature.
+
+    Caught rather than left to surface as a 500 because the branch carrying
+    this code can reach production before the migration does, and a stack
+    trace on the Record button tells a supervisor nothing he can act on.
+    """
+
+
 def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
             day: date, who: str, shift_instance_id: int | None = None) -> dict:
     """Record what a machine is, and say plainly what changed."""
@@ -294,10 +309,16 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
     # but a supervisor who has just declared a machine ready should be told
     # that the workshop still holds it, at the moment he says so rather than
     # when the machine fails to turn up.
+    #
+    # AVAILABLE ROWS ARE READ HERE TOO, the same way the sheet reads them:
+    # "the handover says it is fit" and "the handover has never mentioned it"
+    # are different facts, and only the first can contradict a breakdown
+    # declared here. Without them, marking a machine broken that the fitter
+    # had just handed over clean passed without a word.
     other = db.execute(text("""
         SELECT state, down_kind, source, reason
           FROM availability_event
-         WHERE asset_id = :a AND ended_at IS NULL AND state <> 'AVAILABLE'
+         WHERE asset_id = :a AND ended_at IS NULL
            AND source <> :mine
          ORDER BY started_at DESC LIMIT 1
     """), {"a": asset_id, "mine": SOURCE}).mappings().first()
@@ -322,20 +343,36 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
             f"the register, so it is not on this sheet. If it is still a "
             f"machine the mine runs, change its status in the register first.")
 
+    # DO THE TWO RECORDS NOW DISAGREE? By the sheet's own rule, which is the
+    # one the row warning and the "Differs from handover" filter already use:
+    # a disagreement is one record saying the machine can work while the other
+    # says it cannot. RESTRICTED counts as working, the way the fleet board
+    # treats it.
+    #
+    # `clash` used to be `bool(other)` and only on the two Ready branches, so
+    # declaring a breakdown came back in the same green as a clean save even
+    # when the handover had just passed the machine fit — and a supervisor who
+    # had typed the opposite of what the fitter found was told nothing.
+    theirs = (_declaration_of(other["state"], other["down_kind"])
+              if other else None)
+    they_work = theirs in (None, READY, "RESTRICTED")
+    clash = theirs is not None and they_work != (declaration == READY)
+
     def with_caveat(said: str) -> str:
-        if not other:
+        if not clash or not other:
             return said
-        theirs = THEIR_WORD.get(
-            _declaration_of(other["state"], other["down_kind"]), "hold")
         who = WHO_SAID.get(other["source"] or "",
                            (other["source"] or "another record").lower())
-        return (f"{said} Note that {who} still has an open {theirs} on it"
+        if they_work:
+            return f"{said} Note that {who} has it as fit."
+        word = THEIR_WORD.get(theirs, "hold")
+        return (f"{said} Note that {who} still has an open {word} on it"
                 + (f" — {other['reason']}." if other["reason"] else "."))
 
     if declaration == READY:
         if not was:
             return {"changed": False,
-                    "clash": bool(other),
+                    "clash": clash,
                     "message": with_caveat(
                         f"This sheet already had {name} ready.")}
         db.execute(text("""
@@ -345,7 +382,7 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
         """), {"id": was["availability_event_id"], "who": who})
         back = _declaration_of(was["state"], was["down_kind"])
         return {"changed": True,
-                "clash": bool(other),
+                "clash": clash,
                 "message": with_caveat(
                     f"{name} is back in service, off {_plain(back)}.")}
 
@@ -361,7 +398,9 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
         """), {"id": was["availability_event_id"], "r": reason or None,
                "d": day, "who": who})
         return {"changed": False,
-                "message": f"{name} is still {_plain(declaration)}."}
+                "clash": clash,
+                "message": with_caveat(
+                    f"{name} is still {_plain(declaration)}.")}
 
     if was:
         db.execute(text("""
@@ -369,20 +408,114 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
              WHERE availability_event_id = :id
         """), {"id": was["availability_event_id"], "who": who})
 
-    db.execute(text("""
-        INSERT INTO availability_event
-               (asset_id, state, down_kind, reason, started_at, declared_for,
-                shift_instance_id, source, recorded_by)
-        VALUES (:a, :s, :k, :r, now(), :d, :si, :mine, :who)
-    """), {"a": asset_id, "s": state, "k": down_kind, "r": reason or None,
-           "d": day, "si": shift_instance_id, "who": who, "mine": SOURCE})
+    try:
+        db.execute(text("""
+            INSERT INTO availability_event
+                   (asset_id, state, down_kind, reason, started_at, declared_for,
+                    shift_instance_id, source, recorded_by)
+            VALUES (:a, :s, :k, :r, now(), :d, :si, :mine, :who)
+        """), {"a": asset_id, "s": state, "k": down_kind, "r": reason or None,
+               "d": day, "si": shift_instance_id, "who": who, "mine": SOURCE})
+    except IntegrityError as why:
+        # The pre-161 index: one open window per machine, whoever wrote it.
+        # Anything else is a real fault and goes on up untouched.
+        if "one_open_per_asset" not in str(getattr(why, "orig", why)):
+            raise
+        holder = (WHO_SAID.get(other["source"] or "",
+                               (other["source"] or "another record").lower())
+                  if other else "another record")
+        raise HeldElsewhere(
+            f"{name} could not be recorded: {holder} has an open window on it, "
+            f"and this database still allows only one record to hold a machine "
+            f"at a time. Whoever runs the deployments needs to apply migration "
+            f"161 — until then this machine can only be declared from the "
+            f"record that holds it.") from why
 
     if was:
         before = _declaration_of(was["state"], was["down_kind"])
         return {"changed": True,
-                "message": f"{name} moved from {_plain(before)} "
-                           f"to {_plain(declaration)}."}
-    return {"changed": True, "message": f"{name} is now {_plain(declaration)}."}
+                "clash": clash,
+                "message": with_caveat(f"{name} moved from {_plain(before)} "
+                                       f"to {_plain(declaration)}.")}
+    return {"changed": True,
+            "clash": clash,
+            "message": with_caveat(f"{name} is now {_plain(declaration)}.")}
+
+
+def declare_many(db: Session, *, asset_ids: list[int], declaration: str,
+                 reason: str, day: date, who: str,
+                 shift_instance_id: int | None = None) -> dict:
+    """Say the same thing about several machines in one go.
+
+    WHY THIS IS NOT A LOOP IN THE BROWSER. Forty machines declared one request
+    at a time is forty chances for the fifth to fail while the sheet reloads
+    around it, and no way afterwards to say which ones landed. Here the whole
+    set is one transaction and one account: what changed, what was already so,
+    and what could not be recorded and why.
+
+    A MACHINE THAT CANNOT BE RECORDED IS NAMED, NOT DROPPED. One request for
+    one machine can afford to fail with a 409 and let the user read it. A
+    request for forty cannot -- if the one the register has scrapped simply
+    vanished from the result, nobody would ever learn that their declaration
+    went nowhere. That is exactly how BD-65-1 was marked a long breakdown that
+    did not appear on any sheet afterwards.
+
+    AND A DISAGREEMENT SURVIVES THE BATCH. Marking thirty machines ready in
+    one go is precisely when a hold the workshop still has open gets missed,
+    so each one is carried back by name rather than summed into a count.
+    """
+    done: list[int] = []
+    same: list[int] = []
+    skipped: list[dict] = []
+    clashes: list[str] = []
+
+    for asset_id in asset_ids:
+        try:
+            # ONE SAVEPOINT PER MACHINE. NotInService and LookupError are
+            # raised before anything is written, but HeldElsewhere comes from
+            # a constraint the database rejected -- which aborts the whole
+            # transaction unless it is bounded. Without the savepoint one
+            # machine the handover holds would take the other thirty-nine
+            # down with it, after they had all appeared to save.
+            with db.begin_nested():
+                out = declare(db, asset_id=asset_id, declaration=declaration,
+                              reason=reason, day=day, who=who,
+                              shift_instance_id=shift_instance_id)
+        except (NotInService, LookupError, HeldElsewhere) as why:
+            skipped.append({"asset_id": asset_id, "why": str(why)})
+            continue
+        (done if out["changed"] else same).append(asset_id)
+        if out.get("clash"):
+            clashes.append(out["message"])
+
+    word = _plain(declaration)
+    said = []
+    if done:
+        said.append(f"{len(done)} machine{'' if len(done) == 1 else 's'} "
+                    f"set to {word}")
+    if same:
+        said.append(f"{len(same)} already {word}")
+    message = (", ".join(said) + ".") if said else "Nothing was changed."
+
+    if skipped:
+        message += (f" {len(skipped)} could not be recorded — "
+                    + " ".join(s["why"] for s in skipped[:3])
+                    + (f" (and {len(skipped) - 3} more)" if len(skipped) > 3
+                       else ""))
+    if clashes:
+        message += (f" {len(clashes)} "
+                    f"{'is' if len(clashes) == 1 else 'are'} described "
+                    f"differently by another record: "
+                    + " ".join(clashes[:3])
+                    + (f" (and {len(clashes) - 3} more)" if len(clashes) > 3
+                       else ""))
+
+    return {"changed": len(done), "unchanged": len(same),
+            "done": done, "skipped": skipped,
+            # The sheet's Alert turns amber on this, so it has to mean "look
+            # at this", not merely "something was saved".
+            "clash": bool(clashes or skipped),
+            "message": message}
 
 
 def _plain(declaration: str) -> str:

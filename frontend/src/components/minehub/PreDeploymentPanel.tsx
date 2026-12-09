@@ -27,12 +27,13 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle, CalendarDays, CheckCircle2, Download, Loader2, Search,
-  Truck, Wrench,
+  AlertTriangle, CalendarDays, CheckCircle2, Download, Info, Loader2, Search,
+  Truck, Wrench, X,
 } from "lucide-react";
 
 import api from "@/lib/api";
 import { useAuth } from "@/contexts/useAuth";
+import MachineDrawer from "./MachineDrawer";
 import {
   Alert, Button, Card, CardHeader, Chip, EmptyRow, filterSelectClass,
   inputClass, Td, Th, Tile, type Tone,
@@ -124,6 +125,17 @@ export default function PreDeploymentPanel() {
   const [only, setOnly] = useState<"all" | "down" | "todo" | "clash">("all");
   const [saving, setSaving] = useState<number | null>(null);
 
+  // Which machine's history is open beside the sheet. The row opens it; the
+  // sheet behind it stays exactly where it was.
+  const [looking, setLooking] = useState<number | null>(null);
+
+  // THE MORNING IS MOSTLY ONE WORD REPEATED. Thirty machines are ready and the
+  // same four are still broken, and declaring that one row at a time is thirty
+  // clicks to record that nothing changed — which is how a sheet ends up
+  // half-confirmed with nobody able to say which half.
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [bulking, setBulking] = useState(false);
+
   const load = useCallback(async () => {
     setBusy(true); setError(null);
     try {
@@ -156,6 +168,35 @@ export default function PreDeploymentPanel() {
   const tippers = machines.filter((m) => m.is_tipper);
   const rest = machines.filter((m) => !m.is_tipper);
 
+  // ONLY WHAT IS ON SCREEN CAN BE ACTED ON. A selection made under one filter
+  // and then hidden by another would otherwise be declared sight-unseen: tick
+  // ten machines, narrow to the one that differs from the handover, press
+  // Ready, and nine machines you are not looking at change too. Intersecting
+  // with the visible rows makes the count drop in front of you instead.
+  const chosen = useMemo(
+    () => machines.filter((m) => picked.has(m.asset_id)),
+    [machines, picked]);
+
+  // A different day or shift is a different sheet, so yesterday's ticks do
+  // not carry into it.
+  useEffect(() => { setPicked(new Set()); }, [day, shift]);
+
+  const toggle = useCallback((asset_id: number) => {
+    setPicked((was) => {
+      const next = new Set(was);
+      if (next.has(asset_id)) next.delete(asset_id); else next.add(asset_id);
+      return next;
+    });
+  }, []);
+
+  const toggleMany = useCallback((ids: number[], on: boolean) => {
+    setPicked((was) => {
+      const next = new Set(was);
+      for (const id of ids) { if (on) next.add(id); else next.delete(id); }
+      return next;
+    });
+  }, []);
+
   async function declare(m: Machine, said: Declaration, reason: string) {
     setSaving(m.asset_id); setError(null);
     try {
@@ -175,6 +216,28 @@ export default function PreDeploymentPanel() {
     }
   }
 
+  async function declareMany(said: Declaration, reason: string) {
+    if (chosen.length === 0) return;
+    setBulking(true); setError(null);
+    try {
+      const r = await api.post("/minehub/predeployment/declare-many", {
+        asset_ids: chosen.map((m) => m.asset_id),
+        declaration: said, reason, day,
+      });
+      setSaid(r.data?.message
+        ? { text: r.data.message, clash: Boolean(r.data.clash) }
+        : null);
+      setPicked(new Set());
+      await load();
+    } catch (e) {
+      const detail = (e as { response?: { data?: { detail?: string } } })
+        ?.response?.data?.detail;
+      setError(detail ?? "Those could not be recorded.");
+    } finally {
+      setBulking(false);
+    }
+  }
+
   const down = (sheet?.machines ?? []).filter((m) => m.declaration !== "READY");
   const todo = (sheet?.machines ?? []).filter((m) => m.carried_over);
 
@@ -184,7 +247,7 @@ export default function PreDeploymentPanel() {
       <Card>
         <CardHeader
           title="Pre-deployment status"
-          subtitle="What each machine is, before the shift starts. Type what changed — the rest carries forward."
+          subtitle="What each machine is, before the shift starts. Click the name for its history, the status to change it — what nobody changes carries forward."
           icon={CalendarDays}
           tone="gold"
         />
@@ -279,46 +342,178 @@ export default function PreDeploymentPanel() {
         </button>
       </div>
 
-      {busy && (
+      {/* ONLY THE FIRST READ BLANKS THE SCREEN. Every save reloads the sheet,
+          and swapping ninety-seven rows for a spinner each time meant pressing
+          Record on a batch left you looking at an empty page with a floating
+          bar on it. A refresh keeps the rows you were reading and says it is
+          refreshing above them. */}
+      {busy && !sheet && (
         <div className="flex items-center gap-2 text-sm text-txt-muted py-8 justify-center">
           <Loader2 className="w-4 h-4 animate-spin" /> Reading the sheet…
         </div>
       )}
+      {busy && sheet && (
+        <div className="flex items-center gap-2 text-[11.5px] text-txt-light">
+          <Loader2 className="w-3 h-3 animate-spin" /> bringing the sheet up to date…
+        </div>
+      )}
 
-      {!busy && (
+      {sheet && (
         <div className="grid grid-cols-1 2xl:grid-cols-2 gap-4">
           <Group
             title="Tippers"
             icon={Truck}
             machines={tippers}
             onDeclare={declare}
+            onLook={setLooking}
             saving={saving}
             mayDeclare={mayDeclare}
+            picked={picked}
+            onPick={toggle}
+            onPickMany={toggleMany}
           />
           <Group
             title="Machines"
             icon={Wrench}
             machines={rest}
             onDeclare={declare}
+            onLook={setLooking}
             saving={saving}
             mayDeclare={mayDeclare}
+            picked={picked}
+            onPick={toggle}
+            onPickMany={toggleMany}
           />
         </div>
       )}
+
+      {/* ── what to do with the ones you ticked ─────────────────────────── */}
+      {mayDeclare && chosen.length > 0 && (
+        <Chosen
+          machines={chosen}
+          busy={bulking}
+          onDeclare={declareMany}
+          onClear={() => setPicked(new Set())}
+        />
+      )}
+
+      <MachineDrawer assetId={looking} onClose={() => setLooking(null)} />
     </div>
   );
 }
 
-function Group({ title, icon: Icon, machines, onDeclare, saving, mayDeclare }: {
+/* ── the bar that appears once anything is ticked ─────────────────────────── */
+
+function Chosen({ machines, busy, onDeclare, onClear }: {
+  machines: Machine[];
+  busy: boolean;
+  onDeclare: (said: Declaration, reason: string) => void;
+  onClear: () => void;
+}) {
+  const [said, setSaid] = useState<Declaration | null>(null);
+  const [reason, setReason] = useState("");
+  const needsReason = said === "RUNNING_BD" || said === "LONG_BD";
+
+  // The same reason goes on every machine in the batch, which is right for
+  // "all four tippers are down on the same hydraulic line" and wrong for four
+  // unrelated faults. Saying so is cheaper than forbidding it.
+  const many = machines.length > 1;
+
+  return (
+    <div className="sticky bottom-3 z-20">
+      <div className="rounded-2xl border border-gold/40 bg-bg-base shadow-xl
+                      px-4 py-3 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-semibold text-navy">
+            {machines.length} selected
+          </span>
+          <span className="text-[11px] text-txt-light truncate max-w-[18rem]">
+            {machines.slice(0, 4).map((m) => m.fleet_code).join(", ")}
+            {machines.length > 4 ? ` +${machines.length - 4} more` : ""}
+          </span>
+          <button
+            onClick={onClear}
+            className="ml-auto text-[11.5px] text-txt-muted hover:text-navy
+                       flex items-center gap-1"
+          >
+            <X className="w-3 h-3" /> Clear
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {CHOICES.map((c) => (
+            <button
+              key={c}
+              onClick={() => setSaid(c)}
+              className={filterSelectClass(said === c)}
+            >
+              {SAYS[c].label}
+            </button>
+          ))}
+        </div>
+
+        {needsReason && (
+          <>
+            <input
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder={many
+                ? "What is wrong with them? This line goes on all of them."
+                : "What is wrong with it? The workshop reads this."}
+              className={inputClass}
+              autoFocus
+            />
+            {many && (
+              <p className="text-[10.5px] text-txt-light flex items-start gap-1">
+                <Info className="w-3 h-3 mt-[1px] shrink-0" />
+                One reason for all {machines.length}. If the faults are
+                different, record them one at a time.
+              </p>
+            )}
+          </>
+        )}
+
+        <div className="flex items-center gap-2">
+          <Button
+            variant="primary"
+            onClick={() => { if (said) onDeclare(said, reason); }}
+            disabled={busy || !said || (needsReason && !reason.trim())}
+          >
+            {busy
+              ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Recording…</>
+              : <><CheckCircle2 className="w-3.5 h-3.5" />
+                  Record {machines.length}
+                  {said ? ` as ${SAYS[said].label}` : ""}</>}
+          </Button>
+          {!said && (
+            <span className="text-[11px] text-txt-light">
+              pick a status above
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Group({ title, icon: Icon, machines, onDeclare, onLook, saving,
+                 mayDeclare, picked, onPick, onPickMany }: {
   title: string;
   icon: React.ElementType;
   machines: Machine[];
   onDeclare: (m: Machine, said: Declaration, reason: string) => void;
+  onLook: (asset_id: number) => void;
   saving: number | null;
   mayDeclare: boolean;
+  picked: Set<number>;
+  onPick: (asset_id: number) => void;
+  onPickMany: (ids: number[], on: boolean) => void;
 }) {
   const down = machines.filter((m) => m.declaration !== "READY").length;
   const clashes = machines.filter((m) => m.disagrees).length;
+  const ids = machines.map((m) => m.asset_id);
+  const mine = ids.filter((id) => picked.has(id)).length;
+  const allMine = ids.length > 0 && mine === ids.length;
 
   // "all working" counts only what THIS sheet says, so a group holding one
   // machine the workshop has locked was headed "all working" — on the very
@@ -341,6 +536,23 @@ function Group({ title, icon: Icon, machines, onDeclare, saving, mayDeclare }: {
         <table className="w-full text-sm">
           <thead>
             <tr>
+              {mayDeclare && (
+                <Th className="w-9">
+                  <input
+                    type="checkbox"
+                    checked={allMine}
+                    // Partly ticked is its own answer: it says the group holds
+                    // more than you have chosen, which a bare empty box does
+                    // not.
+                    ref={(el) => {
+                      if (el) el.indeterminate = mine > 0 && !allMine;
+                    }}
+                    onChange={() => onPickMany(ids, !allMine)}
+                    aria-label={`Select all ${title.toLowerCase()}`}
+                    className="w-3.5 h-3.5 accent-gold cursor-pointer align-middle"
+                  />
+                </Th>
+              )}
               <Th>Machine</Th>
               <Th>Status</Th>
               <Th>What is wrong</Th>
@@ -349,15 +561,18 @@ function Group({ title, icon: Icon, machines, onDeclare, saving, mayDeclare }: {
           </thead>
           <tbody>
             {machines.length === 0 && (
-              <EmptyRow colSpan={4}>Nothing here.</EmptyRow>
+              <EmptyRow colSpan={mayDeclare ? 5 : 4}>Nothing here.</EmptyRow>
             )}
             {machines.map((m) => (
               <Row
                 key={m.asset_id}
                 m={m}
                 onDeclare={onDeclare}
+                onLook={onLook}
                 saving={saving === m.asset_id}
                 mayDeclare={mayDeclare}
+                picked={picked.has(m.asset_id)}
+                onPick={onPick}
               />
             ))}
           </tbody>
@@ -367,36 +582,52 @@ function Group({ title, icon: Icon, machines, onDeclare, saving, mayDeclare }: {
   );
 }
 
-function Row({ m, onDeclare, saving, mayDeclare }: {
+function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
   m: Machine;
   onDeclare: (m: Machine, said: Declaration, reason: string) => void;
+  onLook: (asset_id: number) => void;
   saving: boolean;
   mayDeclare: boolean;
+  picked: boolean;
+  onPick: (asset_id: number) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [picked, setPicked] = useState<Declaration>(m.declaration);
+  const [chose, setChose] = useState<Declaration>(m.declaration);
   const [reason, setReason] = useState(m.reason);
 
   // The row's own copy only lives while the editor is open; once the save
   // lands the sheet reloads and the prop is the truth again.
   useEffect(() => {
-    if (!open) { setPicked(m.declaration); setReason(m.reason); }
+    if (!open) { setChose(m.declaration); setReason(m.reason); }
   }, [m.declaration, m.reason, open]);
 
   const says = SAYS[m.declaration] ?? SAYS.READY;
-  const needsReason = picked === "RUNNING_BD" || picked === "LONG_BD";
-  const locked = m.declaration === "LOCKED";
+  const needsReason = chose === "RUNNING_BD" || chose === "LONG_BD";
 
   return (
     <>
-      <tr className={m.carried_over ? "bg-warning/[0.04]" : undefined}>
+      <tr className={picked ? "bg-gold/[0.07]"
+        : m.carried_over ? "bg-warning/[0.04]" : undefined}>
+        {mayDeclare && (
+          <Td>
+            <input
+              type="checkbox"
+              checked={picked}
+              onChange={() => onPick(m.asset_id)}
+              aria-label={`Select ${m.fleet_code}`}
+              className="w-3.5 h-3.5 accent-gold cursor-pointer align-middle"
+            />
+          </Td>
+        )}
         <Td>
+          {/* THE NAME OPENS THE MACHINE, NOT A FORM. It used to open the
+              status editor, which meant the one thing on the row that reads
+              like a link to the machine was the one thing that changed it —
+              and there was nowhere at all to simply look at a machine. */}
           <button
-            onClick={() => mayDeclare && !locked && setOpen((v) => !v)}
-            className={mayDeclare && !locked
-              ? "font-medium hover:underline text-left"
-              : "font-medium text-left cursor-default"}
-            title={locked ? "A handover has this machine" : undefined}
+            onClick={() => onLook(m.asset_id)}
+            className="font-medium hover:underline text-left"
+            title="Open this machine's history"
           >
             {m.fleet_code}
           </button>
@@ -404,7 +635,22 @@ function Row({ m, onDeclare, saving, mayDeclare }: {
         </Td>
         <Td>
           <div className="flex items-center gap-1.5">
-            <Chip tone={says.tone}>{says.label}</Chip>
+            {/* And the status is what changes the status. */}
+            {mayDeclare ? (
+              <button
+                onClick={() => setOpen((v) => !v)}
+                title="Change this"
+                className="rounded-full focus:outline-none focus-visible:ring-2
+                           focus-visible:ring-gold/40"
+              >
+                <Chip tone={says.tone}
+                      className="cursor-pointer hover:brightness-95">
+                  {says.label}
+                </Chip>
+              </button>
+            ) : (
+              <Chip tone={says.tone}>{says.label}</Chip>
+            )}
             {m.hired && <Chip tone="sky" dot={false}>hired</Chip>}
           </div>
         </Td>
@@ -440,13 +686,14 @@ function Row({ m, onDeclare, saving, mayDeclare }: {
 
       {open && (
         <tr>
-          <td colSpan={4} className="bg-surface-sunken px-4 py-3">
+          <td colSpan={mayDeclare ? 5 : 4}
+              className="bg-surface-sunken px-4 py-3">
             <div className="flex flex-wrap items-center gap-2 mb-2">
               {CHOICES.map((c) => (
                 <button
                   key={c}
-                  onClick={() => setPicked(c)}
-                  className={filterSelectClass(picked === c)}
+                  onClick={() => setChose(c)}
+                  className={filterSelectClass(chose === c)}
                 >
                   {SAYS[c].label}
                 </button>
@@ -464,7 +711,7 @@ function Row({ m, onDeclare, saving, mayDeclare }: {
             <div className="flex items-center gap-2">
               <Button
                 variant="primary"
-                onClick={() => { onDeclare(m, picked, reason); setOpen(false); }}
+                onClick={() => { onDeclare(m, chose, reason); setOpen(false); }}
                 disabled={saving || (needsReason && !reason.trim())}
               >
                 {saving
