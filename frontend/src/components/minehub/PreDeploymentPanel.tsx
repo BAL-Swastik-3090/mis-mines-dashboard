@@ -318,13 +318,24 @@ function Group({ title, icon: Icon, machines, onDeclare, saving, mayDeclare }: {
   mayDeclare: boolean;
 }) {
   const down = machines.filter((m) => m.declaration !== "READY").length;
+  const clashes = machines.filter((m) => m.disagrees).length;
+
+  // "all working" counts only what THIS sheet says, so a group holding one
+  // machine the workshop has locked was headed "all working" — on the very
+  // filter whose job is to show that it isn't. The disagreement is part of
+  // the group's state, so it belongs in the group's line.
+  const note = [
+    down ? `${down} not working` : "",
+    clashes ? `${clashes} differ${clashes === 1 ? "s" : ""} from the handover` : "",
+  ].filter(Boolean).join(" · ") || "all working";
+
   return (
     <Card>
       <CardHeader
         title={`${title} · ${machines.length}`}
-        subtitle={down ? `${down} not working` : "all working"}
+        subtitle={note}
         icon={Icon}
-        tone={down ? "gold" : "emerald"}
+        tone={clashes ? "rose" : down ? "gold" : "emerald"}
       />
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
