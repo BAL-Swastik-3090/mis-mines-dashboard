@@ -39,11 +39,13 @@ import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from typing import Any
 
 import numpy as np
 from scipy import stats
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
@@ -516,13 +518,165 @@ def _completeness(recs: list[dict], cov: dict) -> list[dict]:
     return [{"field": f, "pct": p} for f, p in sorted(rows, key=lambda x: -x[1])]
 
 
+# ── Breakdown events: the Why-Why register, then SAP where it has no entries ──
+#
+# The Why-Why register (MPICC) carries the root-cause analysis of each
+# breakdown, but maintenance files it after the event, and it can lag the
+# calendar by weeks: on 7 Dec 2026 it ended at 31 Oct, so a November filter
+# emptied every breakdown panel although SAP held 75 November breakdowns.
+#
+# So: for the part of the period the register covers, the register (with its
+# RCA); for any part it does not, the SAP maintenance notifications themselves
+# (IW29, type M2, the mine's plant and work centre -- the same selection the
+# LCM screen uses), with SAP's own RCFA code as the root cause. Each source's
+# span is returned, and the page says which panel figures came from where.
+#
+# Both are read from PostgreSQL (mpicc.*, sap_odata_api.*), not the shared
+# MySQL: only planning and tipper data are to be read from MySQL.
+_REG_A = "mpicc.mpicc_whywhy_analysis"
+_REG_R = "mpicc.mpicc_whywhy_rows"
+_SAP_N = "sap_odata_api.zpm_iw29_notifications"
+
+
+def _reg_extent(pg: Session) -> tuple[date | None, date | None]:
+    r = pg.execute(text(f"SELECT MIN(breakdown_date), MAX(breakdown_date) FROM {_REG_A}")).fetchone()
+    return (r[0], r[1]) if r else (None, None)
+
+
+def _reg_records(pg: Session, f: date, t: date) -> list[dict]:
+    rows = pg.execute(text(f"""
+        SELECT a.id, a.notification_no, a.equipment_desc, a.breakdown_date,
+               a.shift, a.breakdown_start_time, a.breakdown_duration_hr,
+               a.total_cost, a.breakdown_description, a.immediate_action,
+               a.rca_category, a.rca_sub_category, a.problem_who,
+               TRIM(COALESCE(w.why1_a, '')) AS why1,
+               TRIM(COALESCE(w.why1_q, '')) AS why1q
+          FROM {_REG_A} a
+          LEFT JOIN {_REG_R} w ON w.whywhy_id = a.id
+         WHERE a.breakdown_date BETWEEN :f AND :t"""), {"f": f, "t": t}).fetchall()
+    out = [dict(r._mapping) for r in rows]
+    for r in out:
+        r["_src"] = "register"
+    return out
+
+
+def _hhmmss(v) -> dt_time:
+    s = re.sub(r"\D", "", str(v or ""))[:6].ljust(6, "0")
+    try:
+        return dt_time(int(s[0:2]) % 24, int(s[2:4]) % 60, int(s[4:6]) % 60)
+    except ValueError:
+        return dt_time(0, 0)
+
+
+def _covers(s: dict, tm: dt_time) -> bool:
+    a, b = s["start_time"], s["end_time"]
+    return (a <= tm < b) if not s["crosses_midnight"] else (tm >= a or tm < b)
+
+
+def _rotating(cal: list[dict]) -> list[dict]:
+    """Drop overlay shifts (the office 'General shift'): a shift every quarter-
+    hour of which some other shift also covers. What is left is the A/B/C
+    rotation the register's shift column uses."""
+    grid = [dt_time(h, m) for h in range(24) for m in (0, 15, 30, 45)]
+    keep = []
+    for s in cal:
+        others = [o for o in cal if o is not s]
+        if any(_covers(s, g) and not any(_covers(o, g) for o in others) for g in grid):
+            keep.append(s)
+    return keep or cal
+
+
+def _shift_of(cal: list[dict], d: date, tm: dt_time) -> str:
+    # The calendar version in force on d; before the calendar's first version
+    # (it was entered on 18 Sep 2026), the earliest one.
+    live = [s for s in cal if not (s["valid_from"] and s["valid_from"] > d) and not (s["valid_to"] and s["valid_to"] < d)]
+    if not live:
+        first = min((s["valid_from"] for s in cal if s["valid_from"]), default=None)
+        live = [s for s in cal if s["valid_from"] == first] or cal
+    for s in live:
+        if _covers(s, tm):
+            return s["code"]
+    return ""
+
+
+def _sap_records(pg: Session, f: date, t: date) -> list[dict]:
+    from app.services.lcm import PLANT, WORK_CENTRE
+    cal = [dict(r._mapping) for r in pg.execute(text(
+        "SELECT code, start_time, end_time, crosses_midnight, valid_from, valid_to "
+        "FROM minehub.shift_calendar WHERE location_id IS NULL ORDER BY start_time"))]
+    cal = _rotating(cal)
+    rows = pg.execute(text(f"""
+        SELECT notification, desc_tech_object, malfunction_start, malfunction_start_time,
+               malfunction_end, malfunction_end_time, description, coding_code_text
+          FROM {_SAP_N}
+         WHERE maintenance_plant = :p AND notification_type = 'M2' AND main_work_center = :w
+           AND malfunction_start BETWEEN :f AND :t"""),
+        {"p": PLANT, "w": WORK_CENTRE, "f": f, "t": t}).fetchall()
+    # A notification still open is counted to the end of the window (or now),
+    # the portal's rule for downtime (services/breakdown.py).
+    cap = min(datetime.combine(t + timedelta(days=1), dt_time(0)), datetime.now())
+    out = []
+    for r in rows:
+        st_t = _hhmmss(r.malfunction_start_time)
+        start = datetime.combine(r.malfunction_start, st_t)
+        end = datetime.combine(r.malfunction_end, _hhmmss(r.malfunction_end_time)) if r.malfunction_end else cap
+        end = min(end, cap)
+        cause = (r.coding_code_text or "").strip()
+        out.append({
+            "id": None, "notification_no": (r.notification or "").lstrip("0") or None,
+            "equipment_desc": r.desc_tech_object, "breakdown_date": r.malfunction_start,
+            "shift": _shift_of(cal, r.malfunction_start, st_t), "breakdown_start_time": st_t,
+            "breakdown_duration_hr": round(max(0.0, (end - start).total_seconds() / 3600), 3),
+            "total_cost": None, "breakdown_description": r.description, "immediate_action": None,
+            "rca_category": cause.title() if cause else None, "rca_sub_category": None,
+            "problem_who": None, "why1": "", "why1q": "", "_src": "sap",
+        })
+    return out
+
+
+def _bd_records(fd: date, td: date) -> tuple[list[dict], dict]:
+    """Breakdown events for [fd, td] and the window they describe."""
+    from app import minehub_db
+    win = {"from": None, "to": None, "extent_from": None, "extent_to": None,
+           "clamped": False, "no_overlap": False, "empty": True, "sources": []}
+    if minehub_db.SessionLocal is None:
+        return [], win
+    with minehub_db.SessionLocal() as pg:
+        lo, hi = _reg_extent(pg)
+        win.update({"extent_from": lo, "extent_to": hi})
+        recs: list[dict] = []
+        spans: list[tuple[str, date, date]] = []
+        if lo is not None and max(fd, lo) <= min(td, hi):
+            spans.append(("register", max(fd, lo), min(td, hi)))
+        # The parts of the period the register does not reach.
+        if lo is None:
+            spans.append(("sap", fd, td))
+        else:
+            if fd < lo:
+                spans.append(("sap", fd, min(td, lo - timedelta(days=1))))
+            if td > hi:
+                spans.append(("sap", max(fd, hi + timedelta(days=1)), td))
+        for src, a, b in spans:
+            got = _reg_records(pg, a, b) if src == "register" else _sap_records(pg, a, b)
+            got = [r for r in got if _f(r.get("breakdown_duration_hr")) > 0]
+            recs += got
+            win["sources"].append({"source": src, "from": a, "to": b, "n": len(got)})
+    if recs:
+        win.update({"from": min(s["from"] for s in win["sources"]), "to": max(s["to"] for s in win["sources"]),
+                    "empty": False})
+        win["clamped"] = (win["from"], win["to"]) != (fd, td)
+    else:
+        win["no_overlap"] = True
+    return recs, win
+
+
 def _breakdowns(db: Session, fd: date, td: date, cov: dict) -> dict:
-    w = ww.resolve_window(db, fd, td)
-    base = {"window": {k: (str(v) if isinstance(v, date) else v) for k, v in w.items()}}
+    recs, w = _bd_records(fd, td)
+    base = {"window": {k: (str(v) if isinstance(v, date) else v) for k, v in w.items() if k != "sources"}}
+    base["window"]["sources"] = [{**s, "from": str(s["from"]), "to": str(s["to"])} for s in w["sources"]]
     if w.get("empty"):
         return {**base, "n": 0}
     f, t = w["from"], w["to"]
-    recs = [r for r in ww._records(db, f, t) if _f(r.get("breakdown_duration_hr")) > 0]
     n = len(recs)
     if n < 3:
         return {**base, "n": n}

@@ -366,6 +366,7 @@ PREFIX_PAGE: tuple[tuple[str, str | None], ...] = (
     ("/api/shifting", None),
     ("/api/dewatering-entry", None),  # MUST stay above /api/dewatering
     ("/api/hourly-production", None),
+    ("/api/daily-shift-report", None),
 
     # ── TWO READS THE EST ACTUAL FORM CANNOT DO WITHOUT ────────────────────
     # The form exists to set the mine's own estimate against what SAP has
@@ -397,6 +398,8 @@ PREFIX_PAGE: tuple[tuple[str, str | None], ...] = (
     # Six Sigma Analysis: gated by its own permission, dashboard.sixsigma, in
     # main.py's _PERMISSION_RULES (migration 150) -- no longer the MIS page.
     ("/api/six-sigma", None),
+    # Hourly Production MIS: its own permission, dashboard.hourly (migration 151).
+    ("/api/hourly-mis", None),
     # Ferrochrome output and its composite analysis, read-only over SAP.
     ("/api/plant-output", "mis"),
     ("/api/fuel-management", "fuel-management"),

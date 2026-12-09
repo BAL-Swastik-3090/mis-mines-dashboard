@@ -580,8 +580,12 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/api/shifting", ("shifting.view", "shifting.edit")),
     ("/api/dewatering-entry", ("dewatering.view", "dewatering.edit")),
     ("/api/hourly-production", ("hourly.view", "hourly.edit", "hourly.manage")),
+    ("/api/daily-shift-report", ("dsr.view", "dsr.edit", "dsr.manage")),
     # Six Sigma Analysis: its own permission (migration 150), not dashboard.mis.
     ("/api/six-sigma", ("dashboard.sixsigma",)),
+    # Hourly Production MIS: its own permission (migration 151) -- the KAM
+    # scorecard rates named people, so not everyone who types the sheet.
+    ("/api/hourly-mis", ("dashboard.hourly",)),
 
     # The day-wise SAP figures the Est Actual form compares against. The MIS
     # dashboard's own right comes first and is unchanged; the two entry codes
@@ -925,3 +929,7 @@ app.include_router(cost_plan.router)       # self-prefixed: /api/cost-plan
 app.include_router(costing.router,       prefix="/api/costing", tags=["Product Costing"])
 from app.routers import six_sigma  # noqa: E402
 app.include_router(six_sigma.router)       # self-prefixed: /api/six-sigma
+from app.routers import hourly_mis  # noqa: E402
+app.include_router(hourly_mis.router)      # self-prefixed: /api/hourly-mis (migration 151)
+from app.routers import daily_shift_report  # noqa: E402
+app.include_router(daily_shift_report.router)  # Daily Entry Hub: daily shift report (migration 152)

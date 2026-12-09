@@ -152,6 +152,14 @@ export default function SixSigmaSection() {
               this period. Pick dates inside that range to see them.
             </Alert>
           )}
+          {w?.sources?.some((s) => s.source === "sap") && phase !== "define" && (
+            <Alert tone="info">
+              Breakdown panels: {w.sources.map((s) => `${niceDate(s.from)} – ${niceDate(s.to)} from ${s.source === "sap"
+                ? "SAP maintenance notifications (IW29 · M2), root cause = SAP's RCFA code"
+                : "the Why-Why register, with its root-cause analysis"} (${s.n} breakdowns)`).join("; ")}.
+              {w.extent_to && <> The Why-Why register has entries up to {niceDate(w.extent_to)}; later breakdowns are read from SAP until their Why-Why is filed.</>}
+            </Alert>
+          )}
           {w?.clamped && !w.no_overlap && (
             <Alert tone="info">Breakdown panels use the register&apos;s overlap with this period: {niceDate(w.from!)} – {niceDate(w.to!)}.</Alert>
           )}
