@@ -42,7 +42,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db
-from app.routers.rom_entry import _mrl
+from app.routers.rom_entry import _mrl, _part
 from app.services import rom_stack as st
 
 router = APIRouter(prefix="/api/rom-stack", tags=["ROM Stack"])
@@ -238,6 +238,23 @@ def _clean_line(item: dict, i: int) -> dict:
                 400, f"{where}: the mRL should be a bench level like 80, or a "
                      f"span like 80-82.")
 
+    # The three grid parts of the block number. Same rules as the ROM entry
+    # form they are fetched from (migration 146): all three or none, never
+    # without a bench, and kept exactly as typed.
+    xyz = [_part(item.get(k)) for k in ("block_x", "block_y", "block_z")]
+    if any(xyz) and not all(xyz):
+        raise HTTPException(
+            400, f"{where}: a block number needs all three of x, y and z. "
+                 f"Fill the rest in, or clear all three.")
+    if all(xyz) and mrl is None:
+        raise HTTPException(
+            400, f"{where}: a block number starts with the mRL — type the "
+                 f"bench, or clear x, y and z.")
+    over = [n for n, v in zip("xyz", xyz) if v and len(v) > 20]
+    if over:
+        raise HTTPException(
+            400, f"{where}: {', '.join(over)} is longer than 20 characters.")
+
     dest = str(item.get("destination")
                or st.DEFAULT_DESTINATION).strip().upper()
     if dest not in st.DESTINATIONS:
@@ -254,6 +271,9 @@ def _clean_line(item: dict, i: int) -> dict:
         "block_mrl": mrl,
         "block_cr2o3_pct": _num(item, "block_cr2o3_pct", "block Cr2O3%",
                                 where, False, 0, 100),
+        "block_x": xyz[0],
+        "block_y": xyz[1],
+        "block_z": xyz[2],
         "cr2o3_pct": _num(item, "cr2o3_pct", "Cr2O3%", where, True, 0, 100),
         "feo_pct": _num(item, "feo_pct", "FeO%", where, True, 0, 100),
         "moisture_pct": _num(item, "moisture_pct", "moisture", where,
@@ -378,7 +398,8 @@ def save_stack(request: Request, body: dict = Body(...),
     rom_ids = [ln["rom_id"] for ln in lines if ln["rom_id"]]
     samples = {r["rom_id"]: dict(r) for r in pg.execute(text("""
         SELECT rom_id, on_date, shift, location_id, moisture_pct,
-               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct, destination
+               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct, destination,
+               block_x, block_y, block_z
           FROM minehub.mines_rom_entry WHERE rom_id = ANY(:ids)
     """), {"ids": rom_ids or [0]}).mappings()} if rom_ids else {}
 
@@ -404,7 +425,8 @@ def save_stack(request: Request, body: dict = Body(...),
         # up as an amended line exactly as overtyping a grade does.
         ln["amended"] = st.changed(
             s, ln, ("cr2o3_pct", "feo_pct", "moisture_pct",
-                    "block_mrl", "block_cr2o3_pct", "destination"))
+                    "block_mrl", "block_cr2o3_pct", "destination",
+                    "block_x", "block_y", "block_z"))
 
     # ── the stack itself ────────────────────────────────────────────────────
     # Already read above, because the material it is decides what shape the
@@ -471,8 +493,8 @@ def save_stack(request: Request, body: dict = Body(...),
 
         before = {r["line_id"]: dict(r) for r in pg.execute(text("""
             SELECT line_id, rom_id, on_date, shift, location_id,
-                   block_mrl, block_cr2o3_pct, cr2o3_pct, feo_pct,
-                   moisture_pct, qty_mt
+                   block_mrl, block_cr2o3_pct, block_x, block_y, block_z,
+                   cr2o3_pct, feo_pct, moisture_pct, qty_mt
               FROM minehub.mines_rom_stack_line WHERE stack_id = :s
         """), {"s": stack_id}).mappings()}
 
@@ -491,6 +513,8 @@ def save_stack(request: Request, body: dict = Body(...),
                            shift = :shift, location_id = :location_id,
                            block_mrl = :block_mrl,
                            block_cr2o3_pct = :block_cr2o3_pct,
+                           block_x = :block_x, block_y = :block_y,
+                           block_z = :block_z,
                            cr2o3_pct = :cr2o3_pct, feo_pct = :feo_pct,
                            moisture_pct = :moisture_pct, qty_mt = :qty_mt,
                            destination = :destination, amended = :amended,
@@ -506,11 +530,13 @@ def save_stack(request: Request, body: dict = Body(...),
                 pg.execute(text("""
                     INSERT INTO minehub.mines_rom_stack_line
                            (stack_id, rom_id, on_date, shift, location_id,
-                            block_mrl, block_cr2o3_pct, cr2o3_pct, feo_pct,
+                            block_mrl, block_cr2o3_pct,
+                            block_x, block_y, block_z, cr2o3_pct, feo_pct,
                             moisture_pct, qty_mt, destination, amended,
                             entry_id, updated_by)
                     VALUES (:s, :rom_id, :on_date, :shift, :location_id,
-                            :block_mrl, :block_cr2o3_pct, :cr2o3_pct, :feo_pct,
+                            :block_mrl, :block_cr2o3_pct,
+                            :block_x, :block_y, :block_z, :cr2o3_pct, :feo_pct,
                             :moisture_pct, :qty_mt, :destination, :amended,
                             :a, :a)
                 """), {**ln, "s": stack_id, "a": actor})
@@ -582,8 +608,8 @@ def remove(request: Request, stack_id: int,
     try:
         lines = [dict(r) for r in pg.execute(text("""
             SELECT line_id, rom_id, on_date, shift, location_id,
-                   block_mrl, block_cr2o3_pct, cr2o3_pct, feo_pct,
-                   moisture_pct, qty_mt
+                   block_mrl, block_cr2o3_pct, block_x, block_y, block_z,
+                   cr2o3_pct, feo_pct, moisture_pct, qty_mt
               FROM minehub.mines_rom_stack_line WHERE stack_id = :s
         """), {"s": stack_id}).mappings()]
         # Every line into the log before the cascade takes them, so a deletion

@@ -181,11 +181,13 @@ buyer AS (
 ),
 -- An approver is recorded as an email address. The meeting uses names.
 approver AS (
-    SELECT lower(TRIM(e.emailid)) AS emailid,
-           min(TRIM(e.empname))   AS approver_name,
-           min(TRIM(e.empdept))   AS approver_dept
-      FROM sap_odata_api.sap_employee_details e
-     WHERE COALESCE(TRIM(e.emailid), '') <> ''
+    -- The view, not the SAP table: it COALESCEs HR's official_email over the
+    -- SAP one, which resolves a few more approvers than the feed alone.
+    SELECT lower(TRIM(e.email)) AS emailid,
+           min(TRIM(e.empname))     AS approver_name,
+           min(TRIM(e.department))  AS approver_dept
+      FROM balcorpdb.v_employee_master e
+     WHERE COALESCE(TRIM(e.email), '') <> ''
      GROUP BY 1
 )
 SELECT pr.*,

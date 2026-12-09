@@ -192,6 +192,24 @@ def read_plan(request: Request,
     }
 
 
+@router.get("/plan/months")
+def plan_months(request: Request,
+                which: str = Query("plan", pattern="^(plan|actual)$"),
+                db: Session = Depends(get_minehub_db)) -> dict:
+    """What is on record, so the screen can offer it instead of guessing.
+
+    VIEW, not EDIT. This is the read side -- day counts and totals for months
+    already stored -- and somebody who may look at the figures may look at
+    which months exist. The upload paths stay on EDIT.
+    """
+    perm.require_any(request, (VIEW, EDIT), "read the shifting figures")
+    table = "shifting_plan" if which == "plan" else "shifting_actual"
+    return {"which": which, "unit": svc.UNIT,
+            "materials": list(svc.MATERIALS),
+            "labels": {m: svc.LABELS[m] for m in svc.MATERIALS},
+            "months": svc.months_on_record(db, table)}
+
+
 @router.post("/plan/preview")
 async def preview_plan(request: Request,
                        year: int = Query(..., ge=2020, le=2100),

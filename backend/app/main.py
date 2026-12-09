@@ -800,6 +800,7 @@ from app.routers import rom_stack
 from app.routers import fecr_rates
 from app.routers import desilting_plan
 from app.routers import plan_entry
+from app.routers import location_master
 from app.routers import shifting
 from app.routers import dewatering_entry
 from app.routers import hourly_production  # noqa: E402
@@ -862,6 +863,7 @@ app.include_router(rom_stack.router)
 app.include_router(fecr_rates.router)
 app.include_router(desilting_plan.router)
 app.include_router(plan_entry.router)
+app.include_router(location_master.router)
 app.include_router(shifting.router)
 app.include_router(dewatering_entry.router)
 app.include_router(hourly_production.router)   # Daily Entry Hub: hourly production (migration 146)
@@ -878,6 +880,10 @@ app.include_router(plant_output.router)
 app.include_router(usage.router)
 app.include_router(live_alerts.router)
 app.include_router(access.router)
+# Email Access — the Access Control tab that decides who is mailed the
+# exported Executive Summary. Self-prefixed: /api/report-email
+from app.routers import report_email          # noqa: E402
+app.include_router(report_email.router)
 app.include_router(ev_vehicle.router)      # self-prefixed: /api/ev
 app.include_router(cost_plan.router)       # self-prefixed: /api/cost-plan
 app.include_router(costing.router,       prefix="/api/costing", tags=["Product Costing"])

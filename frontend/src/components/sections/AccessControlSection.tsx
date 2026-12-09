@@ -13,16 +13,20 @@
  * from yourself.
  */
 import React, { useEffect, useMemo, useState } from "react";
-import { ShieldCheck, Users, KeyRound, History, LogIn } from "lucide-react";
+import { ShieldCheck, Users, KeyRound, History, LogIn, MailCheck } from "lucide-react";
 import { useAuth } from "@/contexts/useAuth";
 import UsersPanel from "@/components/minehub/UsersPanel";
 import RolesPanel from "@/components/minehub/RolesPanel";
 import AuditPanel from "@/components/minehub/AuditPanel";
 import SignInAttemptsPanel from "@/components/minehub/SignInAttemptsPanel";
+import EmailAccessPanel from "@/components/minehub/EmailAccessPanel";
 
-type TabId = "users" | "roles" | "audit" | "attempts";
+type TabId = "users" | "roles" | "audit" | "attempts" | "email";
 
-const TABS: { id: TabId; label: string; icon: React.ElementType; hint: string }[] = [
+const TABS: { id: TabId; label: string; icon: React.ElementType; hint: string;
+              /** The permission that reveals the tab. Everything without one
+               *  rides on access.users.view, which already gates the screen. */
+              needs?: string }[] = [
   { id: "users", label: "People & Access", icon: Users,
     hint: "Who can sign in, and what each person may do" },
   { id: "roles", label: "Roles", icon: KeyRound,
@@ -34,6 +38,12 @@ const TABS: { id: TabId; label: string; icon: React.ElementType; hint: string }[
   // They are asked by the same people and are not the same question.
   { id: "attempts", label: "Sign-in Attempts", icon: LogIn,
     hint: "Every attempt and why it was refused — the password is never recorded" },
+  // An access decision the roles screen cannot express. A permission governs
+  // who may OPEN a page; the exported Executive Summary has left the dashboard,
+  // and nothing checks a permission once an attachment is in somebody's inbox.
+  { id: "email", label: "Email Access", icon: MailCheck,
+    needs: "report.email.view",
+    hint: "Who is posted the Executive Summary, and when it goes out" },
 ];
 
 export default function AccessControlSection() {
@@ -41,9 +51,18 @@ export default function AccessControlSection() {
   const [tab, setTab] = useState<TabId>("users");
 
   const mayView = can("access.users.view");
-  const active = useMemo(() => TABS.find((t) => t.id === tab), [tab]);
 
-  useEffect(() => { if (!mayView) setTab("users"); }, [mayView]);
+  /* Administering access and being allowed to decide who is MAILED the mine's
+     figures are different grants, and the second is the narrower one. A tab
+     that is there but answers 403 is worse than no tab. */
+  const tabs = useMemo(() => TABS.filter((t) => !t.needs || can(t.needs)), [can]);
+  const active = useMemo(() => tabs.find((t) => t.id === tab), [tabs, tab]);
+
+  useEffect(() => {
+    if (!mayView) { setTab("users"); return; }
+    // A permission can be revoked while the screen is open.
+    if (!tabs.some((t) => t.id === tab)) setTab("users");
+  }, [mayView, tabs, tab]);
 
   if (!mayView) {
     return (
@@ -68,7 +87,7 @@ export default function AccessControlSection() {
       </div>
 
       <div className="flex flex-wrap gap-1 border-b border-border">
-        {TABS.map((t) => {
+        {tabs.map((t) => {
           const Icon = t.icon;
           const on = t.id === tab;
           return (
@@ -88,6 +107,7 @@ export default function AccessControlSection() {
       {tab === "roles" && <RolesPanel />}
       {tab === "audit" && <AuditPanel />}
       {tab === "attempts" && <SignInAttemptsPanel />}
+      {tab === "email" && <EmailAccessPanel />}
     </div>
   );
 }

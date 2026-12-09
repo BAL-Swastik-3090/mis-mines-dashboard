@@ -50,8 +50,10 @@ def production_summary(
     # twice, once for the figure and once inside its own percentage.
     silt_plan = desilting_plan.plan_for(from_date, to_date)
     silt_plan_mtd = round(sum(silt_plan.values()), 3) if silt_plan else None
-    silt_td = svc.get_desilt_actual(db, to_date, to_date)
-    silt_mtd = svc.get_desilt_actual(db, from_date, to_date)
+    # One read for the whole range: the day is picked out of the same map the
+    # month is summed from, so the two can never disagree about a day.
+    silt = svc.get_desilt_filled(from_date, to_date)
+    silt_td, silt_mtd = silt["td"], silt["mtd"]
 
     def pct(a, p):
         return round(a / p * 100, 1) if p and p != 0 and a is not None else None
@@ -93,24 +95,32 @@ def production_summary(
             mtd_pct      = pct(mtd["cob_actual"], mtd["cob_plan"]),
             unit         = "MT",
         ),
-        # DE-SILTING'S PLAN COMES OUT OF POSTGRES, not balcorpdb: the mine
-        # uploads it a month at a time into minehub.desilting_plan, so it is
-        # read as a {date: CuM} map and summed here. A month nobody has
-        # uploaded -- and a Postgres that cannot be reached -- leaves these
-        # None, which is the blank this card carried before the upload existed.
+        # DE-SILTING TAKES BOTH ITS NUMBERS FROM POSTGRES, neither from
+        # balcorpdb. The plan is uploaded a month at a time into
+        # minehub.desilting_plan and read as a {date: CuM} map. The actual is
+        # the IMOS feed topped up, day by day, from the figure the mine types
+        # into the MIS variance form -- see svc.get_desilt_filled. Before that
+        # top-up this card read the feed alone, and when the feed stopped on
+        # 4 November it showed a dash through all of December while the
+        # Executive Summary, which already topped up, showed 1,192 CuM.
+        #
+        # A month nobody has uploaded -- and a Postgres that cannot be reached
+        # -- still leaves these None, which is the blank the card has always
+        # carried when there is genuinely nothing to show.
         de_silt = KpiCard(
             today_actual = silt_td,
             today_plan   = silt_plan.get(to_date),
-            # NOT `actual or 0`: get_desilt_actual returns None both when no
-            # de-silting was done and when IMOS has not filed the day, so a
-            # 0% here would report a failed day against a figure that may
-            # simply be late. No actual, no achievement — the same rule the
-            # Executive Summary's de-silting row follows.
+            # NOT `actual or 0`: the actual is None both when no de-silting was
+            # done and when neither source has filed the day, so a 0% here
+            # would report a failed day against a figure that may simply be
+            # late. No actual, no achievement — the same rule the Executive
+            # Summary's de-silting row follows.
             today_pct    = pct(silt_td, silt_plan.get(to_date)),
             mtd_actual   = silt_mtd,
             mtd_plan     = silt_plan_mtd,
             mtd_pct      = pct(silt_mtd, silt_plan_mtd),
             unit         = "CuM",
+            actual_source = silt["source"],
         ),
     )
 

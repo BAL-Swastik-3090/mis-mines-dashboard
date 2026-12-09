@@ -269,11 +269,17 @@ def _weighted(rows: list[dict], t: str = "tonnage", g: str = "cr2o3") -> float |
     return sum(float(r[t] or 0) * float(r[g] or 0) for r in rows) / tot
 
 
-def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
+def position(db: Session, pg: Session, as_on: date | None = None,
+             window: date | None = None) -> dict:
     """Declared reserve, what has come out since, and what is left.
 
     The shape of the mine's own sheet: an opening row, a depletion row and a
     closing row, three grades across, with a weighted total and a valuation.
+
+    `as_on` is the MORNING of the day asked about, so the position it returns
+    is the one the previous day's work left behind. `window` is the start of
+    the date filter the screen is showing, and decides which month the opening
+    row is stated at; see the comment below for what goes wrong without it.
     """
     as_on = as_on or date.today()
     decl = declaration(pg, as_on)
@@ -320,7 +326,28 @@ def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
     # viewing any day of November still opens at the 1 November declaration.
     # A survey filed mid-month wins over the month start, because a figure
     # somebody has just surveyed beats one derived from an older one.
-    month_start = as_on.replace(day=1)
+    #
+    # THE MONTH IS THE FILTER'S, NOT `as_on`'s. `as_on` is the morning AFTER
+    # the last day being reported, so a filter ending on the last day of a
+    # month lands on the first of the next one — and anchoring the opening
+    # there rolled the whole table forward into a month nobody had selected.
+    # Picking 1–30 November opened at 1 December, asked for production from
+    # 1 December to 30 November, got nothing back because the window runs
+    # backwards, and reported November as "no production posted". Picking
+    # 1 November – 6 December opened at 1 December too, and silently dropped
+    # November out of the depletion.
+    #
+    # So the anchor is the first of the month the FILTER starts in. `window`
+    # is that filter's start date; absent one — a caller that passes only
+    # `as_on` — it falls back to `as_on` and behaves exactly as before.
+    #
+    # The declaration is still resolved at `as_on`, not at the window start,
+    # and deliberately: a resurvey inside the selected range supersedes what
+    # came before it, and `max(base_date, ...)` below means the opening is
+    # then stated at the survey rather than at a range start the survey has
+    # overruled. An opening earlier than the declaration governing the closing
+    # figure would not be a position anybody could reconcile.
+    month_start = (window or as_on).replace(day=1)
     open_date: date = max(base_date, month_start)
     rolled = open_date > base_date
     carried = (depletion(db, base_date, open_date - timedelta(days=1))
@@ -367,6 +394,13 @@ def position(db: Session, pg: Session, as_on: date | None = None) -> dict:
         # derived. The survey date stays beside it so the screen can say where
         # a rolled-forward figure came from rather than present it as filed.
         "opening_on": open_date.isoformat(),
+        # THE LAST DAY COUNTED, which is what the closing row is named after.
+        # `as_on` is the morning after it, and the two are the same instant —
+        # but a table headed "1 Nov" to "1 Dec" for a November filter reads as
+        # though it has strayed into December, and that is the whole reason
+        # this was reported. Opening at the start of the first day, closing at
+        # the end of the last, is how every other period statement is written.
+        "closing_on": (as_on - timedelta(days=1)).isoformat(),
         "rolled_forward": rolled,
         "carried": {
             "from": base_date.isoformat(),

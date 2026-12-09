@@ -44,7 +44,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.services import auth as auth_svc
 from app.minehub_db import get_minehub_db
 from app.services import usage_sync
@@ -309,12 +308,7 @@ def usage(request: Request,
           day_to: date | None = Query(None),
           app_source: str = Query(APP),
           include_admins: bool = Query(False),
-          pg: Session = Depends(get_minehub_db),
-          # Still MySQL, and rightly: this is the SAP employee master, not the
-          # usage log. It is the one thing on this screen the mirror does not
-          # hold, because it is not ours to mirror and it is read by name, not
-          # scanned by range.
-          db: Session = Depends(get_db)) -> dict:
+          pg: Session = Depends(get_minehub_db)) -> dict:
     """Everything the page draws, in one request.
 
     One call rather than six. The page is read top to bottom in a meeting and
@@ -686,18 +680,31 @@ def usage(request: Request,
     #
     # EMPID there is zero-padded to eight digits, so the join is on the number:
     # '00003101' and '3101' are the same man and a string comparison says they
-    # are not. Cheap enough to read whole (1,259 rows) and matched in Python,
-    # which keeps the padding rule in one place instead of in every query.
+    # are not. Cheap enough to read whole and matched in Python, which keeps the
+    # padding rule in one place instead of in every query.
+    #
+    # MOVED OFF MySQL ON 7 DECEMBER 2026, from sap_employee_details_new to
+    # balcorpdb.v_employee_master on Postgres. _new had last been written to
+    # before the OData sync existed: every one of its 1,306 ids is in the view,
+    # 34 more people are there besides, and 68 rows carried a stale designation
+    # or a shortened name (one 'Dy Manager' who has been a Manager for some
+    # time). Nobody disappears from this screen; some people are now described
+    # correctly.
+    #
+    # The view, not the SAP table under it: it COALESCEs HR's own corrections
+    # in balcorpdb.employee_manual_details over the SAP feed, so a name typed
+    # by a person wins over a name typed by a sync.
     master: dict[str, dict] = {}
     try:
-        for r in db.execute(text("""
-            SELECT EMPID, EMPNAME, EMPDEPT, EMPDESG FROM sap_employee_details_new
+        for r in pg.execute(text("""
+            SELECT empid, empname, department, designation
+              FROM balcorpdb.v_employee_master
         """)).mappings().all():
-            key = str(r["EMPID"] or "").strip().lstrip("0")
+            key = str(r["empid"] or "").strip().lstrip("0")
             if key:
-                master[key] = {"name": (r["EMPNAME"] or "").strip() or None,
-                               "department": (r["EMPDEPT"] or "").strip() or None,
-                               "designation": (r["EMPDESG"] or "").strip() or None}
+                master[key] = {"name": (r["empname"] or "").strip() or None,
+                               "department": (r["department"] or "").strip() or None,
+                               "designation": (r["designation"] or "").strip() or None}
     except Exception:                                   # noqa: BLE001
         # A master that cannot be read costs names on a few rows; it must not
         # cost the page.
@@ -853,8 +860,7 @@ def person(emp_id: str, request: Request,
            day_from: date | None = Query(None),
            day_to: date | None = Query(None),
            app_source: str = Query(APP),
-           pg: Session = Depends(get_minehub_db),
-           db: Session = Depends(get_db)) -> dict:   # the SAP master only
+           pg: Session = Depends(get_minehub_db)) -> dict:
     """One person: every session, every screen, everything they changed.
 
     The first thing anybody asks of an aggregate is which of these rows is me,
@@ -928,17 +934,22 @@ def person(emp_id: str, request: Request,
     """), {"frm": frm, "to": to}).mappings().all()
         if _emp_of(e["recorded_by"]) == emp_id][:200]
 
-    m = db.execute(text("""
-        SELECT EMPNAME, EMPDEPT, EMPDESG FROM sap_employee_details_new
-         WHERE CAST(EMPID AS UNSIGNED) = :n
-    """), {"n": _int(emp_id)}).mappings().first() if emp_id.isdigit() else None
+    # Matched on the number, not the string: the master zero-pads and the
+    # session log does not. CAST(... AS UNSIGNED) was MySQL's spelling; ltrim
+    # on both sides says the same thing and does not fall over on an id that
+    # is not all digits.
+    m = pg.execute(text("""
+        SELECT empname, department, designation
+          FROM balcorpdb.v_employee_master
+         WHERE ltrim(empid, '0') = ltrim(:e, '0')
+    """), {"e": emp_id}).mappings().first() if emp_id.isdigit() else None
 
     return {
         "emp_id": emp_id,
-        "name": (who or {}).get("emp_name") or (m or {}).get("EMPNAME"),
-        "department": (who or {}).get("department") or (m or {}).get("EMPDEPT"),
+        "name": (who or {}).get("emp_name") or (m or {}).get("empname"),
+        "department": (who or {}).get("department") or (m or {}).get("department"),
         "role": (who or {}).get("role"),
-        "designation": (m or {}).get("EMPDESG"),
+        "designation": (m or {}).get("designation"),
         "sessions": sessions, "screens": screens, "changes": changes,
         "by_day": by_day,
     }

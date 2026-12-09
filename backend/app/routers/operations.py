@@ -111,8 +111,7 @@ def asset_candidates(asset_id: int, db: Session = Depends(get_minehub_db)) -> li
 
 # ── shifts ───────────────────────────────────────────────────────────────────
 @router.get("/shifts")
-def list_shifts(day: str | None = Query(None), db: Session = Depends(get_minehub_db),
-                corp: Session = Depends(get_db)) -> list[dict]:
+def list_shifts(day: str | None = Query(None), db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Shifts on a day — today unless asked otherwise."""
     on = day or date.today().isoformat()
     rows = db.execute(text("""
@@ -132,7 +131,7 @@ def list_shifts(day: str | None = Query(None), db: Session = Depends(get_minehub
         ORDER BY sc.start_time
     """), {"on": on}).mappings().all()
 
-    names = people.names_for(corp, [r["supervisor_emp_id"] for r in rows])
+    names = people.names_for(db, [r["supervisor_emp_id"] for r in rows])
     return [{**dict(r), "supervisor_name": names.get(r["supervisor_emp_id"])} for r in rows]
 
 
@@ -240,8 +239,7 @@ def close_shift(shift_instance_id: int, request: Request, body: dict = Body(defa
 
 
 @router.get("/shifts/{shift_instance_id}/board")
-def shift_board(shift_instance_id: int, db: Session = Depends(get_minehub_db),
-                corp: Session = Depends(get_db)) -> dict:
+def shift_board(shift_instance_id: int, db: Session = Depends(get_minehub_db)) -> dict:
     """Everything a supervisor needs before a shift starts, on one screen.
 
     Planned against available, present against eligible, what is blocked and
@@ -1063,8 +1061,7 @@ def get_hoto(hoto_id: int, db: Session = Depends(get_minehub_db)) -> dict:
 
 # ── exceptions ───────────────────────────────────────────────────────────────
 @router.get("/exceptions")
-def list_exceptions(status: str = Query("OPEN"), db: Session = Depends(get_minehub_db),
-                    corp: Session = Depends(get_db)) -> list[dict]:
+def list_exceptions(status: str = Query("OPEN"), db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Everything stopping planned work, in one queue."""
     rows = db.execute(text("""
         SELECT e.*, a.fleet_code, p.display_name AS operator_name, h.hoto_ref
@@ -1078,7 +1075,7 @@ def list_exceptions(status: str = Query("OPEN"), db: Session = Depends(get_mineh
                                  WHEN 'MEDIUM' THEN 2 ELSE 3 END, e.created_at DESC
         LIMIT 200
     """), {"st": status.upper()}).mappings().all()
-    names = people.names_for(corp, [r["raised_by"] for r in rows])
+    names = people.names_for(db, [r["raised_by"] for r in rows])
     return [{**dict(r), "raised_by_name": names.get(r["raised_by"])} for r in rows]
 
 

@@ -157,6 +157,42 @@ def read_month(db: Session, year: int, month: int) -> list[dict[str, Any]]:
     } for r in rows]
 
 
+def months_on_record(db: Session) -> list[dict[str, Any]]:
+    """Every month that has a stored plan, newest first.
+
+    WHY THIS IS NOT read_month IN A LOOP. The screen offers a month and a year
+    picker, which is fine for uploading -- you know which month you are
+    uploading -- and useless for looking back, because the picker cannot say
+    which months HAVE anything. Without this the only way to find November is
+    to select it and see. Three months are on record today; by next year there
+    will be fifteen, and cycling a picker to find them is not a feature.
+
+    GREATEST over COALESCE, not MAX(modified_at): a month whose rows have
+    never been revised has modified_at NULL on every row, and MAX of that is
+    NULL -- which would report the mine's oldest plans as never touched at
+    all. The row was touched when it was created; that is what created_at is.
+    """
+    rows = db.execute(text("""
+        SELECT date_trunc('month', plan_date)::date      AS m,
+               COUNT(*)                                  AS days,
+               SUM(plan_qty)                             AS total,
+               MIN(entry_id)                             AS entry_id,
+               MAX(GREATEST(created_at,
+                            COALESCE(modified_at, created_at))) AS touched
+        FROM   minehub.desilting_plan
+        GROUP  BY 1
+        ORDER  BY 1 DESC
+    """)).mappings().all()
+    return [{
+        "year":     r["m"].year,
+        "month":    r["m"].month,
+        "days":     int(r["days"]),
+        "total":    round(float(r["total"]), _QTY_DP),
+        "entry_id": r["entry_id"],
+        "touched":  r["touched"].isoformat() if r["touched"] else None,
+    } for r in rows]
+
+
 # ── parsing ─────────────────────────────────────────────────────────────────
 def _as_date(v: Any) -> date | None:
     """A cell read as a date, or None if it is not one.

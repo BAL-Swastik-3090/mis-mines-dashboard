@@ -228,6 +228,68 @@ def month_revision(db: Session, frm: date, to: date, table: str) -> int:
     """), {"frm": frm, "to": to}).scalar() or 0)
 
 
+def months_on_record(db: Session, table: str = "shifting_plan") -> list[dict[str, Any]]:
+    """Every month that has stored rows, newest first, with per-material totals.
+
+    WHY THIS IS NOT read_range IN A LOOP. The month and year pickers can name
+    any month; they cannot say which ones HOLD anything. Without this the only
+    way to find November is to select it and see, and by next year there are
+    fifteen months to try.
+
+    PER MATERIAL, NOT ONE NUMBER. A shifting month is three figures the mine
+    tracks separately -- LG, tailings, rehandling -- and a single total would
+    hide the case this is most useful for: a month uploaded from a sheet that
+    was missing one of the three columns. The strip shows the shape of the
+    month, so a column of zeroes is visible before anyone opens it.
+
+    GREATEST over COALESCE, not MAX(updated_date): a month never revised has
+    updated_date NULL on every row, and MAX of that is NULL -- which would
+    report the oldest plans as never touched at all. The row was touched when
+    it was entered; that is what entry_date is.
+    """
+    col = "plan_date" if table == "shifting_plan" else "actual_date"
+    rows = db.execute(text(f"""
+        SELECT date_trunc('month', {col})::date     AS m,
+               material,
+               COUNT(DISTINCT {col})                AS days,
+               SUM(qty_cum)                         AS total,
+               MAX(revision)                        AS revision,
+               MIN(entry_id)                        AS entry_id,
+               MAX(GREATEST(entry_date,
+                            COALESCE(updated_date, entry_date))) AS touched
+        FROM   minehub.{table}
+        GROUP  BY 1, 2
+    """)).fetchall()
+
+    # Folded in Python rather than a second pass of SQL: three materials a
+    # month is a handful of rows, and a crosstab in SQL would have to name the
+    # materials, which is the one thing MATERIALS already does.
+    out: dict[date, dict[str, Any]] = {}
+    for r in rows:
+        e = out.setdefault(r.m, {
+            "year": r.m.year, "month": r.m.month,
+            "days": 0, "revision": 0, "entry_id": r.entry_id,
+            "touched": None,
+            "totals": {m: 0.0 for m in MATERIALS},
+        })
+        e["days"] = max(e["days"], int(r.days))
+        e["revision"] = max(e["revision"], int(r.revision or 0))
+        if r.material in e["totals"]:
+            # FOUR, not three. qty_cum is numeric(14,4) and the mine's sheet
+            # divides a monthly target by the days in it -- 322.5806 a day.
+            # Rounding a column to 3 here would make the three columns add up
+            # to one figure and the days to another, and the gap would appear
+            # only in the third decimal of a month that is otherwise exact.
+            e["totals"][r.material] = round(float(r.total), 4)
+        t = r.touched.isoformat() if r.touched else None
+        if t and (e["touched"] is None or t > e["touched"]):
+            e["touched"] = t
+
+    for e in out.values():
+        e["total"] = round(sum(e["totals"].values()), 4)
+    return [out[k] for k in sorted(out, reverse=True)]
+
+
 def history(db: Session, frm: date | None = None, to: date | None = None,
             material: str | None = None, which: str = "plan",
             limit: int = 300) -> list[dict[str, Any]]:

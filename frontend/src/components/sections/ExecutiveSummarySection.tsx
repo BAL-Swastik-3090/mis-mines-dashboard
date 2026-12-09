@@ -346,6 +346,9 @@ type ReservePosition = {
   /** Where the opening row is stated. Equals declared_on inside the survey's
    *  own month; the first of the month being viewed after that. */
   opening_on?: string;
+  /** The last day counted — the day the closing row is named after. `as_on`
+   *  is the morning after it; the two are the same instant. */
+  closing_on?: string;
   rolled_forward?: boolean;
   carried: {
     from: string; to: string; days: number; est_days: number;
@@ -384,13 +387,20 @@ function nextDayISO(iso: string): string {
   return new Date(Date.UTC(y, m - 1, dd + 1)).toISOString().slice(0, 10);
 }
 
-function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
+function ReserveBlock({ reportDay, fromDay }:
+                      { reportDay?: string | null; fromDay?: string | null }) {
   const asOn = reportDay ? nextDayISO(reportDay) : undefined;
 
+  /* THE FILTER'S START GOES WITH IT, and the opening row is stated at the
+     first of THAT month. Without it the endpoint anchors on `asOn`, which is
+     the morning after the last reported day — so a filter ending on a month's
+     last day anchored a month too late and the table showed a period nobody
+     had asked for. See services/resource_reserve.py. */
   const q = useQuery<ReservePosition>({
-    queryKey: ["resource-reserve", asOn],
+    queryKey: ["resource-reserve", asOn, fromDay],
     queryFn: async () =>
-      (await api.get("/resource-reserve", { params: { as_on: asOn } })).data,
+      (await api.get("/resource-reserve",
+                     { params: { as_on: asOn, from_date: fromDay } })).data,
     enabled: Boolean(asOn),
     staleTime: 5 * 60 * 1000,
   });
@@ -447,8 +457,15 @@ function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
     },
     {
       key: "closing",
-      label: `Reserve as on ${niceDate(r.as_on)}`,
-      note: dep ? `after production to ${shortDay(dep.to)}` : undefined,
+      /* NAMED FOR THE LAST DAY COUNTED, not the morning after it. Opening at
+         the start of the first day and closing at the end of the last is how
+         a period is stated everywhere else on this page; heading a November
+         filter "1 Nov" to "1 Dec" read as though the table had wandered into
+         December, which is what was reported. Same instant, same figure. */
+      label: `Reserve as on ${niceDate(r.closing_on ?? r.as_on)}`,
+      note: dep && dep.days > 0
+        ? `after ${shortDay(dep.from)} – ${shortDay(dep.to)}`
+        : undefined,
       lines: r.closing,
       tonnage: r.totals.closing_tonnage,
       cr2o3: r.totals.closing_cr2o3,
@@ -465,7 +482,7 @@ function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
 
   return (
     <Card icon={icon} title={title}
-          sub={`as on ${niceDate(r.as_on)}`}>
+          sub={`as on ${niceDate(r.closing_on ?? r.as_on)}`}>
       <table className="w-full text-[12px] tabular-nums border-collapse">
         <thead>
           <tr className={THEAD}>
@@ -576,7 +593,7 @@ function ReserveBlock({ reportDay }: { reportDay?: string | null }) {
               + r.totals.opening_tonnage), 0)} MT less the{" "}
             {formatIndian(Math.round(r.carried.total), 0)} MT mined over the{" "}
             {r.carried.days} day{r.carried.days === 1 ? "" : "s"} to{" "}
-            {shortDay(r.carried.to)}, so this month opens where the last one
+            {shortDay(r.carried.to)}, so this period opens where the last one
             closed.{" "}
           </>
         )}
@@ -2485,7 +2502,7 @@ export default function ExecutiveSummarySection() {
     : "MTD";
 
   /* ── the HTML download ──────────────────────────────────────────────── */
-  const { label: dateRange, periodLabel } = useDateFilter();
+  const { label: dateRange, periodLabel, apiFrom } = useDateFilter();
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [htmlDone, setHtmlDone] = useState(false);
@@ -2702,7 +2719,7 @@ export default function ExecutiveSummarySection() {
               than the whole payload -- it fetches its own position from
               /api/resource-reserve, so the executive summary endpoint does not
               grow a block it would have to recompute on every call. */}
-          <ReserveBlock reportDay={d.report_day} />
+          <ReserveBlock reportDay={d.report_day} fromDay={apiFrom} />
 
           {/* ABOVE MINES PRODUCTION, where the mine asked for it: the one-line
               verdict on the month comes before the grade detail that explains

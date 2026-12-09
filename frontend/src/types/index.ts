@@ -317,6 +317,9 @@ export interface ProductionKpiCard {
   mtd_plan:     number | null;
   mtd_pct:      number | null;
   unit:         string;
+  /** Where the actual came from: 'IMOS', 'Entry' or 'IMOS+Entry'. Only the
+   *  de-silting card sets it — it is the only one with two sources. */
+  actual_source?: string | null;
   hg_actual?:   number | null;
   mg_actual?:   number | null;
   lg_actual?:   number | null;

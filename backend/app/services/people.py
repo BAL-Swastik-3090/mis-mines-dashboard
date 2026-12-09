@@ -6,11 +6,26 @@ An audit trail written in employee numbers is technically complete and
 practically unreadable: nobody reviewing a register recognises the person who
 changed it, so nobody checks.
 
-Names live in the MySQL employee master, which is a read-only source shared with
-every other application on the box and already close to its connection ceiling.
-So lookups are batched and cached, and a failure falls back to the id rather
-than failing the screen — a trail showing "3101" is worse than one showing the
-name, but far better than no trail.
+Names live in the employee master, a read-only source the platform shares with
+every other application. So lookups are batched and cached, and a failure falls
+back to the id rather than failing the screen — a trail showing "3101" is worse
+than one showing the name, but far better than no trail.
+
+MOVED OFF MySQL ON 7 DECEMBER 2026, onto `balcorpdb.v_employee_master` in
+Postgres. The old source was the MySQL copy of `sap_employee_details`; the two
+were compared row by row first — 1,340 ids on each side, none missing from
+either, not one differing name — so no audit trail reads differently.
+
+THE VIEW, NOT THE SAP TABLE UNDER IT. `v_employee_master` is
+`sap_odata_api.sap_employee_details` with `balcorpdb.employee_manual_details`
+COALESCEd over the top, so a name HR corrects by hand wins over the one SAP
+syncs. Today the two agree on all 1,340 names — a `sap_name_sync` run on
+7 December realigned the last six — but that is a fact about today, not a
+reason to read the table underneath. Point anything new at the view.
+
+Callers hand in a Postgres session. The columns are lower case there, which is
+why the SELECT names them that way; the view is schema-qualified rather than
+left to the search_path, so the query cannot quietly resolve somewhere else.
 """
 from __future__ import annotations
 
@@ -22,7 +37,7 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-EMP_TBL = "sap_employee_details"
+EMP_TBL = "balcorpdb.v_employee_master"
 _TTL = 300.0                       # names change rarely; five minutes is plenty
 _cache: dict[str, tuple[str, float]] = {}
 
@@ -40,13 +55,13 @@ def names_for(db: Session, emp_ids: list[str]) -> dict[str, str]:
         return out
 
     try:
-        stmt = text(f"SELECT EMPID, EMPNAME FROM {EMP_TBL} WHERE EMPID IN :ids").bindparams(
+        stmt = text(f"SELECT empid, empname FROM {EMP_TBL} WHERE empid IN :ids").bindparams(
             bindparam("ids", expanding=True))
         for row in db.execute(stmt, {"ids": missing}).mappings():
-            name = (row["EMPNAME"] or "").strip()
+            name = (row["empname"] or "").strip()
             if name:
-                out[row["EMPID"]] = name
-                _cache[row["EMPID"]] = (name, now)
+                out[row["empid"]] = name
+                _cache[row["empid"]] = (name, now)
     except Exception:                       # noqa: BLE001 — the id still works
         logger.warning("Could not read employee names; falling back to ids", exc_info=True)
 

@@ -480,7 +480,13 @@ export default function ProductionKpiStrip() {
       // why it is named differently — a blank here means nobody has uploaded
       // the month, not that a feed is late.
       sourcePlan: "Entry",
-      sourceActual: "IMOS",
+      // The actual has TWO sources and the label follows the figure rather
+      // than being asserted: the IMOS feed where it has filed a day, the
+      // mine's own MIS variance entry where it has not. It read a hardcoded
+      // "IMOS" before, which stayed "IMOS" through a December the feed never
+      // sent a row for. The fallback is only for an older backend that does
+      // not send the field.
+      sourceActual: data?.de_silt?.actual_source ?? "IMOS",
     },
   ];
 

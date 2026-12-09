@@ -27,7 +27,6 @@ from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db, test_connection
 from app.services import people
 
@@ -253,8 +252,7 @@ def update_asset_type(asset_type_id: int, request: Request, body: dict = Body(..
 def list_assets(q: str = Query(""), status: str = Query(""),
                 asset_type_id: int | None = Query(None),
                 propulsion: str = Query(""),
-                db: Session = Depends(get_minehub_db),
-                corp: Session = Depends(get_db)) -> list[dict]:
+                db: Session = Depends(get_minehub_db)) -> list[dict]:
     where, params = ["1=1"], {}
     if q.strip():
         where.append("(a.fleet_code ILIKE :q OR a.registration_no ILIKE :q "
@@ -324,7 +322,7 @@ def list_assets(q: str = Query(""), status: str = Query(""),
     # read it. "changed by 3101" is a row nobody recognises, so nobody checks
     # it. One batched lookup for the whole page, cached for five minutes, and
     # an id that has no name — IMPORT, or a leaver — simply keeps the id.
-    names = people.names_for(corp, [r["last_changed_by"] for r in rows])
+    names = people.names_for(db, [r["last_changed_by"] for r in rows])
     return [{**dict(r), "last_changed_name": names.get(r["last_changed_by"])}
             for r in rows]
 
@@ -1191,8 +1189,7 @@ def revert_asset(asset_id: int, request: Request, body: dict = Body(default={}),
 
 
 @router.get("/assets/{asset_id}/revisions")
-def asset_revisions(asset_id: int, db: Session = Depends(get_minehub_db),
-                    corp: Session = Depends(get_db)) -> list[dict]:
+def asset_revisions(asset_id: int, db: Session = Depends(get_minehub_db)) -> list[dict]:
     """The full history of one machine, newest first.
 
     Carries the name beside the employee id it was recorded against. The id is
@@ -1203,7 +1200,7 @@ def asset_revisions(asset_id: int, db: Session = Depends(get_minehub_db),
         "FROM asset_revision WHERE asset_id = :id ORDER BY changed_at DESC, revision_id DESC"
     ), {"id": asset_id}).mappings().all()
 
-    names = people.names_for(corp, [r["changed_by"] for r in rows])
+    names = people.names_for(db, [r["changed_by"] for r in rows])
     return [{**dict(r), "changed_by_name": names.get(r["changed_by"])} for r in rows]
 
 

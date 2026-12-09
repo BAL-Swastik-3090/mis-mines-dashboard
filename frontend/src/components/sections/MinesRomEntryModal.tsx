@@ -25,7 +25,7 @@
  * form — and the server folds case, so a second "PIT BOTTOM" comes back as
  * the existing "Pit Bottom" instead of becoming spelling eighty-six.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   X, Save, Loader2, AlertTriangle, Plus, Trash2, Hammer, Check,
@@ -58,6 +58,8 @@ type ApiRow = {
   trips: number | null; qty_mt: number | null;
   moisture_pct: number | null; cr2o3_pct: number | null; feo_pct: number | null;
   block_mrl: string | null; block_cr2o3_pct: number | null;
+  block_x: string | null; block_y: string | null; block_z: string | null;
+  block_number: string | null;
   block_entry_id: string | null; block_entry_date: string | null;
   rom_entry_id: string; ratio: number | null; awaiting_block: boolean;
   destination: Destination;
@@ -102,15 +104,28 @@ type Draft = {
   feo_pct: string;
   block_mrl: string;
   block_cr2o3_pct: string;
+  block_x: string;
+  block_y: string;
+  block_z: string;
   block_owner: string | null;
   destination: Destination;
 };
 
 let seq = 0;
+/* The block number as it reads, from the boxes as they stand — the same
+   assembly the server does on the way out (migration 146), so what the row
+   shows while it is being typed is what will come back after the save.
+   Nothing is stored: correcting the bench corrects every number under it. */
+const blockNumber = (r: Pick<Draft, "block_mrl" | "block_x" | "block_y" | "block_z">) => {
+  const p = [r.block_mrl, r.block_x, r.block_y, r.block_z].map((v) => v.trim());
+  return p.every(Boolean) ? p.join("-") : null;
+};
+
 const blankRow = (): Draft => ({
   key: `new-${++seq}`, rom_id: null, shift: "A", location_id: "",
   trips: "", qty_mt: "", moisture_pct: "", cr2o3_pct: "", feo_pct: "",
-  block_mrl: "", block_cr2o3_pct: "", block_owner: null,
+  block_mrl: "", block_cr2o3_pct: "",
+  block_x: "", block_y: "", block_z: "", block_owner: null,
   destination: "FINES",
 });
 
@@ -126,6 +141,9 @@ const toDraft = (r: ApiRow): Draft => ({
   feo_pct: r.feo_pct == null ? "" : String(r.feo_pct),
   block_mrl: r.block_mrl == null ? "" : String(r.block_mrl),
   block_cr2o3_pct: r.block_cr2o3_pct == null ? "" : String(r.block_cr2o3_pct),
+  block_x: r.block_x ?? "",
+  block_y: r.block_y ?? "",
+  block_z: r.block_z ?? "",
   block_owner: r.block_entry_id,
   // A row filed before the column existed comes back FINES from the server,
   // so the fallback here is for an older API only and never for a real row.
@@ -417,6 +435,18 @@ export default function MinesRomEntryModal({
           + `Cr₂O₃%. Leave both empty to clear it.`;
       if (bad(r.block_cr2o3_pct, 100))
         return `Row ${i + 1}: block Cr₂O₃% must be 0–100.`;
+      // The three grid parts travel together, and they hang off the bench.
+      // A block number with a hole in it — 80--3-5.4 — names nothing.
+      const xyz = [r.block_x, r.block_y, r.block_z].map((v) => v.trim());
+      if (xyz.some(Boolean) && !xyz.every(Boolean))
+        return `Row ${i + 1}: a block number needs all three of x, y and z. `
+          + `Fill the rest in, or clear all three.`;
+      if (xyz.every(Boolean) && !hasM)
+        return `Row ${i + 1}: a block number starts with the mRL — type the `
+          + `bench, or clear x, y and z.`;
+      const over = ["x", "y", "z"].filter((_, k) => xyz[k].length > 20);
+      if (over.length)
+        return `Row ${i + 1}: ${over.join(", ")} is longer than 20 characters.`;
     }
     return null;
   }, [rows]);
@@ -471,6 +501,9 @@ export default function MinesRomEntryModal({
             rom_id: r.rom_id,
             block_mrl: r.block_mrl.trim() || null,
             block_cr2o3_pct: num(r.block_cr2o3_pct),
+            block_x: r.block_x.trim() || null,
+            block_y: r.block_y.trim() || null,
+            block_z: r.block_z.trim() || null,
           }));
         if (payload.length) await api.put("/rom-entry/block", { rows: payload });
       }
@@ -576,7 +609,7 @@ export default function MinesRomEntryModal({
                 {/* The block pair is tinted as one group, because it is one
                     person's work and arrives after everything to its left. */}
                 <th className={`${TH} text-center bg-amber-50 border-x border-amber-200`}
-                    colSpan={2}>Block Model</th>
+                    colSpan={3}>Block Model</th>
                 <th className={`${TH} text-right w-[90px]`} rowSpan={2}>%Moisture<Req /></th>
                 <th className={`${TH} text-right w-[95px]`} rowSpan={2}>Cr<sub>2</sub>O<sub>3</sub>%<Req /></th>
                 <th className={`${TH} text-right w-[95px]`} rowSpan={2}>FeO%<Req /></th>
@@ -584,8 +617,12 @@ export default function MinesRomEntryModal({
                 <th className={`${TH} w-[1%]`} rowSpan={2} />
               </tr>
               <tr>
-                <th className={`${TH} text-right w-[80px] bg-amber-50 border-l border-amber-200`}>mRL</th>
-                <th className={`${TH} text-right w-[95px] bg-amber-50 border-r border-amber-200`}>
+                <th className={`${TH} text-center w-[80px] bg-amber-50 border-l border-amber-200`}>mRL</th>
+                {/* BETWEEN THE mRL AND THE GRADE, because it is built out of
+                    the mRL and reads left to right into it: the bench, then
+                    the three parts. */}
+                <th className={`${TH} text-center w-[165px] bg-amber-50`}>Block Number</th>
+                <th className={`${TH} text-center w-[95px] bg-amber-50 border-r border-amber-200`}>
                   Cr<sub>2</sub>O<sub>3</sub>%
                 </th>
               </tr>
@@ -707,6 +744,35 @@ export default function MinesRomEntryModal({
                              value={r.block_mrl}
                              onChange={(e) => set(r.key, "block_mrl", e.target.value)} />
                     </td>
+                    {/* THE NUMBER IS NOT TYPED, ITS PARTS ARE. The mRL on
+                        the left is shown as the prefix it is, so the cell
+                        reads as the block number itself — 80-2-3-5.4 — while
+                        only x, y and z can be edited. Three boxes rather than
+                        one, because the mine gave three values and a single
+                        box would make '2-3-5.4' one string nobody could
+                        correct a part of. */}
+                    <td className="py-1.5 px-1 bg-amber-50/60"
+                        title={blockNumber(r) ?? undefined}>
+                      <div className="flex items-center gap-[2px] font-mono text-[12px]">
+                        <span className={`max-w-[58px] truncate tabular-nums ${
+                                r.block_mrl.trim() ? "text-txt-secondary"
+                                                   : "text-txt-light italic"}`}
+                              title={r.block_mrl.trim() || "Type the mRL first"}>
+                          {r.block_mrl.trim() || "mRL"}
+                        </span>
+                        {(["block_x", "block_y", "block_z"] as const).map((k, i) => (
+                          <Fragment key={k}>
+                            <span className="text-txt-light">-</span>
+                            <input className={`${BOX} px-1 text-center`}
+                                   inputMode="decimal" disabled={!mayBlock}
+                                   aria-label={`Block number ${"xyz"[i]}`}
+                                   placeholder={"xyz"[i]}
+                                   value={r[k]}
+                                   onChange={(e) => set(r.key, k, e.target.value)} />
+                          </Fragment>
+                        ))}
+                      </div>
+                    </td>
                     <td className="py-1.5 px-1 bg-amber-50/60 border-r border-amber-200">
                       <input className={BOX} inputMode="decimal" disabled={!mayBlock}
                              aria-label="Block model Cr2O3 percent"
@@ -757,6 +823,10 @@ export default function MinesRomEntryModal({
                 <td className="py-2 pr-1 text-right"><Fig v={totals.trips} dp={2} strong /></td>
                 <td className="py-2 pr-1 text-right"><Fig v={totals.qty || null} dp={3} strong /></td>
                 <td className="py-2 px-1 bg-amber-50 border-l border-amber-200" />
+                {/* No total. A block number is a name, and names do not add
+                    up — the column stays blank rather than showing a count
+                    that would read as a figure about the ground. */}
+                <td className="py-2 px-1 bg-amber-50" />
                 <td className="py-2 px-1 text-right bg-amber-50 border-r border-amber-200">
                   <Fig v={totals.block} strong />
                 </td>
@@ -809,6 +879,16 @@ export default function MinesRomEntryModal({
             the parcel goes to the plant instead of being despatched as ore, and
             its tonnage leaves the Ore chain in AMIRA. A sample already on an ore
             stack cannot be marked COB; take it off that stack first.{" "}
+            <strong>The block number is built, not typed</strong> — it is the
+            mRL and the three grid parts joined by dashes, so{" "}
+            <strong className="font-mono">80-2-3-5.4</strong> is bench 80 at x
+            2, y 3, z 5.4, and a bench written as a span carries straight
+            through: <strong className="font-mono">85-95-3.5-7-5.4</strong>.
+            Type x, y and z only; the mRL in front of them is the one in the
+            column to the left, so correcting a bench corrects every block
+            number under it. All three parts or none, and the parts are kept
+            exactly as typed — a block number is a name, and 5.40 is not
+            rounded to 5.4 on somebody else&rsquo;s behalf.{" "}
             <strong>Block Model is filed separately by Geology</strong> and may
             be empty — nothing before November 2026 carries it at all. The{" "}
             <strong>mRL takes whatever the survey says</strong> — 80, 80-82,
