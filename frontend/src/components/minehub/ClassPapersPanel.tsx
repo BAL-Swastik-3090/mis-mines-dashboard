@@ -32,7 +32,7 @@
  * same day, rather than the first one surfacing whenever somebody happens to
  * file one.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check, ChevronDown, ChevronRight, ClipboardList, Loader2, Minus, Sparkles,
 } from "lucide-react";
@@ -115,6 +115,17 @@ export default function ClassPapersPanel({ onChanged }: { onChanged?: () => void
   const [draft, setDraft] = useState<Requirement>(null);
   const [note, setNote] = useState("");
   const [window_, setWindow] = useState("");
+
+  /* The answer opens below a grid two dozen rows tall, so clicking a cell
+     near the top did nothing a reader could see -- the cell took its ring
+     eight hundred pixels above the thing that had just appeared. */
+  const editorRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!sel || !editorRef.current) return;
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    editorRef.current.scrollIntoView({
+      block: "nearest", behavior: still ? "auto" : "smooth" });
+  }, [sel]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -323,6 +334,7 @@ export default function ClassPapersPanel({ onChanged }: { onChanged?: () => void
       </Card>
 
       {selected && (
+        <div ref={editorRef}>
         <Card tone="gold">
           <CardHeader
             title={`${selected.cls.name} · ${label(selected.dt)}`}
@@ -413,6 +425,7 @@ export default function ClassPapersPanel({ onChanged }: { onChanged?: () => void
             </div>
           </div>
         </Card>
+        </div>
       )}
 
       {!mayManage && (
