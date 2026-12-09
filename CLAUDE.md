@@ -13,19 +13,53 @@ and nothing anywhere says the definition was never written down. There is no
 symptom until somebody needs a second environment — and then the schema only
 exists in the one place nobody can copy it from.
 
-**What it has already cost.** Four tables are live in `minehub` with no
-migration behind them:
+**What it has already cost.** Four tables ran for months with no migration
+behind them — `desilting_plan` and the three `technoton_*` tables, 4.6
+million rows between them. They were finally written down in migration 099.
+**That table of four is no longer the live answer; ask the checker, not this
+file.** As of 9 December 2026 the live answer is three, and they belong to
+nobody in this repo:
 
-| Table | Rows |
-|---|---|
-| `desilting_plan` | 61 |
-| `technoton_gps` | 1,413,787 |
-| `technoton_man_utilization` | 2,126,084 |
-| `technoton_rest_equipment_utilization` | 1,074,648 |
+| Table | Rows | Created by |
+|---|---|---|
+| `asset_tag` | 7 | an unwritten `migration-157` |
+| `asset_tag_link` | 0 | the same |
+| `asset_type_document` | 0 | the same |
 
 Three more pairs nearly joined them and were caught at review in November
 2026 — the equipment excavation plan (migration 096) and the four shifting
 tables (098), each written after the fact by reading the live database back.
+Nine `dsr_*` and eight `mines_hourly_*` tables did the same through November
+and early December, and were declared on 9 December by migrations 146-153.
+
+**Numbers are not yours just because the repo has not used them.** On 9
+December 2026 the repo's highest file was 156 while the live database had
+already been written to by a `MIGRATION_162` — at 23:40 that same evening,
+creating `dsr_setting`. Numbers claimed live and never written down that day:
+`migration-152` and `MIGRATION_153` (since written and merged), then
+`migration-157` (`asset_tag`, 10:49) and `MIGRATION_162` (`dsr_setting`,
+23:40). Two branches also arrived at 146-151 independently, so those six
+numbers now each name two files.
+
+The repo is therefore NOT the high-water mark, and the gap is not a few
+numbers — it was six. Ask the database what has been claimed, not `ls`:
+
+```sql
+SELECT DISTINCT entry_id FROM minehub.dsr_location   -- and any new table
+UNION SELECT DISTINCT created_by FROM minehub.asset_tag;
+```
+
+`apply_migration.py` keys on the full filename, so nothing collides or is
+skipped, but within a shared number the files run in ALPHABETICAL order, not
+the order anybody intended.
+
+So: check the files AND the log, leave room above whatever you find, and say
+in the team channel which number you are taking before you write it.
+
+```bash
+ls minehub/migrations/ | tail -5
+python minehub/apply_migration.py --status | tail -3
+```
 
 **Writing one after the fact is not the same thing.** A migration recovered
 from a live database is a guess until it is proved. Both 096 and 098 were

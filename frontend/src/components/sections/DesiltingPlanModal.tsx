@@ -25,7 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Droplets, X, Upload, FileSpreadsheet, CheckCircle2, AlertTriangle,
-  ArrowLeft, Loader2, Trash2,
+  ArrowLeft, Loader2, Trash2, CalendarRange, Inbox,
 } from "lucide-react";
 import api from "@/lib/api";
 import { formatIndian } from "@/lib/utils";
@@ -63,8 +63,39 @@ interface StoredMonth {
   has_plan: boolean;
 }
 
+/** One row of the months-on-record strip. */
+interface MonthOnRecord {
+  year: number;
+  month: number;
+  days: number;
+  total: number;
+  entry_id: string;
+  touched: string | null;
+}
+
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July",
   "August", "September", "October", "November", "December"];
+
+const SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul",
+  "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** The mine writes dates day-first; the sheet it uploads does too. */
+function dmy(iso: string): string {
+  const [y, m, d] = iso.split("-");
+  return `${d}-${m}-${y}`;
+}
+
+/** Built from the parts, never `new Date(iso)`.
+ *  A bare ISO date is parsed as UTC midnight, and rendering that in a zone
+ *  behind UTC names the day before. IST is ahead so it would read correctly
+ *  here and wrong nowhere we run -- but the next person to reuse this helper
+ *  should not have to know that. */
+function weekday(iso: string): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  return WEEKDAY[new Date(y, m - 1, d).getDay()];
+}
 
 /** The month to offer first: the one the mine is working in. */
 function currentYM(): { y: number; m: number } {
@@ -147,6 +178,20 @@ export default function DesiltingPlanModal({
     staleTime: 10 * 1000,
   });
 
+  /* EVERY MONTH THAT HAS ANYTHING, not just the one selected.
+     The pickers above can name any month; they cannot say which ones hold a
+     plan. Without this, finding November means selecting it and seeing -- and
+     by next year there are fifteen months to try. Refetched after a submit or
+     a clear, because both change what is on record. */
+  const months = useQuery<{ months: MonthOnRecord[] }>({
+    queryKey: ["desilting-plan-months"],
+    queryFn: async () => (await api.get("/desilting-plan/months")).data,
+    enabled: open,
+    staleTime: 30 * 1000,
+  });
+
+  const onRecord = months.data?.months ?? [];
+
   const entered = stored.data?.rows?.[0];
   const lastTouched = useMemo(() => {
     const rows = stored.data?.rows ?? [];
@@ -195,6 +240,7 @@ export default function DesiltingPlanModal({
         "/desilting-plan", body, { params: { year, month } });
       setDone({ stored: data.stored, total: data.total });
       await stored.refetch();
+      await months.refetch();
       await onSaved();
     } catch (e) {
       const r = (e as { response?: { data?: { detail?: unknown } } }).response;
@@ -211,6 +257,7 @@ export default function DesiltingPlanModal({
       await api.delete("/desilting-plan", { params: { year, month } });
       reset();
       await stored.refetch();
+      await months.refetch();
       await onSaved();
     } catch {
       setError("That month could not be cleared.");
@@ -402,6 +449,146 @@ export default function DesiltingPlanModal({
                     <Trash2 size={12} /> Remove the stored {monthName} plan
                   </button>
                 )}
+
+                {/* ── what is already stored ─────────────────────────
+                    The screen could write a plan and never show one back. The
+                    header said "31 day(s) already stored" and the thirty-one
+                    days themselves were in the same response, unrendered: the
+                    only way to read back what had been uploaded was to open
+                    the spreadsheet it came from, which is the document this
+                    exists to replace. */}
+                <div className="mt-5 pt-4 border-t border-border-light">
+                  <div className="flex items-center gap-2 mb-2.5 flex-wrap">
+                    <CalendarRange size={14} className="text-info" />
+                    <span className="font-condensed font-bold text-[11px] text-navy tracking-widest uppercase">
+                      Plan on record
+                    </span>
+                    {months.isLoading && (
+                      <Loader2 size={12} className="animate-spin text-txt-light" />
+                    )}
+                    {onRecord.length > 0 && (
+                      <span className="text-[10px] text-txt-light">
+                        {onRecord.length} month(s) stored · pick one to read it back
+                      </span>
+                    )}
+                  </div>
+
+                  {/* The months themselves, newest first. Selecting one drives
+                      the SAME pickers the upload uses, so what you are looking
+                      at and what you would replace can never disagree. */}
+                  {onRecord.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mb-3">
+                      {onRecord.map((m) => {
+                        const on = m.year === year && m.month === month;
+                        return (
+                          <button
+                            key={`${m.year}-${m.month}`}
+                            onClick={() => { setYear(m.year); setMonth(m.month); }}
+                            aria-pressed={on}
+                            title={`${m.days} day(s), ${formatIndian(Math.round(m.total))} CuM`}
+                            className={`px-2.5 py-1 rounded border text-[11px] font-semibold transition-colors ${
+                              on
+                                ? "border-navy bg-navy text-white"
+                                : "border-border bg-white text-txt-secondary hover:border-navy hover:text-navy"
+                            }`}
+                          >
+                            {SHORT[m.month - 1]} {m.year}
+                            <span className={`ml-1.5 font-mono tabular-nums font-normal ${
+                              on ? "text-white/70" : "text-txt-light"
+                            }`}>
+                              {m.days}d
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* The day-wise rows for whichever month is selected. */}
+                  {stored.isLoading ? (
+                    <div className="flex items-center gap-2 px-3 py-6 text-[12px] text-txt-light
+                                    rounded border border-border-light bg-bg-soft">
+                      <Loader2 size={14} className="animate-spin" />
+                      Reading the stored {monthName} plan…
+                    </div>
+                  ) : stored.data?.has_plan ? (
+                    <>
+                      <div className="max-h-80 overflow-y-auto rounded border border-border-light">
+                        <table className="w-full text-[12px]">
+                          <thead className="sticky top-0 bg-bg-section z-10">
+                            <tr>
+                              <th className="px-3 py-1.5 text-left text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Date</th>
+                              <th className="px-3 py-1.5 text-left text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Day</th>
+                              <th className="px-3 py-1.5 text-right text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Plan (CuM)</th>
+                              <th className="px-3 py-1.5 text-right text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Revised</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {stored.data.rows.map((r) => (
+                              <tr key={r.plan_date} className="border-t border-border-light">
+                                <td className="px-3 py-1.5 font-mono tabular-nums text-txt-secondary whitespace-nowrap">
+                                  {dmy(r.plan_date)}
+                                </td>
+                                <td className="px-3 py-1.5 text-txt-light">
+                                  {weekday(r.plan_date)}
+                                </td>
+                                <td className="px-3 py-1.5 text-right">
+                                  <Qty v={r.plan_qty} strong />
+                                </td>
+                                {/* Per row, not per month. A month revised in
+                                    part shows exactly WHICH days moved -- the
+                                    service only stamps a row whose figure
+                                    actually changed, so this column is the
+                                    revision history, not a timestamp smeared
+                                    across thirty-one identical rows. */}
+                                <td className="px-3 py-1.5 text-right text-[10px] text-txt-light whitespace-nowrap">
+                                  {r.modified_at
+                                    ? `${r.modified_by ?? ""} ${r.modified_at.slice(0, 10)}`.trim()
+                                    : "—"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot className="sticky bottom-0 bg-bg-section">
+                            <tr className="border-t-2 border-border">
+                              <td colSpan={2}
+                                  className="px-3 py-1.5 font-condensed font-bold text-[11px] uppercase tracking-widest text-navy">
+                                Total {SHORT[month - 1]} {year}
+                              </td>
+                              <td className="px-3 py-1.5 text-right">
+                                <Qty v={stored.data.total} strong />
+                              </td>
+                              <td className="px-3 py-1.5 text-right text-[10px] text-txt-light">
+                                {stored.data.rows.length}d
+                              </td>
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                      <div className="mt-1.5 text-[10px] text-txt-light">
+                        {entered?.entry_id ? `First entered by ${entered.entry_id}` : ""}
+                        {entered?.created_at ? ` on ${entered.created_at.slice(0, 10)}` : ""}
+                        {lastTouched ? ` · last changed ${lastTouched.slice(0, 10)}` : ""}
+                      </div>
+                    </>
+                  ) : (
+                    /* NAMES THE MONTH AND SAYS WHAT TO DO. A bare empty grid
+                       here reads as a failure; it is simply a month nobody has
+                       uploaded yet, and the months that DO have one are one
+                       click away above. */
+                    <div className="rounded border border-border-light bg-bg-soft px-3 py-6 text-center">
+                      <Inbox size={22} className="mx-auto text-txt-light mb-1.5" />
+                      <div className="text-[12px] font-semibold text-txt-secondary">
+                        No plan stored for {monthName}
+                      </div>
+                      <div className="text-[11px] text-txt-light mt-0.5">
+                        {onRecord.length > 0
+                          ? "Drop this month's sheet above, or pick a month on record."
+                          : "Nothing has been uploaded yet. Drop a sheet above to start."}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

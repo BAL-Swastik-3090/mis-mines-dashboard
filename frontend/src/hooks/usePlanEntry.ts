@@ -71,13 +71,66 @@ export interface PlanCheck {
   may_file: boolean;
 }
 
+/** One column heading from the mine's own sheet, and which face it is.
+ *
+ *  `how` says how far the server got on its own:
+ *    alias    a wording somebody has already pinned down
+ *    name     it matches an active face's own name
+ *    typo     NOT resolved -- it reads like a misspelling of `suggest`
+ *    retired  NOT resolved -- a retired face is this place; bring it back
+ *    new      NOT resolved -- nothing resembles it; it would be added
+ *
+ *  The last three need a person. Nothing is created until File. */
+export interface PlanFace {
+  heading: string;
+  norm: string;
+  face_no: number | null;
+  face_name: string | null;
+  how: "alias" | "name" | "typo" | "retired" | "new" | "twin";
+  suggest: number | null;
+  suggest_name: string | null;
+  /** For "twin": the earlier heading in the same sheet this one misspells. */
+  twin_of: string | null;
+  face_kind: string | null;
+  note: string | null;
+}
+
+/** What the person decided about a heading, sent back with the month. */
+export interface PlanFaceDecision {
+  heading: string;
+  action: "use" | "create";
+  face_no?: number;
+  name?: string;
+  face_kind?: string;
+}
+
 export interface PlanUpload extends PlanCheck {
   filename: string;
   sheet: string;
   header_row: number;
+  /** "matrix" is the mine's own cross-tab; "flat" is this screen's template. */
+  layout: "matrix" | "flat";
   columns_missing: string[];
   rows: Record<string, unknown>[];
   rows_read: number;
+  /** Only on a cross-tab: one entry per column heading. */
+  faces: PlanFace[];
+  faces_undecided: number;
+  /** Filed rows this sheet does not contain, and so would be cleared on
+   *  File. Null while a heading is unanswered — those rows are held back
+   *  from the check, and counting them would report a place as removed
+   *  when it is only undecided. */
+  rows_removed: number | null;
+}
+
+/** A face as the faces list gives it, for the "point it at this one" picker. */
+export interface MineFace {
+  face_no: number;
+  name: string;
+  face_kind: string;
+  status: string;
+  rows_planned: number;
+  last_planned: string | null;
 }
 
 export interface PlanHistoryEntry {
@@ -122,10 +175,28 @@ export function usePlanEntry(kind: PlanKind, month: string) {
 
   /** Save only the rows that changed. See the note in PlanEntrySection. */
   const save = useMutation({
-    mutationFn: async (rows: Record<string, unknown>[]) =>
-      (await api.put(`/plan-entry/${kind}`, { month, rows })).data,
+    mutationFn: async (arg: Record<string, unknown>[] | {
+      rows: Record<string, unknown>[]; faces?: PlanFaceDecision[];
+      replace?: boolean;
+    }) => {
+      // Rows alone for a typed month; rows AND face decisions for an upload
+      // that introduced a heading the master had not seen. Taking both shapes
+      // keeps every existing caller untouched.
+      //
+      // `replace` is the whole month arriving at once, so the server may
+      // clear what the sheet no longer contains. ONLY the upload path sets
+      // it: the array form is the cells a person edited, and clearing on
+      // that would erase the month to correct one figure.
+      const body = Array.isArray(arg)
+        ? { month, rows: arg }
+        : { month, rows: arg.rows, faces: arg.faces ?? [],
+            replace: arg.replace ?? false };
+      return (await api.put(`/plan-entry/${kind}`, body)).data;
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["plan-entry", kind, month] });
+      // A face may have been added or brought back by that save.
+      void qc.invalidateQueries({ queryKey: ["plan-entry", "faces"] });
       // Every screen that reads a plan is now out of date.
       void qc.invalidateQueries({ queryKey: ["executive-summary"] });
       void qc.invalidateQueries({ queryKey: ["despatch"] });
@@ -172,6 +243,21 @@ export function usePlanEntry(kind: PlanKind, month: string) {
     },
   });
 
+  /** The mining faces, for choosing one when an upload names a new place.
+   *
+   *  Only fetched for the excavation plan, and only while the upload panel
+   *  is open -- the other two plans have no faces and would be asking the
+   *  server a question with no answer.
+   */
+  const faceList = useQuery<{ faces: MineFace[] }>({
+    queryKey: ["plan-entry", "faces"],
+    queryFn: async () =>
+      (await api.get("/plan-entry/faces/list",
+                     { params: { include_inactive: true } })).data,
+    enabled: kind === "excavation",
+    staleTime: 60_000,
+  });
+
   /** The month as an empty workbook, downloaded.
    *
    *  Fetched through `api` rather than pointed at with a plain <a href>, so
@@ -193,5 +279,6 @@ export function usePlanEntry(kind: PlanKind, month: string) {
     URL.revokeObjectURL(url);
   };
 
-  return { ...q, history, save, removeDay, check, upload, downloadTemplate };
+  return { ...q, history, save, removeDay, check, upload, downloadTemplate,
+           faceList };
 }

@@ -37,306 +37,240 @@
  * Its tonnage is in the bars; the line covers assayed tonnage only, and the
  * coverage figure under the chart says what share that is. An average over part
  * of the output is a different claim from one over all of it.
+ *
+ * ── THE ARITHMETIC IS NOT IN THIS FILE ──────────────────────────────────────
+ * The filtering and the ECharts option live in lib/plantOutputTrend.ts, because
+ * the HTML export runs them too — the saved file is a working copy of this
+ * chart, not a picture of it. See that module's header. This component holds
+ * the React state, the markup, and the `data-export-role` tags the export's
+ * runtime binds its event handlers to.
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
 import { Factory } from "lucide-react";
 import api from "@/lib/api";
 import { formatIndian } from "@/lib/utils";
+import { registerLiveRegion, clearLiveRegion } from "@/lib/exportLive";
+import {
+  PLANT_OUTPUT_PARAMS,
+  PLANT_OUTPUT_PALETTE,
+  PLANT_ALL,
+  PLANT_BAL,
+  PLANT_SUK,
+  buildPlantOutputModel,
+  buildPlantOutputOption,
+  type PlantOutputParamKey,
+  type PlantOutputResp,
+} from "@/lib/plantOutputTrend";
 
 const ReactECharts = dynamic(() => import("echarts-for-react"), { ssr: false });
 
-interface Row {
-  date: string;
-  plant: string;
-  plant_label: string;
-  furnace: string;
-  yield_t: number;
-  taps: number;
-  cr: number | null;
-  si: number | null;
-  c: number | null;
-  p: number | null;
-  s: number | null;
-}
-interface Plant { key: string; label: string }
-interface Resp { from: string; to: string; plants: Plant[]; rows: Row[] }
+/** The id the export's runtime finds this section by. */
+export const PLANT_OUTPUT_LIVE_ID = "plant-output-trend";
 
-/** Which analysis, and how it is written. Cr first: it is the figure that gets
- *  argued about, and the only one measured on nearly every furnace-day. */
-const PARAMS = [
-  { key: "cr" as const, title: "Cr%", dp: 2 },
-  { key: "si" as const, title: "Si%", dp: 2 },
-  { key: "c"  as const, title: "C%",  dp: 2 },
-  { key: "p"  as const, title: "P%",  dp: 4 },
-  { key: "s"  as const, title: "S%",  dp: 4 },
-];
-type ParamKey = (typeof PARAMS)[number]["key"];
+const CODES = { bal: PLANT_BAL, suk: PLANT_SUK, all: PLANT_ALL };
 
-const BAL = "1100";
-const SUK = "1110";
-const ALL = "ALL";
+const SEL_CLS =
+  "text-[11px] border border-border rounded px-2 py-1 bg-white " +
+  "text-txt-primary focus:outline-none focus:border-steel";
 
-/* WARM BARS, COOL LINE. The bars were a pale blue-grey, which is the same
-   family as the page's steel and navy and sat too close to the teal line —
-   two cool tones competing at similar lightness. A warm sand is the opposite
-   side of the wheel from the teal, so the line separates from the tonnage at
-   a glance, and it stays light enough to read as background rather than as a
-   second subject. */
-const BAR  = "#f0dcb4";
-const BAR_HI = "#e3c88e";   // hover only
-const LINE = "#15a0a0";   // the same teal the plant's assay carries elsewhere
+/** On and off have to be told apart at a glance, not by a tick in a list. */
+const CHIP_ON =
+  "text-[11px] px-2 py-1 rounded border transition-colors " +
+  "border-steel bg-[#eef3fb] text-navy font-bold";
+const CHIP_OFF =
+  "text-[11px] px-2 py-1 rounded border transition-colors " +
+  "border-border bg-white text-txt-secondary hover:bg-bg-light";
+const PARAM_ON =
+  "text-[11px] px-2 py-1 rounded border transition-colors " +
+  "border-[#15a0a0] bg-[#e6f6f6] text-[#0f7272] font-bold";
+const PARAM_OFF =
+  "text-[11px] px-2 py-1 rounded border transition-colors " +
+  "border-border bg-white text-txt-secondary hover:bg-bg-light";
 
-function dayLabel(iso: string): string {
-  const d = new Date(iso + "T00:00:00");
-  return `${String(d.getDate()).padStart(2, "0")} ${
-    d.toLocaleString("en-GB", { month: "short" })}`;
-}
-
-export default function PlantOutputTrendChart({ from, to }: {
+export default function PlantOutputTrendChart({
+  from,
+  to,
+}: {
   /** The report's own window, so this agrees with the tables above it. */
   from?: string;
   to?: string;
 }) {
-  const [loc, setLoc] = useState<string>(ALL);
+  const [loc, setLoc] = useState<string>(PLANT_ALL);
   /* A LIST, NOT ONE CHOICE. The question asked of this chart is usually about
      a few furnaces together — F1 and F2 against the rest — so the selection is
      a set. Empty means every furnace the location has, which is also what the
      chart opens on. Keyed "plant:furnace" because both plants have an F1. */
   const [picked, setPicked] = useState<string[]>([]);
-  const [param, setParam] = useState<ParamKey>("cr");
+  const [param, setParam] = useState<PlantOutputParamKey>("cr");
 
-  const { data, isLoading } = useQuery<Resp>({
+  const { data, isLoading } = useQuery<PlantOutputResp>({
     // Identical to the MIS Plant Output table's key, deliberately.
     queryKey: ["plant-output", from, to],
     queryFn: async () =>
-      (await api.get("/plant-output", {
-        params: { from_date: from, to_date: to },
-      })).data,
+      (
+        await api.get("/plant-output", {
+          params: { from_date: from, to_date: to },
+        })
+      ).data,
     staleTime: 5 * 60 * 1000,
     enabled: Boolean(from && to),
   });
 
   const rows = useMemo(() => data?.rows ?? [], [data]);
+  const plants = useMemo(() => data?.plants ?? [], [data]);
 
-  /* WHICH FURNACES THE CHOSEN PLANT ACTUALLY HAS, read from the data rather
-     than hardcoded — a sixth furnace at Balasore would appear here the day it
-     starts confirming, and a furnace that never ran in this window does not
-     offer an option that draws an empty chart. */
-  const groups = useMemo(() => {
-    const plants = loc === ALL ? [BAL, SUK] : [loc];
-    return plants.map((k) => ({
-      plant: k,
-      label: data?.plants.find((x) => x.key === k)?.label ?? k,
-      furnaces: Array.from(new Set(
-        rows.filter((r) => r.plant === k).map((r) => r.furnace))).sort(),
-    })).filter((g) => g.furnaces.length > 0);
-  }, [rows, loc, data]);
+  const model = useMemo(
+    () => buildPlantOutputModel(rows, plants, loc, picked, param, CODES),
+    [rows, plants, loc, picked, param],
+  );
 
-  const available = useMemo(
-    () => groups.flatMap((g) => g.furnaces.map((f) => `${g.plant}:${f}`)),
-    [groups]);
+  const p = PLANT_OUTPUT_PARAMS.find((x) => x.key === param)!;
 
-  /* Changing plant can strand a selection on a furnace that plant does not
-     have, which would otherwise silently draw an empty chart. Pruned on read
-     rather than in an effect, so the chart and the chips never disagree about
-     what is selected even for one render. */
-  const sel = useMemo(
-    () => picked.filter((k) => available.includes(k)), [picked, available]);
+  const option = useMemo(
+    () => buildPlantOutputOption(model, p, PLANT_OUTPUT_PALETTE),
+    [model, p],
+  );
 
-  const toggle = (k: string) => setPicked((cur) => {
-    const now = cur.filter((x) => available.includes(x));
-    return now.includes(k) ? now.filter((x) => x !== k) : [...now, k];
-  });
-
-  const filtered = useMemo(() => {
-    let out = rows;
-    if (loc !== ALL) out = out.filter((r) => r.plant === loc);
-    /* Nothing picked means every furnace of the chosen location, not none. */
-    if (sel.length) out = out.filter((r) => sel.includes(`${r.plant}:${r.furnace}`));
-    return out;
-  }, [rows, loc, sel]);
-
-  const p = PARAMS.find((x) => x.key === param)!;
-
-  const series = useMemo(() => {
-    const days = Array.from(new Set(filtered.map((r) => r.date))).sort();
-    const yieldT: number[] = [];
-    const value: (number | null)[] = [];
-    let covered = 0, total = 0;
-    for (const d of days) {
-      const g = filtered.filter((r) => r.date === d);
-      /* EVERY tonne the selection produced — assayed or not. Dropping the
-         unassayed rows here would under-report production, which is the one
-         figure on this chart that is complete. */
-      const y = g.reduce((s, r) => s + r.yield_t, 0);
-      yieldT.push(Math.round(y * 100) / 100);
-      total += y;
-      let num = 0, den = 0;
-      for (const r of g) {
-        const v = r[p.key];
-        if (v != null && r.yield_t > 0) { num += v * r.yield_t; den += r.yield_t; }
-      }
-      covered += den;
-      value.push(den ? num / den : null);
-    }
-    /* The period average is taken on the totals, never as a mean of the daily
-       means: a 40 t day would otherwise weigh the same as a 335 t one. */
-    let pnum = 0, pden = 0;
-    for (const r of filtered) {
-      const v = r[p.key];
-      if (v != null && r.yield_t > 0) { pnum += v * r.yield_t; pden += r.yield_t; }
-    }
-    return {
-      days, yieldT, value,
-      periodAvg: pden ? pnum / pden : null,
-      periodYield: Math.round(total * 100) / 100,
-      coveredPct: total ? (covered / total) * 100 : 0,
-    };
-  }, [filtered, p]);
-
-  const present = series.value.filter((v): v is number => v != null);
-  const lo = present.length ? Math.min(...present) : 0;
-  const hi = present.length ? Math.max(...present) : 1;
-  const pad = Math.max((hi - lo) * 0.2, p.dp === 4 ? 0.002 : 0.5);
-
-  const option = {
-    backgroundColor: "transparent",
-    grid: { top: 34, right: 8, bottom: 52, left: 8, containLabel: true },
-    legend: {
-      top: 0, left: 0, itemWidth: 12, itemHeight: 12, itemGap: 18,
-      textStyle: { fontSize: 11, color: "#4a5a76", fontFamily: "IBM Plex Sans" },
-      data: ["Yield (t)", p.title],
-    },
-    tooltip: {
-      trigger: "axis",
-      backgroundColor: "#0f1c35", borderColor: "#2c4a7c", borderWidth: 1,
-      padding: [8, 12],
-      textStyle: { color: "#e8eef8", fontSize: 12, fontFamily: "IBM Plex Sans" },
-      formatter(ps: Array<{ axisValue: string; seriesName: string;
-                            value: number | null; color: string }>) {
-        const head = `<div style="font-weight:700;margin-bottom:4px;color:#c8d8f0">`
-          + `${ps[0]?.axisValue ?? ""}</div>`;
-        return head + ps.map((x) => {
-          const v = x.value == null
-            ? "not assayed"
-            : x.seriesName === "Yield (t)"
-              ? `${formatIndian(Number(x.value), 2)} t`
-              : Number(x.value).toFixed(p.dp) + "%";
-          return `<div style="font-family:'IBM Plex Mono'">`
-            + `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;`
-            + `background:${x.color};margin-right:6px"></span>`
-            + `${x.seriesName}: ${v}</div>`;
-        }).join("");
+  /* ── WHAT THE EXPORT TAKES AWAY ───────────────────────────────────────────
+     The rows, the plant list and the state this chart opened on. The export
+     writes them into the file beside the two builder functions, so the saved
+     copy filters the same rows with the same arithmetic. Registered only once
+     the data has landed: a region registered empty would export a chart with
+     nothing to draw. */
+  useEffect(() => {
+    if (!data) return;
+    registerLiveRegion({
+      id: PLANT_OUTPUT_LIVE_ID,
+      runtime: "plant-output-trend",
+      payload: {
+        rows,
+        plants,
+        codes: CODES,
+        params: PLANT_OUTPUT_PARAMS,
+        palette: PLANT_OUTPUT_PALETTE,
+        /* The state the reader is handed, which is the state the exporter was
+           looking at — not the component's defaults. Somebody who filters to
+           F3 and exports means to send F3. */
+        initial: { loc, picked, param },
+        classes: {
+          chipOn: CHIP_ON,
+          chipOff: CHIP_OFF,
+          paramOn: PARAM_ON,
+          paramOff: PARAM_OFF,
+        },
       },
-    },
-    xAxis: {
-      type: "category",
-      data: series.days.map(dayLabel),
-      axisLabel: { fontSize: 10, color: "#8899bb", rotate: 45,
-                   fontFamily: "IBM Plex Mono" },
-      axisLine: { lineStyle: { color: "#d0d9e8" } },
-      axisTick: { show: false },
-    },
-    /* NO AXIS NAMES. They would read "Yield (t)" and "Cr%" — the same two
-       strings the legend already carries, and an axis name sits in the same
-       top corner the legend does, so the two print on top of each other. The
-       legend keeps them, since it also carries the colour that says which
-       series belongs to which side. */
-    yAxis: [
-      {
-        type: "value",
-        axisLabel: { fontSize: 10, color: "#8899bb", fontFamily: "IBM Plex Mono" },
-        splitLine: { lineStyle: { color: "#eef2f8" } },
-      },
-      {
-        type: "value",
-        min: Number((lo - pad).toFixed(4)),
-        max: Number((hi + pad).toFixed(4)),
-        axisLabel: { fontSize: 10, color: "#15a0a0", fontFamily: "IBM Plex Mono",
-                     formatter: (v: number) => v.toFixed(p.dp === 4 ? 3 : 1) },
-        splitLine: { show: false },
-      },
-    ],
-    series: [
-      { name: "Yield (t)", type: "bar", yAxisIndex: 0, data: series.yieldT,
-        barMaxWidth: 22,
-        itemStyle: { color: BAR, borderRadius: [2, 2, 0, 0] },
-        emphasis: { itemStyle: { color: BAR_HI } } },
-      /* A GAP IS A GAP. connectNulls would draw a straight run between two real
-         readings and invite somebody to read a trend off pure interpolation. */
-      { name: p.title, type: "line", yAxisIndex: 1, data: series.value,
-        connectNulls: false, symbol: "circle", symbolSize: 6, z: 3,
-        lineStyle: { width: 2, color: LINE }, itemStyle: { color: LINE } },
-    ],
-  };
+    });
+    return () => clearLiveRegion(PLANT_OUTPUT_LIVE_ID);
+  }, [data, rows, plants, loc, picked, param]);
 
-  const SEL = "text-[11px] border border-border rounded px-2 py-1 bg-white "
-    + "text-txt-primary focus:outline-none focus:border-steel";
+  const toggle = (k: string) =>
+    setPicked((cur) => {
+      const now = cur.filter((x) => model.available.includes(x));
+      return now.includes(k) ? now.filter((x) => x !== k) : [...now, k];
+    });
 
-  /** On and off have to be told apart at a glance, not by a tick in a list. */
-  const chip = (on: boolean) =>
-    `text-[11px] px-2 py-1 rounded border transition-colors ${
-      on ? "border-steel bg-[#eef3fb] text-navy font-bold"
-         : "border-border bg-white text-txt-secondary hover:bg-bg-light"}`;
+  const sel = model.sel;
 
   return (
-    <section className="space-y-2.5">
+    <section className="space-y-2.5" data-export-live={PLANT_OUTPUT_LIVE_ID}>
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-steel"><Factory size={14} /></span>
-        <h3 className="font-condensed font-bold text-[13px] text-navy
-                       tracking-widest uppercase">
+        <span className="text-steel">
+          <Factory size={14} />
+        </span>
+        <h3
+          className="font-condensed font-bold text-[13px] text-navy
+                       tracking-widest uppercase"
+        >
           Plant Output Quality Trend
         </h3>
       </div>
 
       <div className="bg-white rounded-lg border border-border shadow-sm p-4">
         <div className="flex items-center gap-2 flex-wrap mb-3">
-          <label className="text-[10px] font-condensed font-bold tracking-widest
-                            uppercase text-txt-secondary">Location</label>
-          <select className={SEL} value={loc} onChange={(e) => setLoc(e.target.value)}>
-            <option value={ALL}>Both plants</option>
-            <option value={BAL}>Balasore</option>
-            <option value={SUK}>Sukinda</option>
+          <label
+            className="text-[10px] font-condensed font-bold tracking-widest
+                            uppercase text-txt-secondary"
+          >
+            Location
+          </label>
+          <select
+            className={SEL_CLS}
+            value={loc}
+            data-export-role="loc"
+            onChange={(e) => setLoc(e.target.value)}
+          >
+            <option value={PLANT_ALL}>Both plants</option>
+            <option value={PLANT_BAL}>Balasore</option>
+            <option value={PLANT_SUK}>Sukinda</option>
           </select>
 
           {/* FURNACES ARE CHIPS, NOT A DROPDOWN. Any combination is valid —
               F1 and F2 against the rest is the usual question — and a list
               where each item is visibly on or off says what is selected
               without being opened. There are at most six. */}
-          <label className="text-[10px] font-condensed font-bold tracking-widest
-                            uppercase text-txt-secondary ml-2">Furnace</label>
-          <button type="button" onClick={() => setPicked([])} className={chip(!sel.length)}>
+          <label
+            className="text-[10px] font-condensed font-bold tracking-widest
+                            uppercase text-txt-secondary ml-2"
+          >
+            Furnace
+          </label>
+          <button
+            type="button"
+            onClick={() => setPicked([])}
+            data-export-role="furnace-all"
+            className={!sel.length ? CHIP_ON : CHIP_OFF}
+          >
             All
           </button>
-          {groups.map((g) => (
-            <span key={g.plant} className="flex items-center gap-1">
-              {/* Named only when both plants are in play, because then "F1"
+          {/* The chip row is rebuilt wholesale by the export runtime when the
+              location changes, so it is wrapped in one addressable node. */}
+          <span
+            className="contents"
+            data-export-role="furnace-groups"
+          >
+            {model.groups.map((g) => (
+              <span key={g.plant} className="flex items-center gap-1">
+                {/* Named only when both plants are in play, because then "F1"
                   alone would not say whose. */}
-              {groups.length > 1 && (
-                <span className="text-[10px] text-txt-light ml-1">{g.label}</span>
-              )}
-              {g.furnaces.map((f) => {
-                const k = `${g.plant}:${f}`;
-                return (
-                  <button key={k} type="button" onClick={() => toggle(k)}
-                          className={chip(sel.includes(k))}>{f}</button>
-                );
-              })}
-            </span>
-          ))}
+                {model.groups.length > 1 && (
+                  <span className="text-[10px] text-txt-light ml-1">
+                    {g.label}
+                  </span>
+                )}
+                {g.furnaces.map((f) => {
+                  const k = `${g.plant}:${f}`;
+                  return (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => toggle(k)}
+                      data-export-role="furnace"
+                      data-export-key={k}
+                      className={sel.includes(k) ? CHIP_ON : CHIP_OFF}
+                    >
+                      {f}
+                    </button>
+                  );
+                })}
+              </span>
+            ))}
+          </span>
 
           {/* The analysis is a switch, not five lines: P and S sit near 0.03
               while Cr sits near 52, so drawn together the low ones collapse
               onto the axis. */}
           <div className="ml-auto flex items-center gap-1">
-            {PARAMS.map((x) => (
-              <button key={x.key} type="button" onClick={() => setParam(x.key)}
-                className={`text-[11px] px-2 py-1 rounded border transition-colors ${
-                  x.key === param
-                    ? "border-[#15a0a0] bg-[#e6f6f6] text-[#0f7272] font-bold"
-                    : "border-border bg-white text-txt-secondary hover:bg-bg-light"}`}>
+            {PLANT_OUTPUT_PARAMS.map((x) => (
+              <button
+                key={x.key}
+                type="button"
+                onClick={() => setParam(x.key)}
+                data-export-role="param"
+                data-export-key={x.key}
+                className={x.key === param ? PARAM_ON : PARAM_OFF}
+              >
                 {x.title}
               </button>
             ))}
@@ -347,60 +281,91 @@ export default function PlantOutputTrendChart({ from, to }: {
             finds no line needs to know why BEFORE they read the picture —
             a caveat printed below the figure is reached only by a reader who
             already drew their own conclusion from it. */}
-        {(loc === SUK || loc === ALL) && !isLoading && data && (
-          <p className="mb-3 text-[10px] text-txt-light leading-relaxed">
-            <span className="font-semibold">Sukinda files no regular composite
-            analysis</span>
-            {loc === SUK
-              ? <> — its tonnage is shown, but there is no chemistry to plot,
-                  so no {p.title} line appears.</>
-              : <> — its tonnage is in the bars, but it contributes no chemistry,
-                  so the {p.title} line covers Balasore&apos;s output only.</>}
-          </p>
-        )}
+        <div data-export-role="note">
+          {(loc === PLANT_SUK || loc === PLANT_ALL) && !isLoading && data && (
+            <p className="mb-3 text-[10px] text-txt-light leading-relaxed">
+              <span className="font-semibold">
+                Sukinda files no regular composite analysis
+              </span>
+              {loc === PLANT_SUK ? (
+                <>
+                  {" "}
+                  — its tonnage is shown, but there is no chemistry to plot, so
+                  no {p.title} line appears.
+                </>
+              ) : (
+                <>
+                  {" "}
+                  — its tonnage is in the bars, but it contributes no chemistry,
+                  so the {p.title} line covers Balasore&apos;s output only.
+                </>
+              )}
+            </p>
+          )}
+        </div>
 
         {isLoading || !data ? (
           <div className="h-[300px] bg-bg-section animate-pulse rounded" />
-        ) : series.days.length === 0 ? (
-          <div className="h-[300px] flex items-center justify-center
-                          text-[12px] text-txt-light">
-            No production for this selection in the period.
-          </div>
         ) : (
-          /* Canvas, said out loud — see QualityTrendCharts: the HTML export
-             both waits on and photographs the canvas, and fails silently
-             against an SVG renderer. */
-          <ReactECharts option={option} style={{ height: 300, width: "100%" }}
-                        opts={{ renderer: "canvas" }} notMerge />
+          /* The chart node is addressable so the export can hand it to its own
+             ECharts instance instead of a PNG. The empty-selection message
+             lives inside it for the same reason — the runtime swaps between
+             the two as the reader filters, exactly as React does here. */
+          <div data-export-role="chart" style={{ height: 300, width: "100%" }}>
+            {model.days.length === 0 ? (
+              <div
+                className="h-[300px] flex items-center justify-center
+                              text-[12px] text-txt-light"
+              >
+                No production for this selection in the period.
+              </div>
+            ) : (
+              /* Canvas, said out loud — see QualityTrendCharts: the HTML export
+                 both waits on and photographs the canvas, and fails silently
+                 against an SVG renderer. */
+              <ReactECharts
+                option={option}
+                style={{ height: 300, width: "100%" }}
+                opts={{ renderer: "canvas" }}
+                notMerge
+              />
+            )}
+          </div>
         )}
 
         {/* WHAT THE AVERAGE COVERS, under the figure rather than in a footnote
             somewhere else: a reader who takes the number and leaves still sees
             it. The same disclosure the table's footer carries. */}
-        {!isLoading && data && series.days.length > 0 && (
-          <div className="mt-2 pt-2 border-t border-border-light flex flex-wrap
-                          items-center gap-x-4 gap-y-1 text-[10px] text-txt-light">
-            <span className="tabular-nums">
-              Period yield{" "}
-              <span className="font-bold text-txt-secondary">
-                {formatIndian(series.periodYield, 2)} t
+        <div data-export-role="footer">
+          {!isLoading && data && model.days.length > 0 && (
+            <div
+              className="mt-2 pt-2 border-t border-border-light flex flex-wrap
+                            items-center gap-x-4 gap-y-1 text-[10px] text-txt-light"
+            >
+              <span className="tabular-nums">
+                Period yield{" "}
+                <span className="font-bold text-txt-secondary">
+                  {formatIndian(model.periodYield, 2)} t
+                </span>
               </span>
-            </span>
-            <span className="tabular-nums">
-              Weighted {p.title}{" "}
-              <span className="font-bold text-[#0f7272]">
-                {series.periodAvg == null ? "—" : series.periodAvg.toFixed(p.dp)}
+              <span className="tabular-nums">
+                Weighted {p.title}{" "}
+                <span className="font-bold text-[#0f7272]">
+                  {model.periodAvg == null
+                    ? "—"
+                    : model.periodAvg.toFixed(p.dp)}
+                </span>
               </span>
-            </span>
-            <span className="tabular-nums">
-              assayed share of tonnage {series.coveredPct.toFixed(1)}%
-            </span>
-            <span className="ml-auto">
-              Averages weighted by yield · analysis is the day&apos;s composite sample
-            </span>
-          </div>
-        )}
-
+              <span className="tabular-nums">
+                assayed share of tonnage {model.coveredPct.toFixed(1)}%
+              </span>
+              <span className="ml-auto">
+                Averages weighted by yield · analysis is the day&apos;s
+                composite sample
+              </span>
+            </div>
+          )}
+        </div>
       </div>
     </section>
   );

@@ -12,6 +12,11 @@ class KpiCard(BaseModel):
     mtd_plan:       Optional[float] = None
     mtd_pct:        Optional[float] = None
     unit:           str
+    #: Where the actual came from: 'IMOS', 'Entry' or 'IMOS+Entry'. Only the
+    #: de-silting card sets it, because only it has two sources. The card
+    #: labelled itself IMOS from a hardcoded string, which stayed IMOS even
+    #: once the figure was one somebody had typed.
+    actual_source:  Optional[str] = None
     # Grade breakdown — only populated for the Ore card.
     # The plan split comes from the same daily table as mtd_plan, so
     # hg_plan + mg_plan + lg_plan foots to mtd_plan.

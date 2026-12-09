@@ -92,6 +92,34 @@ class Settings(BaseSettings):
     search_provider: str = Field(default="tavily")   # tavily | brave
     search_api_key:  str = Field(default="")
 
+    # ── OUTBOUND MAIL ───────────────────────────────────────────────────────
+    # The SMTP block has been sitting in .env since before anything read it.
+    # These names match it exactly, so the scheduled Executive Summary posts
+    # itself through the account the company already has rather than a second
+    # one nobody is watching.
+    #
+    # Everything defaults to empty, and services/mailer.py refuses to send on
+    # an unconfigured host instead of raising deep inside a scheduled job
+    # where the only symptom is a mail that never came.
+    smtp_host: str = Field(default="")
+    smtp_port: int = Field(default=587)
+    smtp_secure: str = Field(default="starttls")      # starttls | ssl | none
+    smtp_user: str = Field(default="")
+    smtp_pass: str = Field(default="")
+    email_from_name:    str = Field(default="Kaliapani Mines Dashboard")
+    email_from_address: str = Field(default="")
+
+    # WHO MAY BE MAILED A REPORT. The exported Executive Summary carries
+    # production, cost and revenue figures, and once it leaves the dashboard
+    # no permission check follows it. A recipient address must end in one of
+    # these domains, so a mistyped or malicious entry cannot post the mine's
+    # figures to an outside mailbox.
+    #
+    # Comma-separated, matched case-insensitively on the domain only. Empty
+    # means the service refuses EVERY address rather than allowing every one:
+    # an unset allowlist is a missing decision, not permission.
+    report_email_domains: str = Field(default="balasorealloys.com")
+
     class Config:
         env_file = str(_ENV_FILE)
         env_file_encoding = "utf-8"

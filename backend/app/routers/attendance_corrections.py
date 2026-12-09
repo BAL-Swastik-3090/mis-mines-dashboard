@@ -25,7 +25,6 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db
 from app.services import attendance as frs
 from app.services import people
@@ -168,7 +167,6 @@ def list_corrections(
     day_from: str | None = Query(None),
     day_to: str | None = Query(None),
     db: Session = Depends(get_minehub_db),
-    corp: Session = Depends(get_db),
 ) -> list[dict]:
     """The corrections themselves — the queue, and everything decided."""
     rows = db.execute(text("""
@@ -196,7 +194,7 @@ def list_corrections(
     # The trail is written in employee numbers because those are stable; it is
     # read in names because nobody recognises a number.
     ids = [r["requested_by"] for r in rows] + [r["decided_by"] for r in rows]
-    names = people.names_for(corp, [i for i in ids if i])
+    names = people.names_for(db, [i for i in ids if i])
     return [{
         **dict(r),
         "on_date": r["on_date"].isoformat(),

@@ -1,3 +1,10 @@
+import { listLiveRegions } from "@/lib/exportLive";
+import {
+  assertPlantOutputPortable,
+  buildPlantOutputModel,
+  buildPlantOutputOption,
+} from "@/lib/plantOutputTrend";
+
 export interface DownloadDashboardOptions {
   /** Human-readable date range, e.g. "1 Jun 2026 – 29 Jun 2026" */
   dateRange: string;
@@ -155,6 +162,252 @@ async function waitForStillCanvases(root: HTMLElement,
   }
 }
 
+/**
+ * `</script>` inside a string literal ends the SCRIPT ELEMENT, not the string —
+ * the HTML parser never sees the quotes. Minified ECharts and the serialised
+ * payload are both long enough to contain one by chance, and the symptom is a
+ * file that renders as a page with half a library printed across it.
+ */
+function scriptSafe(s: string): string {
+  return s.replace(/<\/script/gi, "<\\/script");
+}
+
+/**
+ * THE PLAYER FOR A LIVE REGION — see lib/exportLive.ts for why some regions
+ * are live at all.
+ *
+ * Plain ES5-ish JavaScript, because it is written into a file that somebody
+ * opens by double-clicking it years from now; there is no build step between
+ * this string and that browser.
+ *
+ * It drives the section through the same `data-export-role` tags the React
+ * component renders, and redraws by calling the SAME two builder functions the
+ * page calls — serialised beside it. Events are delegated from the region root
+ * rather than bound to each chip, because changing plant rebuilds the chip row
+ * and per-chip handlers would die with the nodes they were attached to.
+ */
+const PLANT_OUTPUT_PLAYER = `
+function playPlantOutputTrend(root, payload, buildModel, buildOption) {
+  var esc = function (s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+  var indian = function (n, dp) {
+    return n.toLocaleString('en-IN',
+      { minimumFractionDigits: dp, maximumFractionDigits: dp });
+  };
+  var q = function (role) {
+    return root.querySelector('[data-export-role="' + role + '"]');
+  };
+
+  var state = {
+    loc: payload.initial.loc,
+    picked: payload.initial.picked.slice(),
+    param: payload.initial.param
+  };
+  var chartEl  = q('chart');
+  var noteEl   = q('note');
+  var footEl   = q('footer');
+  var locEl    = q('loc');
+  var allEl    = q('furnace-all');
+  var groupsEl = q('furnace-groups');
+  var chart = null;
+
+  function paramOf(k) {
+    for (var i = 0; i < payload.params.length; i++) {
+      if (payload.params[i].key === k) return payload.params[i];
+    }
+    return payload.params[0];
+  }
+
+  function renderChips(model) {
+    if (!groupsEl) return;
+    var html = '';
+    for (var gi = 0; gi < model.groups.length; gi++) {
+      var g = model.groups[gi];
+      html += '<span class="flex items-center gap-1">';
+      if (model.groups.length > 1) {
+        html += '<span class="text-[10px] text-txt-light ml-1">'
+             +  esc(g.label) + '</span>';
+      }
+      for (var fi = 0; fi < g.furnaces.length; fi++) {
+        var f = g.furnaces[fi];
+        var k = g.plant + ':' + f;
+        var on = model.sel.indexOf(k) !== -1;
+        html += '<button type="button" data-export-role="furnace"'
+             +  ' data-export-key="' + esc(k) + '" class="'
+             +  (on ? payload.classes.chipOn : payload.classes.chipOff)
+             +  '">' + esc(f) + '</button>';
+      }
+      html += '</span>';
+    }
+    groupsEl.innerHTML = html;
+    if (allEl) {
+      allEl.className = model.sel.length
+        ? payload.classes.chipOff : payload.classes.chipOn;
+    }
+  }
+
+  function renderParams() {
+    var bs = root.querySelectorAll('[data-export-role="param"]');
+    for (var i = 0; i < bs.length; i++) {
+      var on = bs[i].getAttribute('data-export-key') === state.param;
+      bs[i].className = on ? payload.classes.paramOn : payload.classes.paramOff;
+    }
+  }
+
+  function renderNote(p) {
+    if (!noteEl) return;
+    var show = state.loc === payload.codes.suk || state.loc === payload.codes.all;
+    if (!show) { noteEl.innerHTML = ''; return; }
+    var tail = state.loc === payload.codes.suk
+      ? ' \\u2014 its tonnage is shown, but there is no chemistry to plot, so no '
+        + esc(p.title) + ' line appears.'
+      : ' \\u2014 its tonnage is in the bars, but it contributes no chemistry, so the '
+        + esc(p.title) + ' line covers Balasore\\u2019s output only.';
+    noteEl.innerHTML =
+      '<p class="mb-3 text-[10px] text-txt-light leading-relaxed">'
+      + '<span class="font-semibold">Sukinda files no regular composite analysis'
+      + '</span>' + tail + '</p>';
+  }
+
+  function renderFooter(model, p) {
+    if (!footEl) return;
+    if (!model.days.length) { footEl.innerHTML = ''; return; }
+    footEl.innerHTML =
+      '<div class="mt-2 pt-2 border-t border-border-light flex flex-wrap '
+      + 'items-center gap-x-4 gap-y-1 text-[10px] text-txt-light">'
+      + '<span class="tabular-nums">Period yield '
+      +   '<span class="font-bold text-txt-secondary">'
+      +   indian(model.periodYield, 2) + ' t</span></span>'
+      + '<span class="tabular-nums">Weighted ' + esc(p.title) + ' '
+      +   '<span class="font-bold text-[#0f7272]">'
+      +   (model.periodAvg == null ? '\\u2014' : model.periodAvg.toFixed(p.dp))
+      +   '</span></span>'
+      + '<span class="tabular-nums">assayed share of tonnage '
+      +   model.coveredPct.toFixed(1) + '%</span>'
+      + '<span class="ml-auto">Averages weighted by yield \\u00b7 analysis is '
+      +   'the day\\u2019s composite sample</span>'
+      + '</div>';
+  }
+
+  function renderChart(model, p) {
+    if (!chartEl) return;
+    if (!model.days.length) {
+      if (chart) { chart.dispose(); chart = null; }
+      chartEl.innerHTML =
+        '<div class="h-[300px] flex items-center justify-center '
+        + 'text-[12px] text-txt-light">'
+        + 'No production for this selection in the period.</div>';
+      return;
+    }
+    if (!chart) {
+      chartEl.innerHTML = '';
+      chart = window.echarts.init(chartEl, null, { renderer: 'canvas' });
+    }
+    chart.setOption(buildOption(model, p, payload.palette), true);
+  }
+
+  function render() {
+    var model = buildModel(payload.rows, payload.plants, state.loc,
+                           state.picked, state.param, payload.codes);
+    // The model prunes a selection the new location cannot offer; keep the
+    // state in step with it so the chips and the chart never disagree.
+    state.picked = model.sel.slice();
+    var p = paramOf(state.param);
+    renderChips(model);
+    renderParams();
+    renderNote(p);
+    renderFooter(model, p);
+    renderChart(model, p);
+  }
+
+  if (locEl) {
+    locEl.addEventListener('change', function (e) {
+      state.loc = e.target.value;
+      render();
+    });
+  }
+
+  root.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest
+      ? e.target.closest('[data-export-role]') : null;
+    if (!el || !root.contains(el)) return;
+    var role = el.getAttribute('data-export-role');
+    if (role === 'furnace-all') {
+      state.picked = [];
+    } else if (role === 'furnace') {
+      var k = el.getAttribute('data-export-key');
+      var at = state.picked.indexOf(k);
+      if (at === -1) state.picked = state.picked.concat([k]);
+      else state.picked = state.picked.slice(0, at)
+                            .concat(state.picked.slice(at + 1));
+    } else if (role === 'param') {
+      state.param = el.getAttribute('data-export-key');
+    } else {
+      return;
+    }
+    render();
+  });
+
+  // The export pins its wrapper to the capture width, so the region does not
+  // reflow — but a reader can still zoom, and ECharts sizes to its box once.
+  window.addEventListener('resize', function () { if (chart) chart.resize(); });
+
+  render();
+}
+`;
+
+/**
+ * Everything the file needs to run its live regions: the renderer, the two
+ * builders the page itself uses, the player, and each region's data.
+ *
+ * Returns "" when there is nothing live, so an export with no live region is
+ * byte-for-byte the photograph it always was.
+ */
+/* Exported as a testing seam, not for the app: it is the only part of the
+   export that can be exercised without a signed-in browser, by handing it a
+   region and reading the file it produces. */
+export function buildLiveScript(
+  regions: Array<{ id: string; runtime: string; payload: unknown }>,
+  echartsSrc: string,
+): string {
+  if (!regions.length) return "";
+
+  const payloads = regions.map((r) => ({
+    id: r.id,
+    runtime: r.runtime,
+    payload: r.payload,
+  }));
+
+  return `
+<script>${scriptSafe(echartsSrc)}</script>
+<script>
+(function () {
+  "use strict";
+  try {
+    var REGIONS = ${scriptSafe(JSON.stringify(payloads))};
+    var buildModel  = ${scriptSafe(buildPlantOutputModel.toString())};
+    var buildOption = ${scriptSafe(buildPlantOutputOption.toString())};
+${PLANT_OUTPUT_PLAYER}
+    for (var i = 0; i < REGIONS.length; i++) {
+      var r = REGIONS[i];
+      var root = document.querySelector('[data-export-live="' + r.id + '"]');
+      if (!root) continue;
+      if (r.runtime === 'plant-output-trend') {
+        playPlantOutputTrend(root, r.payload, buildModel, buildOption);
+      }
+    }
+  } catch (err) {
+    // A LIVE REGION THAT FAILS MUST NOT TAKE THE REPORT WITH IT. Everything
+    // else in this file is static HTML and is already on screen; the worst
+    // case is the chart area staying as it was exported.
+    if (window.console && console.error) console.error('export runtime', err);
+  }
+})();
+</script>`;
+}
+
 export async function downloadDashboard(opts: DownloadDashboardOptions): Promise<void> {
   const {
     dateRange, periodLabel,
@@ -165,6 +418,52 @@ export async function downloadDashboard(opts: DownloadDashboardOptions): Promise
   // ── 1. Locate the live content element ──────────────────────
   const contentEl = document.querySelector(rootSelector) as HTMLElement | null;
   if (!contentEl) return;
+
+  // ── 1a. Which registered live regions are actually inside this export ──
+  //
+  // The register is global and the export may be of one section, so a region
+  // belonging to a different part of the page must not have its data written
+  // into this file. Matched against the DOM rather than trusted.
+  const liveRoots: Array<{
+    id: string;
+    runtime: string;
+    payload: unknown;
+    el: HTMLElement;
+  }> = [];
+  for (const r of listLiveRegions()) {
+    const el = contentEl.querySelector<HTMLElement>(
+      `[data-export-live="${r.id}"]`,
+    );
+    if (el) liveRoots.push({ ...r, el });
+  }
+
+  // THE RENDERER HAS TO TRAVEL WITH THE FILE. A CDN tag would leave the report
+  // working at a desk with internet and blank on a plane, and this file is
+  // exactly the thing people open on a plane. Fetched from our own origin, so
+  // no CORS, and inlined whole.
+  //
+  // IF IT CANNOT BE FETCHED, THE REGION GOES BACK TO BEING A PHOTOGRAPH. A
+  // chart area that is empty because a script 404'd is worse than the static
+  // picture this export has always produced.
+  let echartsSrc = "";
+  if (liveRoots.length) {
+    try {
+      assertPlantOutputPortable();
+      const res = await fetch("/export/echarts.min.js", { cache: "force-cache" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      echartsSrc = await res.text();
+      if (echartsSrc.length < 100_000) {
+        throw new Error(`suspiciously small: ${echartsSrc.length} bytes`);
+      }
+    } catch (err) {
+      console.warn(
+        "downloadDashboard: live regions fall back to a static image —",
+        err,
+      );
+      echartsSrc = "";
+      liveRoots.length = 0;
+    }
+  }
 
   // ── 1b. Let the charts finish moving before photographing them ──────
   await waitForStillCanvases(contentEl);
@@ -218,6 +517,11 @@ export async function downloadDashboard(opts: DownloadDashboardOptions): Promise
   liveCanvases.forEach((canvas, i) => {
     const cloned = clonedCanvases[i];
     if (!cloned) return;
+    // A LIVE REGION'S CHART MUST NOT BE PHOTOGRAPHED. Its canvas is about to
+    // be replaced by a real ECharts instance that redraws as the reader
+    // filters; a PNG left in the container would simply be painted over on
+    // first render, and would show through for the moment before it.
+    if (liveRoots.some((r) => r.el.contains(canvas))) return;
     try {
       const dataUrl = canvas.toDataURL("image/png");
       const img     = document.createElement("img");
@@ -233,6 +537,29 @@ export async function downloadDashboard(opts: DownloadDashboardOptions): Promise
       // tainted canvas or other error — leave as-is
     }
   });
+
+  // ── 3b. Hand each live region's chart box over empty ────────
+  //
+  // ECharts leaves a sized wrapper, a canvas and a hidden tooltip div behind
+  // in the clone. The player calls echarts.init on this node, which expects to
+  // own it, so it is handed over bare at the height it had on screen — the
+  // box has to keep its size or init measures zero and draws nothing.
+  for (const r of liveRoots) {
+    const cloneRoot = clone.querySelector<HTMLElement>(
+      `[data-export-live="${r.id}"]`,
+    );
+    const box = cloneRoot?.querySelector<HTMLElement>(
+      '[data-export-role="chart"]',
+    );
+    if (!box) continue;
+    const liveBox = r.el.querySelector<HTMLElement>(
+      '[data-export-role="chart"]',
+    );
+    const h = liveBox ? Math.round(liveBox.getBoundingClientRect().height) : 300;
+    box.innerHTML = "";
+    box.style.height = `${h || 300}px`;
+    box.style.width = "100%";
+  }
 
   // ── 4. Collect all page CSS ──────────────────────────────────
   // Google Fonts first (CDN — always include the @import)
@@ -253,6 +580,10 @@ export async function downloadDashboard(opts: DownloadDashboardOptions): Promise
   const timeStr  = `${pad(now.getHours())}:${pad(now.getMinutes())} IST`;
   const fileDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   const filename = `${fileStem}-${fileDate}.html`;
+
+  // Built before the document so the banner can say whether the file is a
+  // photograph or a working copy.
+  const liveScript = buildLiveScript(liveRoots, echartsSrc);
 
   // ── 6. Assemble the final HTML document ─────────────────────
   const html = `<!DOCTYPE html>
@@ -294,7 +625,9 @@ ${css}
         Exported: ${dateStr} · ${timeStr}
       </div>
       <div style="color:rgba(255,255,255,.45);font-family:'IBM Plex Sans',sans-serif;font-size:10px;margin-top:2px;">
-        Static snapshot — data current at time of export
+        ${liveScript
+          ? "Data current at time of export — the quality trend stays filterable"
+          : "Static snapshot — data current at time of export"}
       </div>
     </div>
   </div>
@@ -306,7 +639,7 @@ ${css}
   <div style="padding:24px;width:${captureWidth}px;margin:0 auto;box-sizing:content-box;">
     ${clone.innerHTML}
   </div>
-
+${liveScript}
 </body>
 </html>`;
 

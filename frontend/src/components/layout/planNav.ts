@@ -26,10 +26,11 @@ export interface PlanTab {
 export const PLAN_TABS: PlanTab[] = [
   { id: "plan-despatch",   label: "Despatch",   icon: CalendarRange },
   { id: "plan-cobp",       label: "COB Plant",  icon: Factory       },
-  { id: "plan-excavation", label: "Excavation", icon: Mountain      },
-  // Last, because it is maintained rarely and read often: the list the
-  // excavation plan picks from, not a plan of its own.
-  { id: "plan-faces",      label: "Faces",      icon: Pickaxe       },
+  { id: "plan-excavation", label: "Daywise Excavation", icon: Mountain },
+  // Last, because it is maintained rarely and read often: the mine's one
+  // list of places, not a plan of its own. It was the face list until
+  // migration 151 made it the master every form resolves against.
+  { id: "plan-faces",      label: "Location Master", icon: Pickaxe  },
 ];
 
 export const PLAN_PAGES: AppPage[] = PLAN_TABS.map((t) => t.id);

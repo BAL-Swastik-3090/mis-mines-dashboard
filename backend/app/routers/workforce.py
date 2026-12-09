@@ -22,7 +22,6 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db
 from app.services import deployer, readiness, roster
 
@@ -2373,11 +2372,30 @@ def accept_allocation(shift_instance_id: int, request: Request, body: dict = Bod
 # worth trusting, yet they are one man and he was already on file. A name-led
 # version would have created a second Rana and split his roster across the two.
 
+# MOVED OFF MySQL ON 7 DECEMBER 2026: the master is now balcorpdb.v_employee_master
+# on Postgres, not MySQL's sap_employee_details_new. Every id on _new is in the
+# view, 34 more people besides, and 68 designations and names on _new had gone
+# stale. Searching a stale master is how somebody gets added to the roster
+# under a job they were promoted out of.
+#
+# The view rather than the SAP table beneath it: it COALESCEs HR's corrections
+# in balcorpdb.employee_manual_details over the SAP feed, so the name a person
+# typed wins over the name a sync typed.
+#
+# EMP_TYPE IS NOT THE EMPLOYMENT FLAG. The view carries an emp_type column that
+# looks like exactly what _employment_of() below is working out the hard way.
+# It is not: emp_type reads 'Permanent' for 199 of the 210 people whose
+# designation is CLL. Contract labour would be filed as permanent staff. The
+# designation stays the source.
+#
+# The columns are lower case in Postgres and are aliased back to the SAP
+# spelling, so everything downstream still reads r["EMPID"].
 SAP_STAFF_SQL = """
-    SELECT EMPID, EMPNAME, EMPDEPT, EMPDESG
-      FROM sap_employee_details_new
-     WHERE (:q = '' OR UPPER(EMPNAME) LIKE :like OR EMPID LIKE :like)
-     ORDER BY EMPNAME
+    SELECT empid AS "EMPID", empname AS "EMPNAME",
+           department AS "EMPDEPT", designation AS "EMPDESG"
+      FROM balcorpdb.v_employee_master
+     WHERE (:q = '' OR UPPER(empname) LIKE :like OR empid LIKE :like)
+     ORDER BY empname
      LIMIT 60
 """
 
@@ -2400,8 +2418,7 @@ def _employment_of(designation: str | None) -> str:
 @router.get("/employees/search")
 def search_employees(request: Request,
                      q: str = Query("", max_length=60),
-                     db: Session = Depends(get_minehub_db),
-                     sap: Session = Depends(get_db)) -> list[dict]:
+                     db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Company employees, each saying whether the roster can already place them.
 
     Read from the SAP master rather than from our own registry on purpose: the
@@ -2409,7 +2426,7 @@ def search_employees(request: Request,
     """
     _require(request, MANAGE, "manage the roster")
     term = (q or "").strip().upper()
-    rows = sap.execute(text(SAP_STAFF_SQL),
+    rows = db.execute(text(SAP_STAFF_SQL),
                        {"q": term, "like": f"%{term}%"}).mappings().all()
     if not rows:
         return []
@@ -2443,8 +2460,7 @@ def search_employees(request: Request,
 
 @router.post("/employees")
 def add_employees(request: Request, body: dict = Body(...),
-                  db: Session = Depends(get_minehub_db),
-                  sap: Session = Depends(get_db)) -> dict:
+                  db: Session = Depends(get_minehub_db)) -> dict:
     """Make these company employees placeable on the roster.
 
     Idempotent, and keyed on the employee number throughout: running it twice
@@ -2458,8 +2474,10 @@ def add_employees(request: Request, body: dict = Body(...),
     plant_id = body.get("plant_id") or 1
 
     codes = [e.lstrip("0") for e in emp_ids]
-    rows = {str(r["EMPID"]).lstrip("0"): r for r in sap.execute(text("""
-        SELECT EMPID, EMPNAME, EMPDEPT, EMPDESG FROM sap_employee_details_new
+    rows = {str(r["EMPID"]).lstrip("0"): r for r in db.execute(text("""
+        SELECT empid AS "EMPID", empname AS "EMPNAME",
+               department AS "EMPDEPT", designation AS "EMPDESG"
+          FROM balcorpdb.v_employee_master
     """)).mappings() if str(r["EMPID"]).lstrip("0") in codes}
     missing = [c for c in codes if c not in rows]
     if missing:

@@ -212,8 +212,8 @@ def kams(db: Session, active_only: bool = True) -> list[dict[str, Any]]:
              "in_sap": r.emp_id is not None and r.sap_name is not None}
             for r in db.execute(text(
                 "SELECT k.kam_name, k.emp_id, k.status, k.sl_order, "
-                "       e.empname AS sap_name, e.empdesg AS designation, "
-                "       e.empdept AS department "
+                "       e.empname AS sap_name, e.designation AS designation, "
+                "       e.department AS department "
                 "FROM   minehub.lcm_kam_master k "
                 f"LEFT   JOIN {EMP_TBL} e ON e.empid = k.emp_id "
                 + ("WHERE k.status = 'ACTIVE' " if active_only else "")
@@ -544,11 +544,15 @@ def role_versions(db: Session, role_code: str) -> list[dict[str, Any]]:
 
 
 # ── The people, and where they come from ─────────────────────────────────────
-# A KAM is an employee SAP knows, picked from the register rather than typed.
-# Both schemas are in corpappdb, so designation and department are read LIVE
-# rather than copied: a copied designation is wrong from the first promotion
-# and nothing on the screen would say so.
-EMP_TBL = "sap_odata_api.sap_employee_details"
+# A KAM is an employee the company knows, picked from the register rather than
+# typed. Both schemas are in corpappdb, so designation and department are read
+# LIVE rather than copied: a copied designation is wrong from the first
+# promotion and nothing on the screen would say so.
+#
+# The view, not the SAP table under it (moved 8 December 2026): it COALESCEs
+# HR's own corrections over the SAP feed, so a KAM reads as the person HR says
+# they are.
+EMP_TBL = "balcorpdb.v_employee_master"
 
 
 def search_employees(db: Session, q: str, limit: int = 25) -> list[dict[str, Any]]:
@@ -574,8 +578,8 @@ def search_employees(db: Session, q: str, limit: int = 25) -> list[dict[str, Any
     rows = db.execute(text(f"""
         SELECT e.empid       AS emp_id,
                e.empname     AS name,
-               e.empdesg     AS designation,
-               e.empdept     AS department,
+               e.designation AS designation,
+               e.department  AS department,
                e.location    AS location,
                (k.emp_id IS NOT NULL) AS already,
                k.kam_name    AS kam_name
@@ -592,8 +596,8 @@ def search_employees(db: Session, q: str, limit: int = 25) -> list[dict[str, Any
 def employee(db: Session, emp_id: str) -> dict[str, Any] | None:
     """One employee, or None. Used to validate what the picker sent back."""
     r = db.execute(text(f"""
-        SELECT empid AS emp_id, empname AS name, empdesg AS designation,
-               empdept AS department, status
+        SELECT empid AS emp_id, empname AS name, designation AS designation,
+               department AS department, status
         FROM   {EMP_TBL} WHERE empid = :e
     """), {"e": (emp_id or "").strip()}).mappings().first()
     return dict(r) if r else None

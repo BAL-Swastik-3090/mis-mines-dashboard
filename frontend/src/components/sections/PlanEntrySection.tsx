@@ -45,8 +45,8 @@ import {
   Save, Trash2, Upload, XCircle,
 } from "lucide-react";
 import {
-  usePlanEntry, type PlanColumn, type PlanKind, type PlanProblem,
-  type PlanRow, type PlanUpload,
+  usePlanEntry, type PlanColumn, type PlanFace, type PlanFaceDecision,
+  type PlanKind, type PlanProblem, type PlanRow, type PlanUpload,
 } from "@/hooks/usePlanEntry";
 import { Alert, Button, Card, Chip } from "@/components/minehub/ui";
 import Dialog from "@/components/minehub/Dialog";
@@ -132,6 +132,29 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
   const [problems, setProblems] = useState<PlanProblem[]>([]);
   const [showProblems, setShowProblems] = useState(false);
   const [preview, setPreview] = useState<PlanUpload | null>(null);
+  /** What the person has decided about each unresolved column heading,
+   *  keyed by the heading itself. Empty until an upload asks something. */
+  const [faceChoice, setFaceChoice] =
+    useState<Record<string, PlanFaceDecision>>({});
+
+  /** The headings the server could not place on its own. */
+  const undecided: PlanFace[] =
+    (preview?.faces ?? []).filter((f) => !f.face_no);
+
+  /** Errors that are about the FIGURES, as against the headings.
+   *
+   *  The server counts an unplaced heading as an error, because it will not
+   *  file a month with one. But the panel above is how that is answered, so
+   *  counting it again as "fix the workbook first" would be telling somebody
+   *  to go and edit a file that is not wrong. */
+  const otherErrors = (preview?.problems ?? []).filter(
+    (p) => p.level === "error" && !(p.column === "loc_id" && p.row === null),
+  ).length;
+
+  /** Every heading answered and nothing else wrong. The server checks this
+   *  again on File — this only decides whether the button is live. */
+  const canFile = Boolean(preview) && otherErrors === 0
+    && undecided.every((f) => Boolean(faceChoice[f.heading]));
 
   /**
    * How far down the second header row sits.
@@ -147,7 +170,7 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
   const [bandHeight, setBandHeight] = useState(0);
 
   const { data, isLoading, error: loadError, history, save, removeDay,
-          check, upload, downloadTemplate } = usePlanEntry(kind, month);
+          check, upload, downloadTemplate, faceList } = usePlanEntry(kind, month);
 
   useEffect(() => {
     setEdits({}); setFocus(null); setProblems([]); setPreview(null);
@@ -333,16 +356,24 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
     );
   }, [focus, rows, cols, keys, data?.may_edit]);
 
-  const fileRows = async (rows: Record<string, unknown>[]) => {
+  const fileRows = async (rows: Record<string, unknown>[],
+                          faces?: PlanFaceDecision[],
+                          replace = false) => {
     if (!rows.length) return;
     setError(null);
     try {
-      const res = await save.mutateAsync(rows);
+      const res = await save.mutateAsync(
+        faces?.length || replace ? { rows, faces, replace } : rows);
       setEdits({});
       setProblems([]);
       setPreview(null);
+      setFaceChoice({});
       setNotice(`Filed ${res.saved} day${res.saved === 1 ? "" : "s"}, `
-        + `${res.fields_changed} figure${res.fields_changed === 1 ? "" : "s"} changed.`);
+        + `${res.fields_changed} figure${res.fields_changed === 1 ? "" : "s"} changed`
+        + (res.removed
+          ? `, ${res.removed} row${res.removed === 1 ? "" : "s"} the sheet no `
+            + `longer contains removed.`
+          : "."));
     } catch (e: unknown) {
       // The save refuses with 422 and EVERY problem, not the first. Show them
       // in the panel rather than flattening the list into one line, which is
@@ -371,6 +402,19 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
       const res = await upload.mutateAsync(f);
       setPreview(res);
       setProblems(res.problems);
+      // Open the panel with the server's own reading already selected: the
+      // suggested face where it has one, "add it" where it does not. Every
+      // one is still on screen and still changeable -- what is removed is
+      // the typing, not the decision.
+      const seed: Record<string, PlanFaceDecision> = {};
+      for (const fc of res.faces ?? []) {
+        if (fc.face_no) continue;
+        seed[fc.heading] = fc.suggest
+          ? { heading: fc.heading, action: "use", face_no: fc.suggest }
+          : { heading: fc.heading, action: "create", name: fc.heading,
+              face_kind: fc.face_kind ?? "ORE_OB" };
+      }
+      setFaceChoice(seed);
     } catch (e: unknown) {
       const d = (e as {
         response?: { data?: { detail?: string | { message?: string;
@@ -909,15 +953,21 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
         open={Boolean(preview)}
         title={preview ? `${preview.filename} — ${preview.rows_read} rows read`
                        : "Upload"}
-        confirmLabel={preview?.may_file
-          ? `File ${preview.rows_read} row${preview.rows_read === 1 ? "" : "s"}`
+        confirmLabel={canFile
+          ? `File ${preview?.rows_read ?? 0} row${preview?.rows_read === 1 ? "" : "s"}`
           : "Cannot file this"}
         cancelLabel="Cancel"
         onConfirm={() => {
-          if (preview?.may_file) void fileRows(preview.rows);
-          else setPreview(null);
+          if (canFile && preview) {
+            void fileRows(preview.rows, Object.values(faceChoice),
+                          Boolean(data?.may_delete));
+          } else {
+            setPreview(null);
+          }
         }}
-        onCancel={() => { setPreview(null); setProblems([]); }}
+        onCancel={() => {
+          setPreview(null); setProblems([]); setFaceChoice({});
+        }}
       >
         {preview && (
           <div className="text-[12.5px] space-y-2">
@@ -931,9 +981,106 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
                 figures keep whatever is already filed — they are not cleared.
               </Alert>
             )}
-            {preview.errors > 0 ? (
+            {/* ── WHAT FILING THIS WOULD TAKE AWAY ──────────────────────────
+                A re-upload is the month as it now stands, so a place the
+                sheet has dropped is a place not being worked — and leaving
+                its old figures filed makes the month read as a plan nobody
+                wrote. The number is shown BEFORE File, because a partial
+                sheet uploaded by mistake looks exactly like a deliberate
+                removal until you see how many rows it would take. */}
+            {data?.may_delete && preview.rows_removed !== null
+              && preview.rows_removed > 0 && (
+              <Alert tone="warning">
+                {preview.rows_removed} filed row
+                {preview.rows_removed === 1 ? " is" : "s are"} not in this
+                sheet and will be removed on File. Check this is the whole
+                month before filing.
+              </Alert>
+            )}
+            {/* ── THE HEADINGS THIS SHEET USES ─────────────────────────────
+                The mine's own plan names its faces in words, and the words
+                change: a face is a place being worked, so new ones appear
+                and old ones are spelled differently. Every heading is shown
+                with what the server made of it. Nothing here has been
+                written — a face is created, and a wording remembered, when
+                File is pressed and not before. */}
+            {undecided.length > 0 && (
+              <div className="rounded border border-amber/40 bg-amber/5 p-2 space-y-2">
+                <p className="font-semibold text-[12.5px]">
+                  {undecided.length} column heading
+                  {undecided.length === 1 ? "" : "s"} not on the face list
+                </p>
+                {undecided.map((f) => {
+                  const choice = faceChoice[f.heading];
+                  return (
+                    <div key={f.heading} className="space-y-1">
+                      <div className="flex items-baseline gap-2 flex-wrap">
+                        <span className="font-semibold">“{f.heading}”</span>
+                        {f.how === "typo" && (
+                          <Chip tone="amber" dot={false}>looks like a typo</Chip>
+                        )}
+                        {f.how === "retired" && (
+                          <Chip tone="amber" dot={false}>retired face</Chip>
+                        )}
+                        {f.how === "new" && (
+                          <Chip tone="sky" dot={false}>new place</Chip>
+                        )}
+                        {f.how === "twin" && (
+                          <Chip tone="amber" dot={false}>
+                            same place as another heading
+                          </Chip>
+                        )}
+                      </div>
+                      {f.note && (
+                        <p className="text-[12px] text-txt-muted">{f.note}</p>
+                      )}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <select
+                          className="text-[12.5px] border rounded px-1.5 py-1
+                                     bg-surface border-line"
+                          value={choice?.action === "create"
+                            ? "new" : String(choice?.face_no ?? "")}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setFaceChoice((prev) => ({
+                              ...prev,
+                              [f.heading]: v === "new"
+                                ? { heading: f.heading, action: "create",
+                                    name: f.heading,
+                                    face_kind: f.face_kind ?? "ORE_OB" }
+                                : { heading: f.heading, action: "use",
+                                    face_no: Number(v) },
+                            }));
+                          }}
+                        >
+                          <option value="new">
+                            Add “{f.heading}” as a new face
+                          </option>
+                          {(faceList.data?.faces ?? []).map((mf) => (
+                            <option key={mf.face_no} value={mf.face_no}>
+                              #{mf.face_no} {mf.name}
+                              {mf.status === "ACTIVE" ? "" : " (retired)"}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="text-[12px] text-txt-muted">
+                          {choice?.action === "create"
+                            ? `added as ${f.face_kind ?? "ORE_OB"}`
+                            : "this month's figures go to that face"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+                <p className="text-[12px] text-txt-muted">
+                  Whatever you choose is remembered, so this sheet’s wording
+                  is not asked about again next month.
+                </p>
+              </div>
+            )}
+            {otherErrors > 0 ? (
               <Alert tone="error">
-                {preview.errors} problem{preview.errors === 1 ? "" : "s"} must be
+                {otherErrors} problem{otherErrors === 1 ? "" : "s"} must be
                 fixed in the workbook first. Nothing has been saved.
               </Alert>
             ) : (
@@ -944,9 +1091,14 @@ export default function PlanEntrySection({ kind }: { kind: PlanKind }) {
                   : ""}
               </Alert>
             )}
-            {problems.length > 0 && (
+            {/* The heading problems are answered by the panel above, not by
+                editing the workbook, so they are not repeated here. */}
+            {problems.filter((p) => !(p.column === "loc_id" && p.row === null))
+                     .length > 0 && (
               <ul className="max-h-[32vh] overflow-auto space-y-1 pt-1">
-                {problems.slice(0, 60).map((p, i) => (
+                {problems
+                  .filter((p) => !(p.column === "loc_id" && p.row === null))
+                  .slice(0, 60).map((p, i) => (
                   <li key={i} className="flex gap-2 items-start">
                     {p.level === "error"
                       ? <XCircle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-rose" />

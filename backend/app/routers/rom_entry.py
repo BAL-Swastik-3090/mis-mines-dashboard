@@ -67,6 +67,32 @@ STACK_EDIT = "romstack.edit"
 _MRL_MAX = 40
 
 
+def _part(raw: object) -> str | None:
+    """One grid part of a block number, or None if there is nothing in it.
+
+    TEXT, NOT A NUMBER, and nothing here refuses a spelling. A block number is
+    an identifier (migration 146): 5.40 and 5.4 name the same block only if
+    the mine says so, and it is not this form's place to decide that by
+    rounding. A leading zero survives, and so does a minus sign — a grid
+    coordinate can be negative.
+
+    ALL WHITESPACE IS REMOVED rather than collapsed to one space, which is the
+    one way this differs from the mRL beside it. A bench may legitimately read
+    'RL 80 ~ 82'; a coordinate has no internal space that means anything, so
+    '5 . 4' and '5.4' are one part and must not become two spellings of it.
+
+    ABSENT AND EMPTY ARE THE SAME ANSWER. A body that leaves the key out
+    and one that sends null both mean "no part", and str(None) is the string
+    'None' -- which is truthy, passes every check below, and would be written
+    into the column as a coordinate. Caught here rather than at each caller,
+    because the one that forgot the guard was not the one that wrote it.
+    """
+    if raw is None:
+        return None
+    v = re.sub(r"\s+", "", str(raw))
+    return v or None
+
+
 def _mrl(raw: str) -> str | None:
     """The stored form of an mRL, or None if there is nothing in it.
 
@@ -509,9 +535,32 @@ def save_block(request: Request, body: dict = Body(...),
         except (KeyError, TypeError, ValueError):
             raise HTTPException(400, f"Row {i + 1}: which sample is this for?")
         mrl, cr = item.get("block_mrl"), item.get("block_cr2o3_pct")
-        if mrl in (None, "") and cr in (None, ""):
-            wanted[rid] = {"block_mrl": None, "block_cr2o3_pct": None}
+        xyz = [_part(item.get(k)) for k in ("block_x", "block_y", "block_z")]
+        if mrl in (None, "") and cr in (None, "") and not any(xyz):
+            wanted[rid] = {"block_mrl": None, "block_cr2o3_pct": None,
+                           "block_x": None, "block_y": None, "block_z": None}
             continue
+        # All three or none. A block number missing a part is not a shorter
+        # block number, it is not one: '80--3-5.4' names nothing. The table
+        # says the same; this says it with the row number on it.
+        if any(xyz) and not all(xyz):
+            raise HTTPException(
+                400, f"Row {i + 1}: a block number needs all three of x, y "
+                     f"and z. Fill the rest in, or clear all three.")
+        # The bench is the first thing the number is made of, so parts without
+        # one are not a block number waiting to be finished -- they name a
+        # block of nowhere. Said before the both-or-neither rule below so the
+        # message is about what the person actually typed.
+        if all(xyz) and mrl in (None, ""):
+            raise HTTPException(
+                400, f"Row {i + 1}: a block number starts with the mRL — type "
+                     f"the bench, or clear x, y and z.")
+        over = [n for n, v in zip("xyz", xyz) if v and len(v) > 20]
+        if over:
+            raise HTTPException(
+                400, f"Row {i + 1}: {', '.join(over)} is longer than 20 "
+                     f"characters. A grid coordinate is not that long — check "
+                     f"it is not the whole block number in one box.")
         # Both or neither, which is what the table's CHECK enforces too. A
         # bench level with no grade beside it cannot be read against anything.
         if mrl in (None, "") or cr in (None, ""):
@@ -536,10 +585,12 @@ def save_block(request: Request, body: dict = Body(...),
                 400, f"Row {i + 1}: the mRL is blank. Type the bench — "
                      f"anything the survey says, such as 80, 80-82 or >80 — "
                      f"or clear the Cr2O3% beside it to drop the block model.")
-        wanted[rid] = {"block_mrl": mrl_s, "block_cr2o3_pct": round(cr_f, 3)}
+        wanted[rid] = {"block_mrl": mrl_s, "block_cr2o3_pct": round(cr_f, 3),
+                       "block_x": xyz[0], "block_y": xyz[1], "block_z": xyz[2]}
 
     before = {r["rom_id"]: r for r in pg.execute(text("""
-        SELECT rom_id, on_date, block_mrl, block_cr2o3_pct
+        SELECT rom_id, on_date, block_mrl, block_cr2o3_pct,
+               block_x, block_y, block_z
           FROM minehub.mines_rom_entry WHERE rom_id = ANY(:ids)
     """), {"ids": list(wanted)}).mappings()}
     missing = set(wanted) - set(before)
@@ -558,6 +609,9 @@ def save_block(request: Request, body: dict = Body(...),
                 UPDATE minehub.mines_rom_entry
                    SET block_mrl = :block_mrl,
                        block_cr2o3_pct = :block_cr2o3_pct,
+                       block_x = :block_x,
+                       block_y = :block_y,
+                       block_z = :block_z,
                        block_entry_id = :bid,
                        -- The table requires the pair to travel with its
                        -- owner, so clearing the figures clears the name and
@@ -597,7 +651,8 @@ def remove(request: Request, rom_id: int,
     old = pg.execute(text("""
         SELECT rom_id, on_date, shift, location_id, trips, qty_mt,
                moisture_pct, moisture_source,
-               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct
+               cr2o3_pct, feo_pct, block_mrl, block_cr2o3_pct,
+               block_x, block_y, block_z
           FROM minehub.mines_rom_entry WHERE rom_id = :id
     """), {"id": rom_id}).mappings().first()
     if old is None:

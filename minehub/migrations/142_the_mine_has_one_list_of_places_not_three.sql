@@ -1,5 +1,34 @@
 -- 142: the mine has one list of places, and the other two point at it.
 --
+-- ╔═══════════════════════════════════════════════════════════════════════╗
+-- ║  SUPERSEDED BY 151. DO NOT APPLY.                                     ║
+-- ╚═══════════════════════════════════════════════════════════════════════╝
+--
+-- This file was written, rehearsed and never applied. Migration 151 (applied
+-- 9 December 2026) does the same job by a different route, and the two must
+-- not both exist: 142 puts the mapping in a column ON mine_face and
+-- mines_rom_location, while 151 puts it in location_source_link. Applied
+-- together, one face would carry two mappings with nothing saying which is
+-- right -- which is the duplication this whole exercise exists to remove,
+-- reproduced in the fix for it.
+--
+-- 151 is the one that stands, because it is applied, because the Location
+-- Master screen is built on it, because it handles both older masters with
+-- one mechanism, and because it carries location_alias -- the wordings -- for
+-- which this file has no equivalent.
+--
+-- AND ITS PROPOSED MAPPING IS NOW KNOWN TO BE WRONG IN TWO PLACES. The mine
+-- has since confirmed that the faces "Pit Bottom East" and "Pit Bottom West"
+-- are PIT-EAST and PIT-WEST. This file proposes both of them to PIT-BOTTOM,
+-- on the reasonable-looking evidence of their own spelling. That is exactly
+-- the failure its own header warns about -- a mapping read off the dominant
+-- spelling is a question, not an answer -- and it is why the answer had to
+-- come from the mine rather than from the text.
+--
+-- Kept rather than deleted: the analysis in the header below is the clearest
+-- statement anywhere of how the three lists came to exist, and 151's design
+-- was argued against it.
+--
 -- ── THREE LISTS OF THE SAME PIT ─────────────────────────────────────────────
 -- minehub carries three overlapping registers of where work happens:
 --

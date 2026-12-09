@@ -34,7 +34,7 @@ import PrPoSection             from "@/components/sections/PrPoSection";
 import HotoChecklistsSection  from "@/components/sections/HotoChecklistsSection";
 import HotoRegisterSection    from "@/components/sections/HotoRegisterSection";
 import PlanEntrySection       from "@/components/sections/PlanEntrySection";
-import MineFacesSection       from "@/components/sections/MineFacesSection";
+import LocationMasterSection from "@/components/sections/LocationMasterSection";
 import HotoDefectsSection     from "@/components/sections/HotoDefectsSection";
 import HotoBoardSection       from "@/components/sections/HotoBoardSection";
 import HotoDevicesSection     from "@/components/sections/HotoDevicesSection";
@@ -160,7 +160,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           {page === "plan-despatch"   && <PlanEntrySection kind="despatch" />}
           {page === "plan-cobp"       && <PlanEntrySection kind="cobp" />}
           {page === "plan-excavation" && <PlanEntrySection kind="excavation" />}
-          {page === "plan-faces"      && <MineFacesSection />}
+          {page === "plan-faces"      && <LocationMasterSection />}
           {page === "hoto-defects"    && <HotoDefectsSection />}
           {page === "hoto-board"      && <HotoBoardSection />}
           {page === "hoto-devices"    && <HotoDevicesSection />}

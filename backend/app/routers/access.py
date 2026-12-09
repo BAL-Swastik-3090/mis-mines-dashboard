@@ -47,18 +47,18 @@ def _employee_details(db, emp_ids: list[str]) -> dict[str, dict]:
     hit = _name_cache.get(key)
     if hit and (time.monotonic() - hit[1]) < _NAME_TTL:
         return hit[0]
-    # EMP_TBL is sap_odata_api.sap_employee_details -- in POSTGRES. It is no
-    # longer a table in the MySQL session this function is handed, which is
-    # what broke Access Control: every /api/access/users returned 503 and the
-    # page showed "Database error" with nobody listed.
+    # EMP_TBL is balcorpdb.v_employee_master -- in POSTGRES. It is no longer a
+    # table in the MySQL session this function is handed, which is what broke
+    # Access Control: every /api/access/users returned 503 and the page showed
+    # "Database error" with nobody listed.
     #
-    # Columns are aliased to lowercase because Postgres folds an unquoted
-    # EMPID to `empid`, so r["EMPID"] would raise even once the session is
-    # right.
+    # Columns are aliased because the view names them `department` and
+    # `designation`, and because Postgres folds an unquoted EMPID to `empid`,
+    # so r["EMPID"] would raise even once the session is right.
     stmt = text(
-        f"""SELECT EMPID AS empid, EMPNAME AS empname,
-                   EMPDEPT AS empdept, EMPDESG AS empdesg
-            FROM {EMP_TBL} WHERE EMPID IN :ids"""
+        f"""SELECT empid AS empid, empname AS empname,
+                   department AS empdept, designation AS empdesg
+            FROM {EMP_TBL} WHERE empid IN :ids"""
     ).bindparams(bindparam("ids", expanding=True))
     with _auth_db() as s_:
         rows = s_.execute(stmt, {"ids": emp_ids}).mappings().all()
@@ -480,12 +480,12 @@ def search_employees(request: Request, q: str = Query(""), db: Session = Depends
     # typed in the wrong case and the picker would just look empty.
     with _auth_db() as s_:
         rows = s_.execute(text(
-            f"""SELECT EMPID AS emp_id, EMPNAME AS name, EMPDEPT AS department,
-                       EMPDESG AS designation
+            f"""SELECT empid AS emp_id, empname AS name, department AS department,
+                       designation AS designation
                 FROM {EMP_TBL}
-                WHERE (EMPID ILIKE :like OR EMPNAME ILIKE :like)
-                  AND (STATUS IS NULL OR STATUS <> 'Withdrawn')
-                ORDER BY EMPNAME LIMIT 25"""),
+                WHERE (empid ILIKE :like OR empname ILIKE :like)
+                  AND (status IS NULL OR status <> 'Withdrawn')
+                ORDER BY empname LIMIT 25"""),
             {"like": f"%{term}%"}).mappings().all()
     return [dict(r) for r in rows]
 
@@ -530,8 +530,8 @@ def login_attempts(request: Request,
     ids = {r["empid"] for r in out if r["empid"]}
     if ids:
         stmt = text(
-            f"SELECT EMPID AS empid, EMPNAME AS empname "
-            f"FROM {EMP_TBL} WHERE EMPID IN :ids"
+            f"SELECT empid AS empid, empname AS empname "
+            f"FROM {EMP_TBL} WHERE empid IN :ids"
         ).bindparams(bindparam("ids", expanding=True))
         with _auth_db() as s_:
             names = {r[0]: r[1] for r in s_.execute(stmt, {"ids": list(ids)}).all()}
@@ -569,8 +569,8 @@ def access_audit(request: Request,
     names: dict[str, str] = {}
     if ids:
         stmt = text(
-            f"SELECT EMPID AS empid, EMPNAME AS empname "
-            f"FROM {EMP_TBL} WHERE EMPID IN :ids"
+            f"SELECT empid AS empid, empname AS empname "
+            f"FROM {EMP_TBL} WHERE empid IN :ids"
         ).bindparams(bindparam("ids", expanding=True))
         with _auth_db() as s_:
             names = {r[0]: r[1] for r in s_.execute(stmt, {"ids": list(ids)}).all()}

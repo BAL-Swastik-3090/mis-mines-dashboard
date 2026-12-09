@@ -90,7 +90,8 @@ DEFAULT_DESTINATION = "FINES"
 ROM_FIELDS = ("shift", "location_id", "trips", "qty_mt",
               "moisture_pct", "moisture_source", "cr2o3_pct", "feo_pct",
               "destination")
-BLOCK_FIELDS = ("block_mrl", "block_cr2o3_pct")
+BLOCK_FIELDS = ("block_mrl", "block_cr2o3_pct",
+                "block_x", "block_y", "block_z")
 
 
 def ratio(cr2o3: float | None, feo: float | None) -> float | None:
@@ -102,6 +103,24 @@ def ratio(cr2o3: float | None, feo: float | None) -> float | None:
     if cr2o3 is None or feo is None or feo <= 0:
         return None
     return round((float(cr2o3) * CR_IN_CR2O3) / (float(feo) * FE_IN_FEO), 3)
+
+
+def block_number(mrl: str | None, x: str | None, y: str | None,
+                 z: str | None) -> str | None:
+    """Geology's name for the block: mRL-x-y-z, or None when it has no parts.
+
+    Assembled, never stored. See migration 146 — the mRL is free text that
+    Geology corrects after the fact, and a stored copy of this string would
+    keep the old spelling while the bench beside it changed.
+
+    All four or nothing. The table's CHECK makes the three parts travel
+    together and requires the bench, so a half-built number cannot reach here
+    from the database; the guard is for a row still being typed on the form.
+    """
+    parts = (mrl, x, y, z)
+    if any(p is None or str(p).strip() == "" for p in parts):
+        return None
+    return "-".join(str(p).strip() for p in parts)
 
 
 def _wavg(rows: list[dict], field: str, weight: str = "qty_mt") -> float | None:
@@ -130,6 +149,7 @@ _SELECT = """
            e.trips, e.qty_mt, e.moisture_pct, e.moisture_source,
            e.cr2o3_pct, e.feo_pct, e.destination,
            e.block_mrl, e.block_cr2o3_pct,
+           e.block_x, e.block_y, e.block_z,
            e.block_entry_id, e.block_entry_date,
            e.rom_entry_id, e.rom_entry_date, e.updated_at, e.updated_by
       FROM minehub.mines_rom_entry e
@@ -153,6 +173,12 @@ def _row(r: Any) -> dict:
                            if d["cr2o3_pct"] is not None
                            and d["block_cr2o3_pct"] is not None else None)
     d["awaiting_block"] = d["block_cr2o3_pct"] is None
+    # The block number, assembled and never stored (migration 146). It is the
+    # bench and the three grid parts joined by dashes -- 80-2-3-5.4 -- and it
+    # is built here so that correcting a bench spelling corrects every block
+    # number that hangs off it, in the same breath.
+    d["block_number"] = block_number(d["block_mrl"], d["block_x"],
+                                     d["block_y"], d["block_z"])
     return d
 
 

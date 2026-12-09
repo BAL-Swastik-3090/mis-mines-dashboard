@@ -51,9 +51,16 @@ from sqlalchemy.orm import Session
 # a schedule rather than by hand.
 LOGIN_TBL = "balcorpdb.intranet_user_login"
 
-# The live SAP feed, not a copy: this one is written by the OData pipeline and
-# is more complete than the MySQL table it replaces.
-EMP_TBL = "sap_odata_api.sap_employee_details"
+# The employee master: the OData feed with HR's own corrections COALESCEd over
+# it, which is the company's authoritative list. Moved here from the raw SAP
+# table on 8 December 2026 so a name or designation HR fixes by hand shows up
+# at sign-in instead of only the one the sync wrote.
+EMP_TBL = "balcorpdb.v_employee_master"
+
+# The one column the view does not carry. It is the honorific -- Mr, Ms, Mrs,
+# Miss -- and the profile menu falls back to it when a designation is missing,
+# so it is read from the SAP table beneath the view rather than dropped.
+TITLE_TBL = "sap_odata_api.sap_employee_details"
 log = logging.getLogger(__name__)
 
 # "Somebody else had it, try again", rather than "this statement is wrong".
@@ -578,10 +585,13 @@ def employee(db: Session | None, empid: str) -> dict:
     """The employee profile shown in the UI, plus their Mines access role."""
     with _auth_db() as s_:
         e = s_.execute(text(
-            f"""SELECT EMPID AS empid, EMPNAME AS empname, TITLE AS title,
-                       EMPDESG AS empdesg, EMPDEPT AS empdept, EMAILID AS emailid,
-                       LOCATION AS location, PLANT_CD AS plant_cd, STATUS AS status
-                FROM {EMP_TBL} WHERE UPPER(EMPID) = UPPER(:e)"""),
+            f"""SELECT v.empid AS empid, v.empname AS empname, t.title AS title,
+                       v.designation AS empdesg, v.department AS empdept,
+                       v.email AS emailid, v.location AS location,
+                       v.plant_cd AS plant_cd, v.status AS status
+                FROM {EMP_TBL} v
+                LEFT JOIN {TITLE_TBL} t ON t.empid = v.empid
+               WHERE UPPER(v.empid) = UPPER(:e)"""),
             {"e": empid}).mappings().first()
     if not e:
         # A valid login with no HR record still gets in — as a viewer.

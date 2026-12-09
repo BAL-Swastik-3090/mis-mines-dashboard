@@ -42,7 +42,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db
-from app.services import plan_sheet
+from app.services import mine_face_resolve, plan_sheet
 
 router = APIRouter(prefix="/api/plan-entry", tags=["Plan Entry"])
 
@@ -127,7 +127,7 @@ PLANS: dict[str, Plan] = {
     ),
     "excavation": Plan(
         kind="excavation", table="excavation_plan", date_col="prod_date",
-        edit_perm="plan.excavation.edit", label="Excavation Plan",
+        edit_perm="plan.excavation.edit", label="Daywise Excavation Plan",
         # face_desc is GONE from the typed columns. It was the only
         # description a face had, and that is exactly why seventeen faces
         # collected a hundred and nine spellings of themselves. The name now
@@ -460,19 +460,130 @@ def get_month(kind: str, request: Request,
     }
 
 
+def _filed_but_absent(p: Plan, db: Session, first: date, last: date,
+                      rows: list[dict]) -> list[dict]:
+    """Filed rows the given set does not contain, ON THE DAYS IT COVERS.
+
+    The comparison is on the key columns and nothing else, as strings, so a
+    date object and a date read back from Postgres are the same row.
+
+    This is only ever meaningful for a WHOLE month -- an upload. The screen's
+    own Save sends the rows a person edited and nothing else, so asking this
+    question of that payload would name every row they did not touch.
+
+    ── WHY ONLY THE DAYS THE SHEET COVERS ──────────────────────────────────
+    A sheet dropping a FACE says that place is not being worked. A sheet
+    stopping at the 15th says nothing whatever about the 16th -- it is half a
+    month, not a month with sixteen days deleted. Sweeping the whole month
+    would turn one partial upload into a fortnight of lost plan, and it would
+    also make the screen's own promise -- "days not in it are left alone" --
+    a lie. So a day with no row in the sheet is not touched at all; within
+    the days it does cover, anything absent goes.
+    """
+    key = p.key_columns
+    days = {str(r[p.date_col]) for r in rows if r.get(p.date_col) is not None}
+    if not days:
+        return []
+    have = {tuple(str(r[k]) for k in key) for r in rows}
+    return [dict(r) for r in db.execute(text(
+        f"SELECT {', '.join(key)}, revision FROM minehub.{p.table} "
+        f"WHERE {p.date_col} BETWEEN :a AND :b"),
+        {"a": first, "b": last}).mappings().all()
+        if str(r[p.date_col]) in days
+        and tuple(str(r[k]) for k in key) not in have]
+
+
 @router.put("/{kind}", summary="File a month of one plan")
 def save_month(kind: str, request: Request,
                month: str = Body(..., embed=True),
                rows: list[dict] = Body(..., embed=True),
+               faces: list[dict] | None = Body(None, embed=True),
+               replace: bool = Body(False, embed=True),
                db: Session = Depends(get_minehub_db)) -> dict:
     p = _plan(kind)
     _require(request, p.edit_perm, f"file the {p.label.lower()}")
+    # `is True`, not truthiness. An unsupplied Body default is an object,
+    # and an object is truthy -- so a plain `if replace:` clears the month
+    # for any caller that does not go through FastAPI's parameter resolution.
+    # Nothing may delete a month by omission.
+    clearing = replace is True
+    # Refused BEFORE anything is written, not half way through the month.
+    if clearing:
+        _require(request, DELETE, "clear rows a re-upload no longer contains")
     first, last = _month_bounds(month)
     if not rows:
         raise HTTPException(400, "Nothing to file.")
 
     who = _actor(request)
     editable = {c for c, _, _g in p.columns}
+
+    # ── THE FACES THE UPLOAD INTRODUCED ─────────────────────────────────────
+    # Decided on the preview, acted on HERE, inside the same transaction as
+    # the rows. A face created while the month that needs it is then refused
+    # would leave the master carrying a place nothing references.
+    #
+    # `use`    point this wording at a face that exists.
+    # `create` add it. create_face refuses to make a second row for a name
+    #          the master already holds -- a retired one is brought back
+    #          instead, which is what stops a typo becoming a duplicate.
+    #
+    # Either way the wording is REMEMBERED, so the same heading next month
+    # resolves without asking.
+    face_of: dict[str, int] = {}
+    #: Faces created by THIS save, as (normalised name, face_no). A sheet can
+    #: introduce one new place under two spellings; neither is in the master,
+    #: so create_face's own guard -- which compares against the master -- sees
+    #: nothing and makes two. They are compared against each other here.
+    made: list[tuple[str, int]] = []
+    for d in (faces or []):
+        key = mine_face_resolve.normalise(d.get("heading") or d.get("norm"))
+        if not key:
+            continue
+        action = (d.get("action") or "").lower()
+        if action == "create":
+            name = (d.get("name") or d.get("heading") or "").strip()
+            if not name:
+                raise HTTPException(400, "A new face needs a name.")
+            nkey = mine_face_resolve.normalise(name)
+            twin = next((no for nk, no in made
+                         if nk == nkey
+                         or mine_face_resolve.looks_like_typo(nkey, nk)), None)
+            if twin is not None:
+                face_no = twin
+            else:
+                face_no = mine_face_resolve.create_face(
+                    db, name, d.get("face_kind") or "ORE_OB", who)
+                made.append((nkey, face_no))
+        elif action == "use":
+            face_no = d.get("face_no")
+            if not face_no:
+                raise HTTPException(
+                    400, f"No face was chosen for “{d.get('heading')}”.")
+            if db.execute(text("SELECT 1 FROM minehub.mine_face "
+                               "WHERE face_no = :f"), {"f": face_no}).scalar() is None:
+                raise HTTPException(400, f"Face {face_no} is not on the list.")
+        else:
+            continue
+        mine_face_resolve.remember(db, key, d.get("heading") or key,
+                                   face_no, who)
+        face_of[key] = face_no
+
+    # A row that came off a cross-tab carries the sheet's wording rather than
+    # a face number. Fill it in from what was just decided, or from an alias
+    # settled on an earlier upload.
+    if any("face_text" in r and not r.get("loc_id") for r in rows):
+        for r in rows:
+            if r.get("loc_id") or not r.get("face_text"):
+                continue
+            key = mine_face_resolve.normalise(r["face_text"])
+            loc = face_of.get(key)
+            if loc is None:
+                hit = mine_face_resolve.resolve(db, [r["face_text"]])
+                loc = hit[0]["face_no"] if hit else None
+            if loc is None:
+                raise HTTPException(
+                    400, f"“{r['face_text']}” has no face. Nothing was saved.")
+            r["loc_id"] = loc
 
     # ── VALIDATE EVERYTHING FIRST ───────────────────────────────────────────
     # A month is one action to the person who pasted it. Half a month stored
@@ -540,12 +651,17 @@ def save_month(kind: str, request: Request,
         # that somebody pressed the button.
         rev = (int(was["revision"]) + 1) if was else 1
         for col in sent:
-            before = None if was is None else was[col]
+            # face_desc rides along in `sent` on an insert and is NOT one of
+            # the plan's numeric columns, so formatting it as a figure threw
+            # ValueError: could not convert string to float. Anything outside
+            # `editable` is written down as the words it is.
+            as_text = col in p.text_columns or col not in editable
+            before = None if was is None or col not in was else was[col]
             after = rec[col]
             b = None if before is None else (
-                str(before) if col in p.text_columns else f"{float(before):g}")
+                str(before) if as_text else f"{float(before):g}")
             a = None if after is None else (
-                str(after) if col in p.text_columns else f"{float(after):g}")
+                str(after) if as_text else f"{float(after):g}")
             if b == a:
                 continue
             db.execute(text("""
@@ -560,9 +676,38 @@ def save_month(kind: str, request: Request,
             changed_fields += 1
         saved += 1
 
+    # ── WHAT THE SHEET NO LONGER CONTAINS ───────────────────────────────────
+    # Only on `replace`, which only an upload sets. The screen's own Save
+    # sends the rows a person edited and nothing else, so clearing on that
+    # payload would erase the whole month to correct one cell.
+    #
+    # Removing a face from the sheet is how the mine says that place is not
+    # being worked this month, and leaving its old figures filed made the
+    # month read as a plan nobody wrote. Every removal is written down with
+    # the same REMOVED/row shape the Remove-a-day button uses, so the month's
+    # history reads as one story however the row went.
+    removed = 0
+    if clearing:
+        key = p.key_columns
+        for g in _filed_but_absent(p, db, first, last, prepared):
+            db.execute(text(
+                f"DELETE FROM minehub.{p.table} "
+                f"WHERE {' AND '.join(f'{k} = :{k}' for k in key)}"),
+                {k: g[k] for k in key})
+            db.execute(text("""
+                INSERT INTO minehub.plan_entry_hist
+                       (plan_kind, plan_date, action, field,
+                        old_value, new_value, revision, entry_id)
+                VALUES (:kind, :d, 'REMOVED', 'row', 'filed', NULL, :rev, :who)
+            """), {"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
+                   "d": g[p.date_col], "rev": int(g["revision"]) + 1,
+                   "who": who})
+            removed += 1
+
     db.commit()
     return {"kind": p.kind, "month": month, "saved": saved,
-            "fields_changed": changed_fields, "filed_by": who}
+            "fields_changed": changed_fields, "removed": removed,
+            "filed_by": who}
 
 
 @router.post("/{kind}/check", summary="What is wrong with these rows")
@@ -631,7 +776,8 @@ def template(kind: str, request: Request,
 @router.post("/{kind}/upload", summary="Read a workbook, and say what is in it")
 async def upload(kind: str, request: Request,
                  month: str = Form(..., description="YYYY-MM"),
-                 file: UploadFile = File(...)) -> dict:
+                 file: UploadFile = File(...),
+                 db: Session = Depends(get_minehub_db)) -> dict:
     """Parse an uploaded month and return it for review. NOTHING IS SAVED.
 
     The person sees the rows and every problem, then presses File, which goes
@@ -653,26 +799,83 @@ async def upload(kind: str, request: Request,
         raise HTTPException(400, "That file is larger than 5 MB — a month's "
                                  "plan should be a few kilobytes.")
 
+    # ── WHICH SHAPE IS THIS? ────────────────────────────────────────────────
+    # Two layouts reach this endpoint and neither is the other's fallback.
+    # The flat one is what Template produces. The cross-tab is what the mine
+    # itself writes -- a three-row header of place, shift and grade, and one
+    # row per date. The cross-tab is looked for FIRST because its signature
+    # (a row naming two or more shifts) is unambiguous: the flat template has
+    # a single 'Shift' column and no 'A Shift' cell anywhere.
     try:
-        read = plan_sheet.parse(p, data, first.year, first.month)
+        ws = plan_sheet.open_sheet(data)
+        as_matrix = (p.table == "excavation_plan"
+                     and plan_sheet.find_matrix(ws) is not None)
+        read = (plan_sheet.parse_matrix(ws, first.year, first.month)
+                if as_matrix else
+                plan_sheet.parse(p, data, first.year, first.month))
     except plan_sheet.SheetError as e:
         raise HTTPException(422, {"message": "That file could not be read as "
                                              f"a {p.label.lower()}.",
                                   "problems": e.problems}) from e
 
+    # ── THE HEADINGS, TURNED INTO FACES ─────────────────────────────────────
+    # A cross-tab names its faces in words. Resolving those words is the only
+    # part of this upload that can need a person, and it happens here so the
+    # preview can show the mapping BEFORE anything is created. Nothing is
+    # written: an alias is remembered and a face is added at File, not now.
+    faces: list[dict] = []
+    if read.get("layout") == "matrix":
+        faces = mine_face_resolve.resolve(db, read["face_headings"])
+        kinds = read.get("face_kinds") or {}
+        for f in faces:
+            f["face_kind"] = kinds.get(f["heading"], "ORE_OB")
+        known = {f["norm"]: f["face_no"] for f in faces if f["face_no"]}
+        for row in read["rows"]:
+            loc = known.get(mine_face_resolve.normalise(row.get("face_text")))
+            if loc is not None:
+                row["loc_id"] = loc
+
     # The rows the sheet gave, put through the save path's own checks, so the
-    # preview says exactly what File would say.
-    prepared, problems = _prepare(p, read["rows"], first, _last, month)
-    for i, text_problem in enumerate(read["problems"]):
+    # preview says exactly what File would say. Rows whose face is still
+    # undecided are held back from that check -- they would every one of them
+    # complain that Face # is blank, burying the real figures under a
+    # repetition of something the mapping panel already says once.
+    undecided = {f["norm"] for f in faces if not f["face_no"]}
+    checkable = [r for r in read["rows"]
+                 if mine_face_resolve.normalise(r.get("face_text"))
+                 not in undecided] if undecided else read["rows"]
+
+    prepared, problems = _prepare(p, checkable, first, _last, month)
+    for text_problem in read["problems"]:
         problems.append({"row": None, "level": "error", "column": None,
                          "message": text_problem})
+    for f in faces:
+        if f["face_no"]:
+            continue
+        # An error, so the month cannot be filed while a heading is unplaced.
+        # It is not a complaint about the file -- it is the one question the
+        # upload cannot answer by itself.
+        problems.append({
+            "row": None, "level": "error", "column": "loc_id",
+            "message": f"“{f['heading']}” is not on the face list yet. "
+                       + (f["note"] or "Choose a face for it, or add it.")})
 
     return {
         "kind": p.kind, "month": month, "filename": file.filename,
         "sheet": read["sheet"], "header_row": read["header_row"],
+        "layout": read.get("layout", "flat"),
         "columns_missing": read["columns_missing"],
         "rows": read["rows"],
         "rows_read": len(read["rows"]),
+        "faces": faces,
+        "faces_undecided": len(undecided),
+        # How many filed rows this sheet does not contain, and so would be
+        # cleared on File. Null while a heading is unanswered: those rows are
+        # held back from `prepared`, and counting them would report a place
+        # as deleted when it is only undecided.
+        "rows_removed": (None if undecided
+                         else len(_filed_but_absent(p, db, first, _last,
+                                                    prepared))),
         "errors": sum(1 for x in problems if x["level"] == "error"),
         "warnings": sum(1 for x in problems if x["level"] == "warning"),
         "problems": problems,

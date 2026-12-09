@@ -21,11 +21,11 @@
  * November is an error rather than something to accommodate. The server checks
  * every date against the chosen month and refuses the lot, naming the rows.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Shuffle, X, Upload, FileSpreadsheet, CheckCircle2, AlertTriangle,
-  ArrowLeft, Loader2, History,
+  ArrowLeft, Loader2, History, CalendarRange, Inbox,
 } from "lucide-react";
 import api from "@/lib/api";
 import FormShell from "@/components/ui/FormShell";
@@ -59,12 +59,58 @@ interface Preview {
   };
 }
 
+/** One stored figure: shifting is kept long, a row per day PER MATERIAL. */
+interface StoredRow {
+  date: string;
+  material: Code;
+  label: string;
+  qty_cum: number;
+  revision: number;
+  entry_id: string;
+  entry_date: string | null;
+  updated_id: string | null;
+  updated_date: string | null;
+}
+
 interface StoredMonth {
   entered: boolean;
   revision: number;
   days: number;
   totals: Record<Code, number>;
   last_change: string | null;
+  /* Already returned by GET /shifting/plan and, until now, never read: the
+     screen reported "31 days stored" and showed none of them. */
+  rows: StoredRow[];
+}
+
+/** One month in the on-record strip. */
+interface MonthOnRecord {
+  year: number;
+  month: number;
+  days: number;
+  revision: number;
+  entry_id: string;
+  touched: string | null;
+  totals: Record<Code, number>;
+  total: number;
+}
+
+/** A day of the month with its three figures folded back together. */
+interface DayRow {
+  date: string;
+  qty: Partial<Record<Code, number>>;
+  total: number;
+  revised: string | null;
+  revisedBy: string | null;
+}
+
+const SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul",
+  "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The mine writes dates day-first, and so does the sheet it uploads. */
+function dmy(iso: string): string {
+  const [y, m, d] = iso.split("-");
+  return `${d}-${m}-${y}`;
 }
 
 const n2 = (v: number | null | undefined) =>
@@ -129,6 +175,45 @@ export default function ShiftingPlanModal({
     staleTime: 10 * 1000,
   });
 
+  /* EVERY MONTH THAT HAS ANYTHING, not just the one selected. The pickers
+     above can name any month; they cannot say which ones hold a plan, so
+     finding November meant selecting it and seeing. */
+  const months = useQuery<{ months: MonthOnRecord[] }>({
+    queryKey: ["shifting", "plan", "months"],
+    queryFn: async () =>
+      (await api.get("/shifting/plan/months", { params: { which: "plan" } })).data,
+    enabled: open,
+    staleTime: 30 * 1000,
+  });
+  const onRecord = months.data?.months ?? [];
+
+  /* THREE ROWS A DAY FOLDED BACK INTO ONE.
+     The table is stored long -- a row per day per material -- because that is
+     what makes a material appear or vanish without a schema change. A person
+     reading a month back wants the mine's own sheet: one line per day, three
+     figures across. So the fold happens here and not in SQL, where naming the
+     three materials would duplicate what ORDER already says.
+
+     A MISSING MATERIAL STAYS MISSING. Absent from `qty`, rendered as a dash,
+     never defaulted to zero -- "no figure was uploaded for tailings that day"
+     and "the mine planned no tailings that day" are different statements, and
+     a zero would collapse them. The day total adds only what is there. */
+  const byDay = useMemo<DayRow[]>(() => {
+    const map = new Map<string, DayRow>();
+    for (const r of stored.data?.rows ?? []) {
+      const e = map.get(r.date)
+        ?? { date: r.date, qty: {}, total: 0, revised: null, revisedBy: null };
+      e.qty[r.material] = r.qty_cum;
+      e.total += r.qty_cum;
+      if (r.updated_date && (!e.revised || r.updated_date > e.revised)) {
+        e.revised = r.updated_date;
+        e.revisedBy = r.updated_id;
+      }
+      map.set(r.date, e);
+    }
+    return [...map.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }, [stored.data?.rows]);
+
   function readProblems(e: unknown): boolean {
     const d = (e as { response?: { data?: { detail?: unknown } } })
       ?.response?.data?.detail;
@@ -168,6 +253,7 @@ export default function ShiftingPlanModal({
       setFile(null);
       if (fileRef.current) fileRef.current.value = "";
       await stored.refetch();
+      await months.refetch();
       await onSaved();
     } catch (e) { readProblems(e); }
     finally { setBusy(false); }
@@ -365,6 +451,166 @@ export default function ShiftingPlanModal({
             <p className="mt-3 text-[11px] text-success font-semibold inline-flex items-center gap-1.5">
               <CheckCircle2 size={13} /> {done}
             </p>
+          )}
+
+          {/* ── what is already stored ──────────────────────────
+              The screen could write a month and never show one back. It said
+              "31 days stored" and the ninety-three figures behind that count
+              were in the same response, unrendered: the only way to read a
+              stored plan was to reopen the spreadsheet it came from, which is
+              the document this form exists to replace. */}
+          {!preview && (
+            <div className="mt-5 pt-4 border-t border-border-light">
+              <div className="flex items-center gap-2 mb-2.5 flex-wrap">
+                <CalendarRange size={14} className="text-accent" />
+                <span className="font-condensed font-bold text-[11px] text-navy tracking-widest uppercase">
+                  Plan on record
+                </span>
+                {months.isLoading && (
+                  <Loader2 size={12} className="animate-spin text-txt-muted" />
+                )}
+                {onRecord.length > 0 && (
+                  <span className="text-[10px] text-txt-muted">
+                    {onRecord.length} month(s) stored · pick one to read it back
+                  </span>
+                )}
+              </div>
+
+              {/* Selecting a month drives the SAME pickers the upload uses, so
+                  what you are reading and what you would replace can never
+                  disagree. */}
+              {onRecord.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mb-3">
+                  {onRecord.map((m) => {
+                    const on = m.year === year && m.month === month;
+                    return (
+                      <button
+                        key={`${m.year}-${m.month}`}
+                        onClick={() => { setYear(m.year); setMonth(m.month); }}
+                        aria-pressed={on}
+                        title={ORDER.map((c) => `${LABEL[c]} ${n2(m.totals?.[c])}`)
+                          .join(" · ") + " CuM"}
+                        className={`px-2.5 py-1 rounded border text-[11px] font-semibold transition-colors ${
+                          on
+                            ? "border-navy bg-navy text-white"
+                            : "border-border bg-white text-txt-secondary hover:border-navy hover:text-navy"
+                        }`}
+                      >
+                        {SHORT[m.month - 1]} {m.year}
+                        <span className={`ml-1.5 font-mono tabular-nums font-normal ${
+                          on ? "text-white/70" : "text-txt-muted"
+                        }`}>
+                          {m.days}d{m.revision > 1 ? ` r${m.revision}` : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {stored.isLoading ? (
+                <div className="flex items-center gap-2 px-3 py-6 text-[12px] text-txt-muted
+                                rounded border border-border-light bg-bg-soft">
+                  <Loader2 size={14} className="animate-spin" />
+                  Reading the stored {MONTHS[month - 1]} {year} plan…
+                </div>
+              ) : s?.entered && byDay.length > 0 ? (
+                <>
+                  <div className="max-h-80 overflow-y-auto rounded border border-border-light">
+                    <table className="w-full text-[11px]">
+                      <thead className="sticky top-0 bg-bg-section z-10">
+                        <tr>
+                          <th className="px-2.5 py-1.5 text-left text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Date</th>
+                          {ORDER.map((c) => (
+                            <th key={c}
+                                className="px-2.5 py-1.5 text-right text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary whitespace-nowrap">
+                              {LABEL[c]}
+                            </th>
+                          ))}
+                          <th className="px-2.5 py-1.5 text-right text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Total</th>
+                          <th className="px-2.5 py-1.5 text-right text-[10px] font-condensed font-bold tracking-widest uppercase text-txt-secondary">Revised</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {byDay.map((d) => (
+                          <tr key={d.date} className="border-t border-border-light">
+                            <td className="px-2.5 py-1 font-mono tabular-nums text-txt-secondary whitespace-nowrap">
+                              {dmy(d.date)}
+                            </td>
+                            {ORDER.map((c) => (
+                              <td key={c}
+                                  className="px-2.5 py-1 text-right font-mono tabular-nums text-txt-secondary">
+                                {d.qty[c] == null
+                                  ? <span className="text-txt-muted">{"\u2014"}</span>
+                                  : n2(d.qty[c])}
+                              </td>
+                            ))}
+                            <td className="px-2.5 py-1 text-right font-mono tabular-nums font-bold text-navy">
+                              {n2(d.total)}
+                            </td>
+                            {/* Per day, not per month. _apply only stamps a
+                                figure that actually moved, so this column is
+                                the revision trail -- which days changed --
+                                not one timestamp repeated thirty-one times. */}
+                            <td className="px-2.5 py-1 text-right text-[10px] text-txt-muted whitespace-nowrap">
+                              {d.revised
+                                ? `${d.revisedBy ?? ""} ${d.revised.slice(0, 10)}`.trim()
+                                : "\u2014"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      {/* FOOTED FROM THE ROWS ABOVE, not from read_plan's own
+                          `totals`. Those are rounded to 3 decimals while
+                          qty_cum is numeric(14,4), so adding the three of them
+                          gives 22,409.002 for December where the days give
+                          22,409.001. Both are defensible; only one of them is
+                          the sum of what is on the screen, and that is the
+                          figure a person checks with a calculator. */}
+                      <tfoot className="sticky bottom-0 bg-bg-section">
+                        <tr className="border-t-2 border-border">
+                          <td className="px-2.5 py-1.5 font-condensed font-bold text-[10px] uppercase tracking-widest text-navy whitespace-nowrap">
+                            Total {SHORT[month - 1]} {year}
+                          </td>
+                          {ORDER.map((c) => (
+                            <td key={c}
+                                className="px-2.5 py-1.5 text-right font-mono tabular-nums font-bold text-navy">
+                              {n2(byDay.reduce((t, d) => t + (d.qty[c] ?? 0), 0))}
+                            </td>
+                          ))}
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums font-extrabold text-navy">
+                            {n2(byDay.reduce((t, d) => t + d.total, 0))}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right text-[10px] text-txt-muted">
+                            {byDay.length}d
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                  <p className="mt-1.5 text-[10px] text-txt-muted">
+                    All figures in CuM
+                    {s.revision > 1 ? ` · revision ${s.revision}` : ""}
+                    {s.last_change ? ` · last changed ${stamp(s.last_change)}` : ""}
+                  </p>
+                </>
+              ) : (
+                /* NAMES THE MONTH AND SAYS WHAT TO DO. A bare empty grid reads
+                   as a failure; it is simply a month nobody has uploaded yet,
+                   and the months that DO have one are one click away above. */
+                <div className="rounded border border-border-light bg-bg-soft px-3 py-6 text-center">
+                  <Inbox size={22} className="mx-auto text-txt-muted mb-1.5" />
+                  <p className="text-[12px] font-semibold text-txt-secondary">
+                    No plan stored for {MONTHS[month - 1]} {year}
+                  </p>
+                  <p className="text-[11px] text-txt-muted mt-0.5">
+                    {onRecord.length > 0
+                      ? "Choose this month's workbook above, or pick a month on record."
+                      : "Nothing has been uploaded yet. Choose a workbook above to start."}
+                  </p>
+                </div>
+              )}
+            </div>
           )}
         </div>
 

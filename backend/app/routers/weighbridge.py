@@ -1650,7 +1650,7 @@ def tare_register(request: Request,
     # lookup and caches it, and falls back to the id rather than failing the
     # screen -- a reading attributed to a number is worse than one attributed
     # to a name, and far better than one attributed to nobody.
-    takers = people.names_for(db, [r.get("taken_by") for r in rows])
+    takers = people.names_for(pg, [r.get("taken_by") for r in rows])
 
     for r in rows:
         r["taken_by_name"] = takers.get(str(r.get("taken_by") or ""))

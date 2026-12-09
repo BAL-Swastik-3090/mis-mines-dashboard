@@ -36,7 +36,6 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db
 from app.services import note_alerts, people
 
@@ -130,19 +129,17 @@ def _kind(entity_type: str) -> str:
     return kind
 
 
-def _decorate(rows: list[dict], corp: Session,
-              db: Session | None = None) -> list[dict]:
+def _decorate(rows: list[dict], db: Session) -> list[dict]:
     """Put names on the employee ids, in one lookup rather than one per row."""
     ids = {r["author_emp_id"] for r in rows if r.get("author_emp_id")}
     ids |= {m for r in rows for m in (r.get("mentions") or [])}
     ids |= {r["resolved_by"] for r in rows if r.get("resolved_by")}
-    names = people.names_for(corp, sorted(ids)) if ids else {}
+    names = people.names_for(db, sorted(ids)) if ids else {}
     for r in rows:
         r["author_name"] = names.get(r["author_emp_id"]) or r["author_emp_id"]
         r["resolved_by_name"] = names.get(r.get("resolved_by") or "")
         r["mention_names"] = {m: names.get(m) or m for m in (r.get("mentions") or [])}
-    if db is not None:
-        _machine_names(db, rows)
+    _machine_names(db, rows)
     return rows
 
 
@@ -150,8 +147,7 @@ def _decorate(rows: list[dict], corp: Session,
 @router.get("/thread/{entity_type}/{entity_id}")
 def thread(entity_type: str, entity_id: int, request: Request,
            include_resolved: bool = Query(True),
-           db: Session = Depends(get_minehub_db),
-           corp: Session = Depends(get_db)) -> dict:
+           db: Session = Depends(get_minehub_db)) -> dict:
     """Everything said about one thing.
 
     Reading is not gated: anybody who can see the machine can see what was said
@@ -168,7 +164,7 @@ def thread(entity_type: str, entity_id: int, request: Request,
           {"" if include_resolved else "AND is_resolved = FALSE"}
         ORDER BY is_pinned DESC, created_at
     """), {"t": kind, "id": entity_id}).mappings()]
-    _decorate(rows, corp, db)
+    _decorate(rows, db)
 
     # Replies hang off their parent rather than being sorted into the same flat
     # list, because a thread read flat is a thread nobody follows.
@@ -201,8 +197,7 @@ def thread(entity_type: str, entity_id: int, request: Request,
 
 @router.post("/thread/{entity_type}/{entity_id}")
 def add(entity_type: str, entity_id: int, request: Request, body: dict = Body(...),
-        db: Session = Depends(get_minehub_db),
-        corp: Session = Depends(get_db)) -> dict:
+        db: Session = Depends(get_minehub_db)) -> dict:
     """Say something. A reply carries parent_id; anything else starts a thread."""
     _require(request, WRITE, "write notes")
     kind = _kind(entity_type)
@@ -255,20 +250,19 @@ def add(entity_type: str, entity_id: int, request: Request, body: dict = Body(..
     # there — the platform has no email and no push, so a note nobody happened
     # to open the tab for reached nobody at all.
     me = _actor(request)
-    names = people.names_for(corp, [me])
+    names = people.names_for(db, [me])
     note_alerts.announce(
         db, comment_id=row["comment_id"], author=me,
         author_name=names.get(me) or me,
         thing=_one_label(db, kind, entity_id), body=said,
         mentions=mentions, is_reply=bool(parent_id), top_id=parent_id)
     db.commit()
-    return _decorate([dict(row)], corp, db)[0]
+    return _decorate([dict(row)], db)[0]
 
 
 @router.patch("/{comment_id}")
 def edit(comment_id: int, request: Request, body: dict = Body(...),
-         db: Session = Depends(get_minehub_db),
-         corp: Session = Depends(get_db)) -> dict:
+         db: Session = Depends(get_minehub_db)) -> dict:
     """Change what you said. Only your own, and it will say it was edited."""
     _require(request, WRITE, "write notes")
     said = (body.get("body") or "").strip()
@@ -293,7 +287,7 @@ def edit(comment_id: int, request: Request, body: dict = Body(...),
     """), {"b": said, "m": sorted(set(MENTION.findall(said))),
            "am": _assets_in(db, said), "id": comment_id}).mappings().first()
     db.commit()
-    return _decorate([dict(row)], corp, db)[0]
+    return _decorate([dict(row)], db)[0]
 
 
 @router.delete("/{comment_id}")
@@ -324,8 +318,7 @@ def remove(comment_id: int, request: Request,
 
 @router.post("/{comment_id}/resolve")
 def resolve(comment_id: int, request: Request, body: dict = Body(default={}),
-            db: Session = Depends(get_minehub_db),
-            corp: Session = Depends(get_db)) -> dict:
+            db: Session = Depends(get_minehub_db)) -> dict:
     """Close a note that asked for something, or reopen it."""
     _require(request, WRITE, "write notes")
     wanted = body.get("resolved")
@@ -356,7 +349,7 @@ def resolve(comment_id: int, request: Request, body: dict = Body(default={}),
         """), {"id": comment_id}).mappings().first()
         if note:
             me = _actor(request)
-            names = people.names_for(corp, [me])
+            names = people.names_for(db, [me])
             note_alerts.announce(
                 db, comment_id=comment_id, author=me,
                 author_name=names.get(me) or me,
@@ -434,8 +427,7 @@ def feed(request: Request,
          unresolved: bool = Query(False),
          days: int = Query(30, ge=1, le=3650),
          limit: int = Query(100, ge=1, le=300),
-         db: Session = Depends(get_minehub_db),
-         corp: Session = Depends(get_db)) -> dict:
+         db: Session = Depends(get_minehub_db)) -> dict:
     """Everything said lately, plus everything still waiting.
 
     ── AN OPEN NOTE NEVER FALLS OUT OF THIS LIST ───────────────────────────
@@ -474,7 +466,7 @@ def feed(request: Request,
            "mine": mine, "unresolved": unresolved, "me": me,
            "limit": limit}).mappings()]
 
-    _decorate(rows, corp, db)
+    _decorate(rows, db)
     _label(db, rows)
 
     # TWO OF THESE THREE ARE STATES, NOT EVENTS, so only one of them is
@@ -533,8 +525,7 @@ def counts(request: Request, entity_type: str = Query(...),
 
 @router.get("/meta/people")
 def mentionable(request: Request, q: str = Query(""),
-                db: Session = Depends(get_minehub_db),
-                corp: Session = Depends(get_db)) -> list[dict]:
+                db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Who can be mentioned — everybody with access to the platform.
 
     Mentioning somebody who cannot open the page would be a message into a void,
@@ -553,8 +544,8 @@ def mentionable(request: Request, q: str = Query(""),
         SELECT DISTINCT emp_id FROM user_access
         WHERE valid_to IS NULL OR valid_to >= CURRENT_DATE
     """)).all()]
-    names = people.names_for(corp, emp_ids)
-    detail = people.details_for(corp, emp_ids)
+    names = people.names_for(db, emp_ids)
+    detail = people.details_for(db, emp_ids)
     term = q.strip().lower()
     out = [{"emp_id": e, "name": names.get(e) or e,
             **detail.get(e, {"department": None, "designation": None})}

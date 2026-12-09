@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session
 # one place, so the two forms cannot come to disagree about what a
 # parcel may be marked.
 from app.services.rom_entry import (DEFAULT_DESTINATION, DESTINATIONS,
+                                    block_number,
                                     ratio)
 from app.services.sap_source import DESPATCHED, one_row_per_truck
 
@@ -88,6 +89,7 @@ ROM_SHIFTS = ("A", "B", "C")
 # HEAP (HG/MG/LG/COB), this routes the PARCEL (FINES/COB).
 LINE_FIELDS = ("rom_id", "on_date", "shift", "location_id",
                "block_mrl", "block_cr2o3_pct",
+               "block_x", "block_y", "block_z",
                "cr2o3_pct", "feo_pct", "moisture_pct", "qty_mt",
                "destination")
 STACK_FIELDS = ("created_on", "stack_no", "despatch_batch", "note")
@@ -160,6 +162,7 @@ _LINE_SELECT = """
     SELECT n.line_id, n.stack_id, n.rom_id, n.on_date, n.shift,
            n.location_id, l.name AS location,
            n.block_mrl, n.block_cr2o3_pct,
+           n.block_x, n.block_y, n.block_z,
            n.cr2o3_pct, n.feo_pct, n.moisture_pct, n.qty_mt,
            n.destination, n.amended
       FROM minehub.mines_rom_stack_line n
@@ -177,6 +180,11 @@ def _line(r: Any) -> dict:
     d["on_date"] = d["on_date"].isoformat()
     d["ratio"] = ratio(d["cr2o3_pct"], d["feo_pct"])
     d["is_shifting"] = is_shifting(d["shift"])
+    # Assembled here exactly as it is on the sample (migration 146), from this
+    # line's own parts -- which may have been overtyped, and the number then
+    # says so of its own accord.
+    d["block_number"] = block_number(d["block_mrl"], d["block_x"],
+                                     d["block_y"], d["block_z"])
     return d
 
 
@@ -333,6 +341,7 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
         SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
                e.qty_mt, e.moisture_pct, e.cr2o3_pct, e.feo_pct,
                e.block_mrl, e.block_cr2o3_pct, e.destination,
+               e.block_x, e.block_y, e.block_z,
                COALESCE((SELECT SUM(n.qty_mt)
                            FROM minehub.mines_rom_stack_line n
                           WHERE n.rom_id = e.rom_id), 0) AS stacked_mt
@@ -351,6 +360,8 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
         d["on_date"] = d["on_date"].isoformat()
         d["ratio"] = ratio(d["cr2o3_pct"], d["feo_pct"])
         d["remaining_mt"] = round((d["qty_mt"] or 0.0) - (d["stacked_mt"] or 0.0), 3)
+        d["block_number"] = block_number(d["block_mrl"], d["block_x"],
+                                         d["block_y"], d["block_z"])
         out.append(d)
     return out
 

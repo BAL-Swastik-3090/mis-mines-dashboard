@@ -33,7 +33,7 @@
  * types both, and thirteen of its seventy-four WET AVG lines do not reproduce
  * from the rows above them.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   X, Save, Loader2, AlertTriangle, Plus, Trash2, Layers, Check, Truck,
@@ -76,6 +76,8 @@ type Sample = {
   qty_mt: number | null; moisture_pct: number | null;
   cr2o3_pct: number | null; feo_pct: number | null;
   block_mrl: string | null; block_cr2o3_pct: number | null;
+  block_x: string | null; block_y: string | null; block_z: string | null;
+  block_number: string | null;
   ratio: number | null; stacked_mt: number | null; remaining_mt: number;
   destination: Destination;
 };
@@ -97,6 +99,8 @@ type ApiLine = {
   on_date: string; shift: string;
   location_id: number | null; location: string | null;
   block_mrl: string | null; block_cr2o3_pct: number | null;
+  block_x: string | null; block_y: string | null; block_z: string | null;
+  block_number: string | null;
   cr2o3_pct: number | null; feo_pct: number | null;
   moisture_pct: number | null; qty_mt: number | null;
   ratio: number | null; amended: boolean; is_shifting: boolean;
@@ -144,6 +148,9 @@ type Draft = {
   location_id: string;
   block_mrl: string;
   block_cr2o3_pct: string;
+  block_x: string;
+  block_y: string;
+  block_z: string;
   cr2o3_pct: string;
   feo_pct: string;
   moisture_pct: string;
@@ -163,6 +170,9 @@ const fromSample = (s: Sample): Draft => ({
   location_id: String(s.location_id),
   block_mrl: s.block_mrl ?? "",
   block_cr2o3_pct: s.block_cr2o3_pct == null ? "" : String(s.block_cr2o3_pct),
+  block_x: s.block_x ?? "",
+  block_y: s.block_y ?? "",
+  block_z: s.block_z ?? "",
   cr2o3_pct: s.cr2o3_pct == null ? "" : String(s.cr2o3_pct),
   feo_pct: s.feo_pct == null ? "" : String(s.feo_pct),
   moisture_pct: s.moisture_pct == null ? "" : String(s.moisture_pct),
@@ -180,9 +190,18 @@ const fromSample = (s: Sample): Draft => ({
   amended: false,
 });
 
+/* The same assembly the ROM entry form and the server do (migration 146),
+   off THIS line's parts -- which may have been overtyped, and the number then
+   says so of its own accord. */
+const blockNumber = (r: Pick<Draft, "block_mrl" | "block_x" | "block_y" | "block_z">) => {
+  const p = [r.block_mrl, r.block_x, r.block_y, r.block_z].map((v) => v.trim());
+  return p.every(Boolean) ? p.join("-") : null;
+};
+
 const blankShifting = (on_date: string, shift: string): Draft => ({
   key: `new-${++seq}`, line_id: null, rom_id: null, on_date, shift,
   location_id: "", block_mrl: "", block_cr2o3_pct: "",
+  block_x: "", block_y: "", block_z: "",
   cr2o3_pct: "", feo_pct: "", moisture_pct: "", qty_mt: "",
   // Shifting material was never filed as a sample, so there is nothing to
   // fetch and it takes the default -- which is what it has always been.
@@ -198,6 +217,9 @@ const toDraft = (l: ApiLine): Draft => ({
   location_id: l.location_id == null ? "" : String(l.location_id),
   block_mrl: l.block_mrl ?? "",
   block_cr2o3_pct: l.block_cr2o3_pct == null ? "" : String(l.block_cr2o3_pct),
+  block_x: l.block_x ?? "",
+  block_y: l.block_y ?? "",
+  block_z: l.block_z ?? "",
   cr2o3_pct: l.cr2o3_pct == null ? "" : String(l.cr2o3_pct),
   feo_pct: l.feo_pct == null ? "" : String(l.feo_pct),
   moisture_pct: l.moisture_pct == null ? "" : String(l.moisture_pct),
@@ -545,6 +567,15 @@ export default function MinesRomStackEntryModal({
       if (hasM !== hasC)
         return `${at}: a block model needs both the mRL and the Cr₂O₃%. `
           + `Leave both empty to clear it.`;
+      const xyz = [r.block_x, r.block_y, r.block_z].map((v) => v.trim());
+      if (xyz.some(Boolean) && !xyz.every(Boolean))
+        return `${at}: a block number needs all three of x, y and z. `
+          + `Fill the rest in, or clear all three.`;
+      if (xyz.every(Boolean) && !hasM)
+        return `${at}: a block number starts with the mRL — type the bench, `
+          + `or clear x, y and z.`;
+      if (xyz.some((v) => v.length > 20))
+        return `${at}: a block number part is longer than 20 characters.`;
     }
     return null;
   }, [rows, stackNo, tailReady, createdOn, maxDay, isCob,
@@ -589,6 +620,9 @@ export default function MinesRomStackEntryModal({
           location_id: r.location_id ? Number(r.location_id) : null,
           block_mrl: r.block_mrl.trim() || null,
           block_cr2o3_pct: num(r.block_cr2o3_pct),
+          block_x: r.block_x.trim() || null,
+          block_y: r.block_y.trim() || null,
+          block_z: r.block_z.trim() || null,
           cr2o3_pct: num(r.cr2o3_pct),
           feo_pct: num(r.feo_pct),
           moisture_pct: num(r.moisture_pct),
@@ -1049,7 +1083,7 @@ export default function MinesRomStackEntryModal({
                   {/* The block pair is tinted as one group, because it is one
                       person's work and arrives after everything to its left. */}
                   <th className={`${TH} text-center bg-amber-50 border-x border-amber-200`}
-                      colSpan={2}>Block Model</th>
+                      colSpan={3}>Block Model</th>
                   <th className={`${TH} text-right w-[95px]`} rowSpan={2}>
                     Cr<sub>2</sub>O<sub>3</sub>%<Req />
                   </th>
@@ -1060,8 +1094,9 @@ export default function MinesRomStackEntryModal({
                   <th className={`${TH} w-[1%]`} rowSpan={2} />
                 </tr>
                 <tr>
-                  <th className={`${TH} text-right w-[80px] bg-amber-50 border-l border-amber-200`}>mRL</th>
-                  <th className={`${TH} text-right w-[95px] bg-amber-50 border-r border-amber-200`}>
+                  <th className={`${TH} text-center w-[80px] bg-amber-50 border-l border-amber-200`}>mRL</th>
+                  <th className={`${TH} text-center w-[165px] bg-amber-50`}>Block Number</th>
+                  <th className={`${TH} text-center w-[95px] bg-amber-50 border-r border-amber-200`}>
                     Cr<sub>2</sub>O<sub>3</sub>%
                   </th>
                 </tr>
@@ -1069,7 +1104,7 @@ export default function MinesRomStackEntryModal({
               <tbody>
                 {rows.length === 0 && (
                   <tr>
-                    <td colSpan={12}
+                    <td colSpan={13}
                         className="py-6 text-center text-[12px] text-txt-muted">
                       Nothing in this stack yet.
                     </td>
@@ -1143,6 +1178,32 @@ export default function MinesRomStackEntryModal({
                                value={r.block_mrl}
                                onChange={(e) => set(r.key, "block_mrl", e.target.value)} />
                       </td>
+                      {/* FETCHED WITH THE BENCH, AND OVERRIDABLE HERE for
+                          the same reason the bench is: the person building
+                          the stack is looking at the parcel. Changing it
+                          trips the amended flag like any other override. */}
+                      <td className="py-1.5 pr-1 bg-amber-50/40"
+                          title={blockNumber(r) ?? undefined}>
+                        <div className="flex items-center gap-[2px] font-mono text-[12px]">
+                          <span className={`max-w-[58px] truncate tabular-nums ${
+                                  r.block_mrl.trim() ? "text-txt-secondary"
+                                                     : "text-txt-light italic"}`}
+                                title={r.block_mrl.trim() || "Type the mRL first"}>
+                            {r.block_mrl.trim() || "mRL"}
+                          </span>
+                          {(["block_x", "block_y", "block_z"] as const).map((k, i) => (
+                            <Fragment key={k}>
+                              <span className="text-txt-light">-</span>
+                              <input className={`${BOX} px-1 text-center`}
+                                     disabled={!mayEdit}
+                                     aria-label={`Block number ${"xyz"[i]}`}
+                                     placeholder={"xyz"[i]}
+                                     value={r[k]}
+                                     onChange={(e) => set(r.key, k, e.target.value)} />
+                            </Fragment>
+                          ))}
+                        </div>
+                      </td>
                       <td className="py-1.5 pr-1 bg-amber-50/40 border-r border-amber-200">
                         <input className={BOX} disabled={!mayEdit}
                                aria-label="Block Cr2O3 percent"
@@ -1199,6 +1260,8 @@ export default function MinesRomStackEntryModal({
                   <tr className="border-t-2 border-border bg-bg-section">
                     <td className={`${TH} text-left`} colSpan={4}>Wet &amp; Avg.</td>
                     <td className="py-1.5 pr-1 text-right bg-amber-50/60 border-l border-amber-200">—</td>
+                    {/* A block number is a name, and names do not add up. */}
+                    <td className="py-1.5 pr-1 bg-amber-50/60">—</td>
                     <td className="py-1.5 pr-1 text-right bg-amber-50/60 border-r border-amber-200">
                       <Fig v={totals.block} strong />
                     </td>

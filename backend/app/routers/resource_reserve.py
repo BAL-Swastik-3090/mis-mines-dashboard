@@ -71,12 +71,16 @@ def _actor(request: Request) -> str:
 def get_position(
     request: Request,
     as_on: date | None = Query(None, description="Defaults to today"),
+    from_date: date | None = Query(
+        None, description="Start of the screen's date filter. Decides which "
+                          "month the opening row is stated at; defaults to "
+                          "as_on's own month."),
     db: Session = Depends(get_db),
     pg: Session = Depends(get_minehub_db),
 ) -> dict:
     perm.require_any(request, (VIEW, EDIT, DASHBOARD),
                      "read the declared resource reserve")
-    return rr.position(db, pg, as_on)
+    return rr.position(db, pg, as_on, from_date)
 
 
 @router.get("/declaration", summary="One survey exactly as it was typed")

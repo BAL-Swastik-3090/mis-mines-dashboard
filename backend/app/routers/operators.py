@@ -409,44 +409,6 @@ def summary(standing: str = Query("ON_ROLL"),
     return out
 
 
-@router.get("/unregistered")
-def unregistered(db: Session = Depends(get_minehub_db),
-                 corp: Session = Depends(get_db)) -> list[dict]:
-    """People the mine's own records name, who have no profile here yet.
-
-    The driver master and the handover sheets are two lists of the same
-    workforce that do not know about each other. Rather than importing either
-    one blind — 133 rows whose licence fields have never been filled and whose
-    Equipment_Type column holds machine names — they become a queue that is
-    worked through one person at a time, each arriving correct.
-    """
-    try:
-        drivers = corp.execute(text("""
-            SELECT d.Driver_Name AS name, d.Emp_Code AS code, d.Equipment_Type AS machine,
-                   d.Driver_Status AS grade, MAX(d.Entry_Date) AS last_seen, 'DRIVER_MASTER' AS source
-            FROM mines_driver_master d
-            GROUP BY d.Driver_Name, d.Emp_Code, d.Equipment_Type, d.Driver_Status
-            ORDER BY d.Driver_Name
-        """)).mappings().all()
-    except Exception:                       # noqa: BLE001 — the screen still works
-        drivers = []
-
-    known = {r[0] for r in db.execute(text(
-        "SELECT external_code FROM party_identity WHERE external_code IS NOT NULL"))}
-    known_names = {(r[0] or "").strip().upper() for r in db.execute(text(
-        "SELECT p.display_name FROM operator o JOIN party p ON p.party_id = o.party_id"))}
-
-    out = []
-    for d in drivers:
-        code = (d["code"] or "").strip()
-        name = (d["name"] or "").strip()
-        if (code and code in known) or name.upper() in known_names:
-            continue
-        out.append({"name": name, "code": code or None, "machine": d["machine"],
-                    "grade": d["grade"], "last_seen": d["last_seen"], "source": d["source"]})
-    return out
-
-
 @router.get("/alerts")
 def alerts(db: Session = Depends(get_minehub_db)) -> list[dict]:
     """What is expiring or has expired, soonest first."""
@@ -504,8 +466,7 @@ def capability_matrix(plant_id: int | None = Query(None),
 
 # ── one profile ──────────────────────────────────────────────────────────────
 @router.get("/{operator_id}")
-def get_operator(operator_id: int, db: Session = Depends(get_minehub_db),
-                 corp: Session = Depends(get_db)) -> dict:
+def get_operator(operator_id: int, db: Session = Depends(get_minehub_db)) -> dict:
     """The whole 360 in one call — the screen shows it as tabs, not as requests."""
     row = db.execute(text("""
         SELECT o.*, p.display_name, p.legal_name, p.gender, p.date_of_birth, p.blood_group,
@@ -555,7 +516,7 @@ def get_operator(operator_id: int, db: Session = Depends(get_minehub_db),
 
     # What SAP knows, if any identity points there — read, never copied.
     sap = next((i["external_code"] for i in out["identities"] if i["system"] == "SAP"), None)
-    out["sap_name"] = people.names_for(corp, [sap]).get(sap) if sap else None
+    out["sap_name"] = people.names_for(db, [sap]).get(sap) if sap else None
     return out
 
 
@@ -772,14 +733,13 @@ def send_back_operator(operator_id: int, request: Request, body: dict = Body(def
 
 
 @router.get("/{operator_id}/revisions")
-def operator_revisions(operator_id: int, db: Session = Depends(get_minehub_db),
-                       corp: Session = Depends(get_db)) -> list[dict]:
+def operator_revisions(operator_id: int, db: Session = Depends(get_minehub_db)) -> list[dict]:
     rows = db.execute(text(
         "SELECT revision_id, version, action, changes, remarks, changed_by, changed_at "
         "FROM operator_revision WHERE operator_id = :id "
         "ORDER BY changed_at DESC, revision_id DESC"
     ), {"id": operator_id}).mappings().all()
-    names = people.names_for(corp, [r["changed_by"] for r in rows])
+    names = people.names_for(db, [r["changed_by"] for r in rows])
     return [{**dict(r), "changed_by_name": names.get(r["changed_by"])} for r in rows]
 
 
@@ -991,8 +951,7 @@ def set_competency(operator_id: int, request: Request, body: dict = Body(...),
 
 
 @router.get("/{operator_id}/assessments")
-def assessment_history(operator_id: int, db: Session = Depends(get_minehub_db),
-                       corp: Session = Depends(get_db)) -> list[dict]:
+def assessment_history(operator_id: int, db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Every assessment ever recorded for this person, as sittings.
 
     Grouped by reference rather than returned as loose scores: what happened was
@@ -1011,7 +970,7 @@ def assessment_history(operator_id: int, db: Session = Depends(get_minehub_db),
         ORDER BY r.issued_on DESC NULLS LAST, r.operator_record_id DESC
     """), {"id": operator_id}).mappings().all()
 
-    names = people.names_for(corp, [r["assessor"] for r in rows])
+    names = people.names_for(db, [r["assessor"] for r in rows])
 
     sittings: dict[str, dict] = {}
     for r in rows:
@@ -1370,8 +1329,7 @@ def skill_coverage(db: Session = Depends(get_minehub_db)) -> list[dict]:
 
 # -- the assessment cycle ----------------------------------------------------
 @router.get("/meta/due")
-def assessments_due(db: Session = Depends(get_minehub_db),
-                    corp: Session = Depends(get_db)) -> list[dict]:
+def assessments_due(db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Who needs reassessing, soonest first — overdue at the top.
 
     The register answers "who is on the books"; this answers "what has to happen
@@ -1396,7 +1354,7 @@ def assessments_due(db: Session = Depends(get_minehub_db),
         ORDER BY c.next_assessment_due
     """), {"window": window}).mappings().all()
 
-    names = people.names_for(corp, [r["last_assessed_by"] for r in rows])
+    names = people.names_for(db, [r["last_assessed_by"] for r in rows])
     return [{**dict(r), "last_assessed_by_name": names.get(r["last_assessed_by"])} for r in rows]
 
 

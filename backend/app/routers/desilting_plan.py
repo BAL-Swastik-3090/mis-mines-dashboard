@@ -98,6 +98,19 @@ def get_month(request: Request,
     }
 
 
+@router.get("/months", summary="Every month that has a stored plan")
+def months(request: Request,
+           db: Session = Depends(get_minehub_db)) -> dict:
+    """What is on record, so the screen can offer it instead of guessing.
+
+    VIEW, not EDIT. This is the read side -- day counts and totals for months
+    already stored -- and somebody who may look at the plan may look at which
+    months exist. The upload paths below stay on EDIT.
+    """
+    perm.require_any(request, (VIEW, EDIT), "read the de-silting plan")
+    return {"months": svc.months_on_record(db)}
+
+
 @router.post("/preview", summary="Read a workbook and say what it would change")
 async def preview(request: Request,
                   year: int = Query(..., ge=2020, le=2100),

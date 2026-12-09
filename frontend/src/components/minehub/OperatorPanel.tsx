@@ -8,8 +8,11 @@
  * to get through. It was removed on request: fourteen rows of somebody else's
  * list sitting under the register read as part of it.
  *
- * /api/operators/unregistered still answers, so the comparison between the
- * driver master and the register is not lost, only unshown.
+ * /api/operators/unregistered answered it for a while after the UI went, and
+ * was deleted on 7 December 2026 along with the only MySQL read left in the
+ * operators router. The comparison is gone, not hidden: balcorpdb is being
+ * retired and mines_driver_master goes with it, so an endpoint nothing called
+ * was not worth porting. Bring the queue back and it reads minehub.
  */
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";

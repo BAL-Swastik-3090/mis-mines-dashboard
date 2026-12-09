@@ -1,3 +1,29 @@
+"""EV fleet readings, from minehub on Postgres.
+
+MOVED OFF balcorpdb ON 7 DECEMBER 2026, from mines_ev_equipment_master and
+mines_ev_equipment_tracking to minehub.ev_vehicle_master and
+minehub.ev_vehicle_tracking. routers/ev_tracking.py carries the full account
+of why, and what was measured before the switch.
+
+THE SESSION HANDED IN IS NOW A minehub SESSION. It used to be the MySQL one,
+with a second Postgres session passed alongside purely to read the nicknames.
+Both parameters remain so the call sites did not all have to change, but the
+caller now passes the same session twice.
+
+ONE COLUMN IS SPELLED DIFFERENTLY AND ONE IS NOT. The key is ev_vehicle_id on
+Postgres where MySQL called it ev_equipment_id, so every query below uses the
+new spelling -- but the JSON key this module emits stays `ev_equipment_id`,
+because the frontend reads that and renaming it would be a second change
+riding on a move that is meant to alter nothing a reader can see.
+
+minehub also carries three columns MySQL never had -- product_group,
+avg_energy_recycle_kwh_per_h and is_suspect. None is read here. is_suspect in
+particular is NOT applied as a filter: this page has always done its own
+anomaly cleaning below (the >2000 kWh / >100 kWh-per-hour rule), and honouring
+both would silently drop rows the old page counted, which is exactly the kind
+of quiet change this move was supposed to avoid. Whether the two rules should
+be reconciled is a separate question for whoever owns the figures.
+"""
 import time
 
 from sqlalchemy import text
@@ -38,11 +64,17 @@ _NAME_TTL = 300.0
 def _names_by_serial(pg) -> dict:
     """serial -> what the mine calls it, from the equipment master.
 
-    This module reads MySQL and the asset registry lives in PostgreSQL, so the
-    name cannot come from a join. It is one small query, keyed on the serial
-    the registry holds in chassis_no — the same exact match the new EV module
-    uses, and deliberately not a match on model, because two of these machines
-    are 922 FE and differ by one letter in the middle of the serial.
+    Keyed on the serial the registry holds in chassis_no — the same exact
+    match the new EV module uses, and deliberately not a match on model,
+    because two of these machines are 922 FE and differ by one letter in the
+    middle of the serial.
+
+    STILL A SEPARATE QUERY, THOUGH IT NO LONGER HAS TO BE. When the readings
+    were on MySQL this could not be a join; now that both sides are minehub it
+    could. It is left as its own lookup because it is cached for five minutes
+    across every caller on the page, and folding it into the three queries
+    below would re-read four nicknames on each of them. The cache is the
+    reason, not the schema.
 
     A failure here costs the nickname and nothing else: the caller falls back
     to the serial, which is what it showed before.
@@ -102,16 +134,16 @@ def get_ev_overview(db: Session, from_date: date, to_date: date, pg=None) -> dic
     is only how the rows got here.
     """
     rows = db.execute(text("""
-        SELECT m.ev_equipment_id, m.serial_no, m.equipment_type, m.make, m.model,
+        SELECT m.ev_vehicle_id, m.serial_no, m.equipment_type, m.make, m.model,
                m.rated_battery_kwh, m.status, m.remarks,
                t.operating_hours, t.idling_hours, t.work_hours,
                t.total_energy_kwh, t.avg_energy_kwh_per_h, t.report_date
-          FROM mines_ev_equipment_master m
-          LEFT JOIN mines_ev_equipment_tracking t
-                 ON t.ev_equipment_id = m.ev_equipment_id
+          FROM minehub.ev_vehicle_master m
+          LEFT JOIN minehub.ev_vehicle_tracking t
+                 ON t.ev_vehicle_id = m.ev_vehicle_id
                 AND t.report_date BETWEEN :from_date AND :to_date
          WHERE m.status = 'A'
-         ORDER BY m.ev_equipment_id, t.report_date ASC
+         ORDER BY m.ev_vehicle_id, t.report_date ASC
     """), {"from_date": from_date, "to_date": to_date}).fetchall()
 
     # LEFT JOIN, so a machine with no readings in the range still arrives —
@@ -239,16 +271,16 @@ def get_ev_history_all(db: Session, from_date: date, to_date: date, pg=None) -> 
     # Both tables in one round trip. Two statements meant two crossings of the
     # VPN at ~223 ms each before a single row was read; the join costs one.
     joined = db.execute(text("""
-        SELECT m.ev_equipment_id, m.serial_no, m.equipment_type, m.make, m.model,
+        SELECT m.ev_vehicle_id, m.serial_no, m.equipment_type, m.make, m.model,
                m.rated_battery_kwh,
                t.report_date, t.operating_hours, t.idling_hours,
                t.work_hours, t.total_energy_kwh, t.avg_energy_kwh_per_h
-          FROM mines_ev_equipment_master m
-          LEFT JOIN mines_ev_equipment_tracking t
-                 ON t.ev_equipment_id = m.ev_equipment_id
+          FROM minehub.ev_vehicle_master m
+          LEFT JOIN minehub.ev_vehicle_tracking t
+                 ON t.ev_vehicle_id = m.ev_vehicle_id
                 AND t.report_date BETWEEN :start_date AND :end_date
          WHERE m.status = 'A'
-         ORDER BY m.ev_equipment_id, t.report_date ASC
+         ORDER BY m.ev_vehicle_id, t.report_date ASC
     """), {"start_date": from_date, "end_date": to_date}).fetchall()
 
     masters, rows, seen = [], [], set()
@@ -295,9 +327,9 @@ def get_ev_history_all(db: Session, from_date: date, to_date: date, pg=None) -> 
 def get_ev_vehicle_history(db: Session, ev_equipment_id: int, from_date: date, to_date: date) -> dict | None:
     # 1. Fetch master info
     master_query = """
-        SELECT ev_equipment_id, serial_no, equipment_type, make, model, rated_battery_kwh
-        FROM mines_ev_equipment_master
-        WHERE ev_equipment_id = :ev_id AND status = 'A'
+        SELECT ev_vehicle_id, serial_no, equipment_type, make, model, rated_battery_kwh
+        FROM minehub.ev_vehicle_master
+        WHERE ev_vehicle_id = :ev_id AND status = 'A'
     """
     master_row = db.execute(text(master_query), {"ev_id": ev_equipment_id}).fetchone()
     if not master_row:
@@ -309,8 +341,8 @@ def get_ev_vehicle_history(db: Session, ev_equipment_id: int, from_date: date, t
     # 2. Fetch tracking data for the range
     history_query = """
         SELECT report_date, operating_hours, idling_hours, work_hours, total_energy_kwh, avg_energy_kwh_per_h
-        FROM mines_ev_equipment_tracking
-        WHERE ev_equipment_id = :ev_id AND report_date BETWEEN :start_date AND :end_date
+        FROM minehub.ev_vehicle_tracking
+        WHERE ev_vehicle_id = :ev_id AND report_date BETWEEN :start_date AND :end_date
         ORDER BY report_date ASC
     """
     rows = db.execute(text(history_query), {

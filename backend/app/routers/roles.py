@@ -29,10 +29,10 @@ def list_roles(db: Session = Depends(get_db)) -> list[dict]:
     with _auth_db() as s_:
         rows = s_.execute(text(
             f"""SELECT r.emp_id, r.role, r.updated_by, r.updated_at,
-                       e.EMPNAME AS name, e.EMPDEPT AS department,
-                       e.EMPDESG AS designation
+                       e.empname AS name, e.department AS department,
+                       e.designation AS designation
                 FROM {ROLE_TBL} r
-                LEFT JOIN {EMP_TBL} e ON e.EMPID = r.emp_id
+                LEFT JOIN {EMP_TBL} e ON e.empid = r.emp_id
                 ORDER BY array_position(
                              ARRAY['superadmin','admin','manager','viewer'],
                              r.role),
@@ -56,12 +56,12 @@ def search_employees(q: str = Query("", min_length=0), db: Session = Depends(get
     # anything typed in the wrong case -- the picker would just look empty.
     with _auth_db() as s_:
         rows = s_.execute(text(
-            f"""SELECT EMPID AS emp_id, EMPNAME AS name, EMPDEPT AS department,
-                       EMPDESG AS designation, STATUS AS status
+            f"""SELECT empid AS emp_id, empname AS name, department AS department,
+                       designation AS designation, status AS status
                 FROM {EMP_TBL}
-                WHERE (EMPID ILIKE :like OR EMPNAME ILIKE :like)
-                  AND (STATUS IS NULL OR STATUS <> 'Withdrawn')
-                ORDER BY EMPNAME LIMIT 25"""),
+                WHERE (empid ILIKE :like OR empname ILIKE :like)
+                  AND (status IS NULL OR status <> 'Withdrawn')
+                ORDER BY empname LIMIT 25"""),
             {"like": f"%{term}%"}).mappings().all()
     return [dict(r) for r in rows]
 

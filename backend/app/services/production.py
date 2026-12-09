@@ -340,9 +340,11 @@ def get_rehandling_mtd(db: Session, from_date: date, to_date: date) -> float:
 
 
 # ── 8. De-silting actuals ─────────────────────────────────────
-# Source: mines_day_wise_excavation WHERE Variant='4' (SILT)
-# Note: Qty stored as VARCHAR — must CAST. No plan table exists.
+# Source: minehub.day_wise_excavation WHERE Variant='4' (SILT), which is the
+# IMOS feed, plus minehub.prev_day_actual for the days IMOS has not filed.
+# Note: Qty is stored as VARCHAR in the feed — SUM casts it.
 def get_desilt_actual(db: Session, from_date: date, to_date: date) -> float | None:
+    """The IMOS feed alone. Kept for callers that want the fed figure only."""
     sql = text("""
         SELECT ROUND(SUM(Qty), 2) AS silt_qty
         FROM minehub.day_wise_excavation
@@ -352,3 +354,57 @@ def get_desilt_actual(db: Session, from_date: date, to_date: date) -> float | No
     row = plan_one(sql, {"from_date": from_date, "to_date": to_date})
     val = float(row.silt_qty) if row and row.silt_qty is not None else None
     return val if val and val > 0 else None
+
+
+def get_desilt_filled(from_date: date, to_date: date) -> dict:
+    """De-silting for the day and the month, IMOS topped up by the mine's entry.
+
+    WHY THIS EXISTS. The IMOS de-silting feed stops without warning -- its last
+    Variant='4' row is 4 November 2026 -- while the mine goes on typing the
+    day's figure into the MIS variance form, which lands in
+    minehub.prev_day_actual under material 'SILT'. Reading only the feed left
+    the MIS card showing a dash for all of December against a plan of 2,581
+    CuM, while the Executive Summary, which already topped the feed up this
+    way, showed the month's real 1,192 CuM. Two screens, one month, two
+    answers, and neither said which it was reading.
+
+    ONLY WHERE IMOS IS SILENT, exactly as executive_summary._estimates does for
+    SAP: a day the feed has answered for is never second-guessed by a typed
+    figure. The estimate stands in; it does not compete and it is never blended
+    into a day the feed already holds.
+
+    Returns {"td", "mtd", "entry_days", "source"} -- `source` being IMOS, Entry
+    or IMOS+Entry, so the card can say where its number came from instead of
+    claiming IMOS for a figure a person typed. None, not 0.0, when neither
+    source has anything: a dash means "nobody has said", and 0 would mean "no
+    de-silting was done", which is a different statement.
+    """
+    feed = {r.d: float(r.q) for r in plan_rows(text("""
+        SELECT Prod_date AS d, ROUND(SUM(Qty), 2) AS q
+          FROM minehub.day_wise_excavation
+         WHERE Variant = '4' AND Prod_date BETWEEN :f AND :t
+         GROUP BY Prod_date
+    """), {"f": from_date, "t": to_date}) if r.q is not None}
+
+    typed = {r.d: float(r.q or 0) for r in plan_rows(text("""
+        SELECT data_date AS d, est_actual AS q
+          FROM minehub.prev_day_actual
+         WHERE material = 'SILT' AND data_date BETWEEN :f AND :t
+    """), {"f": from_date, "t": to_date})}
+
+    # The feed wins every day it has filed; the form fills only the gaps.
+    merged = dict(typed)
+    merged.update(feed)
+    entry_days = len([d for d in typed if d not in feed])
+
+    mtd = round(sum(merged.values()), 2) if merged else None
+    td = merged.get(to_date)
+    from_feed = any(d in feed for d in merged)
+    from_typed = entry_days > 0
+    source = ("IMOS+Entry" if from_feed and from_typed
+              else "IMOS" if from_feed
+              else "Entry" if from_typed else "IMOS")
+    return {"td": td if td else None,
+            "mtd": mtd if mtd else None,
+            "entry_days": entry_days,
+            "source": source}
