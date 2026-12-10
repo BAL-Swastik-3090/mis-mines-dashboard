@@ -31,7 +31,7 @@ jest.mock('@/core/sync/enrolment', () => ({
 jest.mock('@/core/location/tracker', () => ({ applyTrackingSettings: async () => undefined }));
 jest.mock('expo-router', () => ({ useRouter: () => ({ replace: jest.fn() }) }));
 
-import Join from './enrol';
+import Join from '../../app/enrol';
 
 beforeEach(() => {
   mockRequestAccess.mockClear(); mockCheckAccess.mockClear();
