@@ -86,11 +86,26 @@ try:
         check("the bundle's operators are scoped",
               all(o["plant_id"] in (plants[0], None) for o in b["operators"]), True)
         check("and the bundle says so", b["operator_scope"], "plant")
+        b = sync_bundle(db, plant_id=plants[0], for_device=True)
+        check("a tablet with that site gets the same list",
+              sorted(o["operator_id"] for o in b["operators"]),
+              sorted(o["operator_id"] for o in scoped))
 
-    print("\na device with no site is reported, not silently given everything")
+    # Changed on 10 Dec 2026 (pre-VAPT review, item 9). A tablet with no site
+    # used to be handed every site's register, declared as UNSCOPED, on the
+    # reasoning that a tablet unable to name anybody was the worse failure.
+    # For a tablet approved without a site by mistake, or one carried out of
+    # the mine, the whole register on a device is the worse failure.
+    print("\na TABLET with no site is sent nobody, and the bundle says why")
+    b = sync_bundle(db, plant_id=None, for_device=True)
+    check("no operators at all", b["operators"], [])
+    check("the reason is declared", b["operator_scope"], "NO_SITE")
+    check("the machines and checklists still come", len(b["assets"]) > 0, True)
+
+    print("\nthe dashboard, a signed-in person, may still ask for every site")
     b = sync_bundle(db, plant_id=None)
     check("the breadth is declared", b["operator_scope"], "UNSCOPED")
-    check("and it is still usable rather than empty", len(b["operators"]) > 0, True)
+    check("and it is the full list", len(b["operators"]), len(everyone))
 finally:
     db.close()
 
