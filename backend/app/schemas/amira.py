@@ -35,6 +35,12 @@ class AmiraStage(BaseModel):
     # a figure spans skipped stages, which is the one thing that makes a
     # skipped-stage loss readable.
     loss_against:      Optional[str] = None
+    # WHY an unavailable column is empty, in the period's own counted figures.
+    # KEEP DECLARED -- response_model drops any field the schema does not name,
+    # so without this line the reason reaches the browser as undefined and the
+    # screen goes back to saying only "not yet sourced", which is what sent
+    # somebody hunting through the entry screen on 10 Dec 2026.
+    pending_reason:    Optional[str] = None
 
 
 class AmiraTotal(BaseModel):

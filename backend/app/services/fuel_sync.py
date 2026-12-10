@@ -35,6 +35,8 @@ from datetime import date, timedelta
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
+from app.services.sap_source import sap_rows_mapped
+
 logger = logging.getLogger(__name__)
 
 # The plants the mine's management looks at, and SAP's own group for fuels.
@@ -83,10 +85,17 @@ def _mark(pg: Session, table: str, watermark, rows: int, error: str | None) -> N
 
 def _sync_stock(db: Session, pg: Session, full: bool) -> int:
     since = _since(pg, full)
-    rows = db.execute(text("""
+    # CAST(.. AS CHAR) AND TRIM() ON A NUMBER ARE MySQL-ONLY, and both tell
+    # the same story once this read moves to the feed. `plant` and `material`
+    # are BIGINT in both databases: MySQL coerces a number to a string on
+    # demand, Postgres does not. CAST(plant AS CHAR) is a string in MySQL and
+    # char(1) in Postgres -- it returns '1' for plant 1100, silently -- and
+    # TRIM(LEADING '0' FROM material) raises there outright (ltrim(bigint)).
+    # concat(x, '') is the one spelling both read as "this number as text".
+    rows = sap_rows_mapped(db, text("""
         SELECT report_date,
-               CAST(plant AS CHAR) AS plant,
-               TRIM(LEADING '0' FROM material) AS material,
+               concat(plant, '') AS plant,
+               TRIM(LEADING '0' FROM concat(material, '')) AS material,
                MAX(matdesc)       AS description,
                SUM(openstock)     AS opening,
                SUM(totreceiptqty) AS received,
@@ -102,7 +111,7 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
          GROUP BY report_date, CAST(plant AS CHAR), TRIM(LEADING '0' FROM material)
     """).bindparams(bindparam("plants", expanding=True)),
         {"grp": FUEL_GROUP, "plants": [int(p) for p in PLANTS],
-         "since": since}).mappings().all()
+         "since": since})
 
     for r in rows:
         pg.execute(text("""
@@ -142,21 +151,26 @@ def _sync_orders(db: Session, pg: Session) -> int:
     if not mats:
         return 0
 
-    rows = db.execute(text("""
+    # PLANT and MATERIAL_NO are TEXT in both databases here, so the casts the
+    # MySQL version carried were never doing anything but harm on the feed:
+    # CAST(PLANT AS CHAR) truncates to one character in Postgres, and UNSIGNED
+    # has no Postgres equivalent at all. Compared as the strings they are, and
+    # PLANTS is already a tuple of strings.
+    rows = sap_rows_mapped(db, text("""
         SELECT PO_NO AS po, ITEM_NO AS item,
-               CAST(PLANT AS CHAR) AS plant,
+               PLANT AS plant,
                TRIM(LEADING '0' FROM MATERIAL_NO) AS material,
                VENDOR_NAME AS vendor, QUANTITY AS ordered,
                CAST(STILL_DEL_QTY AS DECIMAL(18,3)) AS pending,
                GR_QTY AS received, UNIT AS unit,
                ITEM_DEL_DATE AS due, GOODS_RECEIPT_DATE AS gr
           FROM scm_purchase_order
-         WHERE CAST(PLANT AS UNSIGNED) IN :plants
+         WHERE PLANT IN :plants
            AND TRIM(LEADING '0' FROM MATERIAL_NO) IN :mats
            AND COALESCE(DELETE_INDICATOR, '') = ''
     """).bindparams(bindparam("plants", expanding=True),
                     bindparam("mats", expanding=True)),
-        {"plants": [int(p) for p in PLANTS], "mats": mats}).mappings().all()
+        {"plants": list(PLANTS), "mats": mats})
 
     def _d(v) -> date | None:
         s = str(v or "").replace("-", "").strip()

@@ -1132,6 +1132,11 @@ export interface AmiraStage {
    *  figure whenever that is not the adjacent column, because a loss spanning
    *  skipped stages contains whatever happened in them. */
   loss_against:      string | null;
+  /** Why this column is empty, when available is false and the source could
+   *  say — e.g. "block grade filled on 2 of 15 ROM samples". Printed under
+   *  the "not yet sourced" line so a blank column cannot be mistaken for a
+   *  broken entry screen. */
+  pending_reason?:   string | null;
 }
 
 /** The workbook's Total column: the two loss rows only, signed. The other rows

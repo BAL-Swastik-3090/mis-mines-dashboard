@@ -219,6 +219,18 @@ function ChainCard({
                     <div className="text-[8px] font-normal normal-case tracking-normal
                                     text-txt-light/50 mt-0.5">
                       not yet sourced
+                      {/* AND WHY, when the source could say. A column the mine
+                          has been filling in reads as a broken entry screen
+                          without it -- which is exactly how 10 Dec 2026 was
+                          spent. The sentence is counted on the server from the
+                          same rows the column is decided on; nothing about it
+                          is written in here. */}
+                      {s.pending_reason && (
+                        <div className="mt-1 max-w-[190px] ml-auto text-right leading-snug
+                                        text-txt-light/70 whitespace-normal">
+                          {s.pending_reason}
+                        </div>
+                      )}
                     </div>
                   )}
                   {/* Block Model and ROM are ONE measurement feeding both

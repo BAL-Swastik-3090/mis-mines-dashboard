@@ -36,7 +36,7 @@ from openai import AsyncOpenAI
 from ..config import get_settings
 from ..schemas.insights import RealityCheckRow, RealityCheckResponse, InsightsResponse
 from app.services.despatch import MINES_HAULIER_PARAMS
-from app.services.sap_source import DESPATCHED, one_row_per_truck, sap_one
+from app.services.sap_source import DESPATCHED, one_row_per_truck, sap_one, sap_rows
 
 # one_row_per_truck() was imported here and the predicate spelled {_ONE_TRUCK}
 # in the two despatch queries below -- but the name was never bound, so both
@@ -100,83 +100,62 @@ def _latest_plan_month(db: Session) -> tuple[date, date]:
     return first, last
 
 
-# OB volume is entered in the Remarks column, by the mine's convention — this
-# is deliberate, not a data-entry error. Tonnage is a tonnes column and OB is
-# measured in cubic metres, so every OB row in mines_monthly_excavation_plan
-# carries Tonnage = 0 (all 30 rows across all nine months) and the CuM figure
-# goes into Remarks, in whatever format the entry clerk used that month:
-#
-#     '38097 CUM'  '23134 cum'  '4238cum'  '21,638'  '36712'  '14248 Cubic Meter'
-#
-# OB is therefore parsed out of Remarks. This regex takes the leading number,
-# tolerating thousands separators and any trailing unit text; it handles all 30
-# rows present. Because the field is free text, a row whose Remarks does not
-# start with a number is counted as unparsed and reported rather than silently
-# treated as zero — that is the one failure mode this convention exposes.
-_OB_REMARK_NUM = re.compile(r"^\s*([\d,]+(?:\.\d+)?)")
-
-
-def _parse_ob_remark(remark: str | None) -> float | None:
-    if not remark:
-        return None
-    m = _OB_REMARK_NUM.match(remark)
-    if not m:
-        return None
-    try:
-        return float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-
-
 def _ore_ob_full_month_plan(db: Session, first: date, last: date) -> dict:
-    """Full-month ore and OB plan from mines_monthly_excavation_plan.
+    """Full-month ore and OB plan, summed from the DAILY plan.
 
-    This is the mine's monthly target, entered once per month, and is the right
-    denominator for a month-end feasibility view. The daily table
-    (mines_daily_excavation_plan) is populated day by day as the month runs, so
-    summing it mid-month yields an elapsed-days figure, not a full-month plan —
-    for 1-18 Aug it held only 17 of 31 days and understated the month by ~82%.
-    The daily table remains the correct source anywhere the question is
-    "plan for these specific dates" (day-wise charts, LCM); it is only wrong as
-    a month-end target.
+    WAS mines_monthly_excavation_plan, ON balcorpdb. That table was the mine's
+    monthly target typed once per month, and it was used because the daily
+    table filled in day by day as the month ran -- summing it on 18 August
+    returned 17 of 31 days and understated the month by about 82%.
 
-    Falls back to the daily table if the month has no monthly-plan row yet, and
-    reports which source was used so the caller can label it.
+    THAT IS NO LONGER HOW THE DAILY PLAN ARRIVES. The mine now uploads the
+    whole month at once through the Excavation Plan screen, so every month
+    from April 2026 lands complete on day one: December 2026 held all 31 days
+    on the 10th. Summing the daily plan over the month IS the monthly plan,
+    and it is the figure the rest of the platform already plans against.
+
+    THE TWO AGREED ANYWAY, where both existed -- ore within 1% from April 2026
+    and exact from July, OB exact for October and November. December 2026 has
+    no monthly row at all, so this panel was already falling back to the daily
+    table before this change.
+
+    WHAT IS GAINED, besides losing a MySQL table: the monthly table held OB in
+    a free-text Remarks column, because Tonnage is a tonnes column and OB is
+    cubic metres. Every OB figure on this panel was a regex over strings a
+    clerk had typed -- '38097 CUM', '4238cum', '21,638' -- and a row that did
+    not start with a number was silently uncounted. OB_QTY_Cum is a number.
+
+    `source` still says which it is, and `partial` is now the honest version of
+    the old fallback flag: not "no monthly row was filed" but "the daily plan
+    does not cover every day of this month", which is the only way this figure
+    can still understate the target.
     """
-    month = first.strftime("%Y-%m")
+    row = plan_one(text("""
+        SELECT COALESCE(SUM(ORE_QTY), 0)      AS ore_plan,
+               COALESCE(SUM(OB_QTY_Cum), 0)   AS ob_plan,
+               COUNT(DISTINCT Prod_date)      AS days_covered
+          FROM minehub.excavation_plan
+         WHERE Prod_date BETWEEN :f AND :t
+    """), {"f": first, "t": last})
 
-    # STILL ON balcorpdb. mines_monthly_excavation_plan did not move with the
-    # daily plan in migration 128 and must keep the MySQL session.
-    ore_row = db.execute(text("""
-        SELECT COALESCE(SUM(Tonnage), 0) AS ore_plan
-        FROM   mines_monthly_excavation_plan
-        WHERE  Prod_Month = :m AND Mode = 'ORE'
-    """), {"m": month}).fetchone()
+    # plan_one returns None when minehub cannot be reached -- the same blank
+    # this panel has always shown for a month with no plan.
+    if row is None:
+        return {"ore": 0.0, "ob": 0.0, "source": "unavailable",
+                "ob_unparsed": 0, "days_covered": 0, "days_in_month": 0}
 
-    ob_rows = db.execute(text("""
-        SELECT Remarks AS rmk
-        FROM   mines_monthly_excavation_plan
-        WHERE  Prod_Month = :m AND Mode = 'OB'
-    """), {"m": month}).fetchall()
-
-    ore = _f(ore_row.ore_plan) if ore_row else 0.0
-    parsed = [_parse_ob_remark(r.rmk) for r in ob_rows]
-    ob = sum(v for v in parsed if v is not None)
-    ob_unparsed = sum(1 for v in parsed if v is None)
-
-    if ore <= 0 and ob <= 0:
-        # No monthly plan filed for this month — fall back so the panel still
-        # shows something, but say so rather than implying a full-month figure.
-        row = plan_one(text("""
-            SELECT COALESCE(SUM(ORE_QTY), 0)                                     AS ore_plan,
-                   COALESCE(SUM(OB_QTY_Cum), 0) AS ob_plan
-            FROM   minehub.excavation_plan
-            WHERE  Prod_date BETWEEN :f AND :t
-        """), {"f": first, "t": last})
-        return {"ore": _f(row.ore_plan), "ob": _f(row.ob_plan),
-                "source": "daily_elapsed", "ob_unparsed": 0}
-
-    return {"ore": ore, "ob": ob, "source": "monthly", "ob_unparsed": ob_unparsed}
+    days_in_month = (last - first).days + 1
+    covered = int(row.days_covered or 0)
+    return {
+        "ore": _f(row.ore_plan),
+        "ob": _f(row.ob_plan),
+        "source": "daily_plan" if covered >= days_in_month else "daily_partial",
+        # Kept at 0 so the shape does not change for callers. Nothing is parsed
+        # out of free text any more, so nothing can fail to parse.
+        "ob_unparsed": 0,
+        "days_covered": covered,
+        "days_in_month": days_in_month,
+    }
 
 
 def _cob_full_month_plan(db: Session, first: date, last: date) -> float:
@@ -218,7 +197,7 @@ def _production_mtd(db: Session, from_date: date, to_date: date) -> dict:
     current to today -- there is no gap for an estimate to fill. Only
     pp_production lags.
     """
-    row = db.execute(text(f"""
+    row = sap_one(db, text(f"""
         SELECT
             -- Match on MATERIAL_NO, not MATERIAL_DESC. The description list
             -- carried '40-52%        CHROME ORE' with eight spaces while the
@@ -236,7 +215,7 @@ def _production_mtd(db: Session, from_date: date, to_date: date) -> dict:
                                            THEN ({PRODUCTION_QTY}) ELSE 0 END) AS cob
         FROM pp_production
         WHERE POSTING_DATE BETWEEN :f AND :t
-    """), {"f": from_date, "t": to_date}).fetchone()
+    """), {"f": from_date, "t": to_date})
     # ── WHICH DAYS THE MINE HAS BEEN POSTED FOR ─────────────────────
     # ONE SET FOR THE WHOLE MINE, not one per material. This is the rule the
     # Executive Summary settled on, and reading it the same way here is the
@@ -258,7 +237,7 @@ def _production_mtd(db: Session, from_date: date, to_date: date) -> dict:
     # whether the plant has reported.
     mine_days: set[date] = set()
     cob_days: set[date] = set()
-    for r in db.execute(text("""
+    for r in sap_rows(db, text("""
         SELECT POSTING_DATE AS d,
                SUM(CASE WHEN PLANT='1200' THEN 1 ELSE 0 END) AS mine,
                SUM(CASE WHEN PLANT='1210'
@@ -458,11 +437,10 @@ def compute_reality_check(
     desp_act      = _despatch_mtd_actual(db, from_date, to_date)
 
     plan_month_label = first.strftime("%b %Y")
-    # Ore/OB now come from the monthly plan. If that month has not been filed
-    # yet we fall back to summing the daily table, which mid-month covers only
-    # elapsed days — flag it so the panel does not present a partial figure as
-    # a full-month target.
-    plan_fallback    = plans.get("source") == "daily_elapsed"
+    # Ore/OB are the daily plan summed over the month. The flag now means the
+    # daily plan does not cover every day of the month -- the one case where
+    # this is still a partial target rather than a full-month one.
+    plan_fallback    = plans.get("source") != "daily_plan"
 
     def make_row(kpi, unit, plan, actual, source=None,
                  est_days=None) -> RealityCheckRow:
@@ -520,7 +498,7 @@ def compute_reality_check(
 # ── daily production trend ────────────────────────────────────
 
 def _production_daily_rows(db: Session, from_date: date, to_date: date) -> list[dict]:
-    rows = db.execute(text(f"""
+    rows = sap_rows(db, text(f"""
         SELECT
             POSTING_DATE                                                          AS dt,
             -- Keyed on MATERIAL_NO, not MATERIAL_DESC. The description list here
@@ -541,7 +519,7 @@ def _production_daily_rows(db: Session, from_date: date, to_date: date) -> list[
         GROUP BY POSTING_DATE
         ORDER BY POSTING_DATE DESC
         LIMIT 12
-    """), {"f": from_date, "t": to_date}).fetchall()
+    """), {"f": from_date, "t": to_date})
 
     # ── THE SAME FALLBACK AS THE MTD TOTAL, AND NOT OPTIONAL ───────────────
     # This trend is what the narrative reads the recent sequence off, and on
@@ -648,7 +626,7 @@ def _equipment_summary(db: Session, mh: Session,
 def _cob_quality_mtd(db: Session, from_date: date, to_date: date) -> dict:
     """MTD COB plant quality — Cr₂O₃ input/output grades and yield."""
     try:
-        q_row = db.execute(text("""
+        q_row = sap_one(db, text("""
             SELECT
                 ROUND(AVG(CASE WHEN SHORT_TEXT = 'LOW GRADE ORE(-40%CR2O3)'
                                THEN RESULT END), 2) AS input_cr2o3,
@@ -658,9 +636,9 @@ def _cob_quality_mtd(db: Session, from_date: date, to_date: date) -> dict:
             WHERE UPPER(SHORT_TEXT_INS_CHAR) = 'CR2O3'
               AND SHORT_TEXT IN ('LOW GRADE ORE(-40%CR2O3)', 'CONCENTRATE WITH STD MOISTURE')
               AND POSTING_DATE BETWEEN :f AND :t
-        """), {"f": from_date, "t": to_date}).fetchone()
+        """), {"f": from_date, "t": to_date})
 
-        p_row = db.execute(text(f"""
+        p_row = sap_one(db, text(f"""
             SELECT
                 SUM(CASE WHEN MATERIAL_DESC = 'LOW GRADE ORE(-40%CR2O3)'
                           THEN ({CONSUMPTION_QTY}) ELSE 0 END) AS feed,
@@ -669,7 +647,7 @@ def _cob_quality_mtd(db: Session, from_date: date, to_date: date) -> dict:
             FROM pp_production
             WHERE PLANT = '1210'
               AND POSTING_DATE BETWEEN :f AND :t
-        """), {"f": from_date, "t": to_date}).fetchone()
+        """), {"f": from_date, "t": to_date})
 
         feed = float(p_row.feed or 0)
         cob  = float(p_row.cob or 0)

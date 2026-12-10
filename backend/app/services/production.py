@@ -9,7 +9,7 @@ from sqlalchemy import text
 # Production is net of SAP reversal documents — see sap_movement for the rule and
 # the proof against SAP. Summing QUANTITY without this counts a mistaken posting
 # AND its correction: Aug 2026 ore read 19,982 MT against SAP's 16,542.
-from app.services.sap_source import sap_session
+from app.services.sap_source import sap_one, sap_rows, sap_session
 from app.services.sap_movement import PRODUCTION_QTY
 # The de-silting plan, the one figure on this page that is not in balcorpdb.
 from app.services import desilting_plan
@@ -131,19 +131,57 @@ def get_daily_cob_plan(db: Session, from_date: date, to_date: date) -> list[dict
 
 
 # ── 4. Merged day-wise data (actuals + plans joined on date) ──
+def _desilt_sources(from_date: date, to_date: date) -> tuple[dict, dict, dict]:
+    """The two de-silting sources and the merge of them, day by day.
+
+    ONE MERGE, TWO CALLERS. The MIS card (get_desilt_filled) and the day-wise
+    table (_get_silt_daywise) both need "IMOS, topped up where IMOS is silent".
+    They had it written out twice and only one copy was ever fixed, so the MIS
+    card read 1,192 CuM for December while the Previous Day table read a dash
+    for the same days. Two screens, one month, two answers. Now neither can
+    drift from the other, because there is only one rule.
+
+    THE FEED WINS EVERY DAY IT HAS FILED. A typed figure stands in where IMOS
+    has said nothing; it never competes with a day the feed holds and is never
+    blended into one -- the same rule executive_summary._estimates follows for
+    SAP.
+
+    Returns (merged, feed, typed). Values are CuM; a missing day is simply
+    absent, which is how the callers tell "nobody has said" from "nothing was
+    done".
+    """
+    feed = {r.d: float(r.q) for r in plan_rows(text("""
+        SELECT Prod_date AS d, ROUND(SUM(Qty), 2) AS q
+          FROM minehub.day_wise_excavation
+         WHERE Variant = '4' AND Prod_date BETWEEN :f AND :t
+         GROUP BY Prod_date
+    """), {"f": from_date, "t": to_date}) if r.q is not None}
+
+    # The mine's own figure, typed into the MIS variance form. Only rows that
+    # carry a quantity: a NULL est_actual is a day nobody has answered for,
+    # and reading it as 0.0 would report a day of no de-silting against a
+    # plan of 323 CuM.
+    typed = {r.d: float(r.q) for r in plan_rows(text("""
+        SELECT data_date AS d, est_actual AS q
+          FROM minehub.prev_day_actual
+         WHERE material = 'SILT' AND data_date BETWEEN :f AND :t
+    """), {"f": from_date, "t": to_date}) if r.q is not None}
+
+    merged = dict(typed)
+    merged.update(feed)
+    return merged, feed, typed
+
+
 def _get_silt_daywise(db: Session, from_date: date, to_date: date) -> dict:
-    """De-silting actuals from mines_day_wise_excavation (Variant='4', Qty is VARCHAR)."""
-    sql = text("""
-        SELECT Prod_date AS dt,
-               ROUND(SUM(Qty), 2) AS silt_qty
-        FROM minehub.day_wise_excavation
-        WHERE Variant = '4'
-          AND Prod_date BETWEEN :from_date AND :to_date
-        GROUP BY Prod_date
-        ORDER BY Prod_date
-    """)
-    rows = plan_rows(sql, {"from_date": from_date, "to_date": to_date})
-    return {r.dt: float(r.silt_qty) for r in rows if r.silt_qty}
+    """De-silting per day: the IMOS feed topped up by the mine's typed figure.
+
+    WAS THE FEED ALONE, and the feed's last Variant='4' row is 4 November 2026.
+    Every day since then came back absent, so the Previous Day table's
+    DE-SILTING row showed a dash while the mine had typed the figure in and the
+    MIS card was already showing it.
+    """
+    merged, _, _ = _desilt_sources(from_date, to_date)
+    return merged
 
 
 def get_production_daywise(db: Session, from_date: date, to_date: date) -> list[dict]:
@@ -300,16 +338,32 @@ def get_rehandling_daywise(db: Session, from_date: date, to_date: date) -> list[
         GROUP BY POSTING_DATE
         ORDER BY POSTING_DATE
     """)
-    # NOT through the feed: pp_prod_order_confirmation is the one SAP table
-    # here that already carries a POSTING_DATE index, so this read is 46 ms
-    # against balcorpdb and 284 ms against Postgres. The feed cures a full
-    # scan; applying it to a query that never had one only adds a hop.
-    rows = db.execute(sql, {
+    # ON THE FEED. This read was held on balcorpdb deliberately, for a reason
+    # that was true when it was written and is not true now: "46 ms against
+    # balcorpdb and 284 ms against Postgres". Re-measured 10 December 2026,
+    # best of seven, the same query and window:
+    #
+    #     9 days     MySQL 110.5 ms    Postgres  57.2 ms
+    #     1 month    MySQL 111.6 ms    Postgres  55.9 ms
+    #     12 months  MySQL 156.6 ms    Postgres  58.8 ms
+    #
+    # Postgres is the faster side now and stays flat as the range grows, while
+    # balcorpdb degrades. EXPLAIN (ANALYZE) puts the server-side cost at 4.0 ms
+    # -- the rest is the round trip -- so the missing POSTING_DATE index that
+    # the old note was worried about is worth about 2 ms and is not worth
+    # having. The sequential scan is over 13 MB.
+    #
+    # It also ends a split that nobody intended: get_rehandling_mtd below asked
+    # the SAME table the SAME question through plan_one, which resolves it on
+    # the minehub session's search_path and so read POSTGRES, while this one
+    # read MySQL. They agreed when checked -- Dec 1-9 13,176.33 both ways --
+    # but one page was adding up two databases and nothing said so.
+    rows = sap_rows(db, sql, {
         "plant":       PLANT_MINES,
         "work_center": "MINE_EXV",
         "from_date":   from_date,
         "to_date":     to_date,
-    }).fetchall()
+    })
     by_date = {r.dt: float(r.total_m3) for r in rows if r.total_m3 is not None}
 
     return [
@@ -330,7 +384,12 @@ def get_rehandling_mtd(db: Session, from_date: date, to_date: date) -> float:
               AND POSTING_DATE BETWEEN :from_date AND :to_date
         ) dedup
     """)
-    row = plan_one(sql, {
+    # sap_one, not plan_one. plan_one is for the PLAN tables in minehub; it
+    # reached this SAP table only because the minehub session's search_path
+    # happens to carry sap_odata_api, which is an accident this should not
+    # depend on. The same query, by the same route as the day-wise figure
+    # above, so the two cannot drift onto different databases again.
+    row = sap_one(db, sql, {
         "plant":       PLANT_MINES,
         "work_center": "MINE_EXV",
         "from_date":   from_date,
@@ -379,22 +438,9 @@ def get_desilt_filled(from_date: date, to_date: date) -> dict:
     source has anything: a dash means "nobody has said", and 0 would mean "no
     de-silting was done", which is a different statement.
     """
-    feed = {r.d: float(r.q) for r in plan_rows(text("""
-        SELECT Prod_date AS d, ROUND(SUM(Qty), 2) AS q
-          FROM minehub.day_wise_excavation
-         WHERE Variant = '4' AND Prod_date BETWEEN :f AND :t
-         GROUP BY Prod_date
-    """), {"f": from_date, "t": to_date}) if r.q is not None}
-
-    typed = {r.d: float(r.q or 0) for r in plan_rows(text("""
-        SELECT data_date AS d, est_actual AS q
-          FROM minehub.prev_day_actual
-         WHERE material = 'SILT' AND data_date BETWEEN :f AND :t
-    """), {"f": from_date, "t": to_date})}
-
-    # The feed wins every day it has filed; the form fills only the gaps.
-    merged = dict(typed)
-    merged.update(feed)
+    # The same merge the day-wise table reads, not a second copy of it --
+    # see _desilt_sources. The two were written out separately and drifted.
+    merged, feed, typed = _desilt_sources(from_date, to_date)
     entry_days = len([d for d in typed if d not in feed])
 
     mtd = round(sum(merged.values()), 2) if merged else None

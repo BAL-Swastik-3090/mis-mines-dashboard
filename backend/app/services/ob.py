@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from app.services.sap_movement import PRODUCTION_QTY
 from app.services.plan_source import plan_rows
+from app.services.sap_source import sap_rows
 
 OB_MATERIAL_NO = "000000000016000009"   # OVERBURDEN in SAP pp_production
 OB_PLANT       = "1200"
@@ -48,8 +49,8 @@ def _get_bal_and_plan(db: Session, from_date: date, to_date: date):
         GROUP BY Prod_date ORDER BY Prod_date
     """)
     bal_map  = {r.dt: float(r.qty or 0)
-                for r in db.execute(sql_bal, {"plant": OB_PLANT, "mat": OB_MATERIAL_NO,
-                                              "f": from_date, "t": to_date}).fetchall()}
+                for r in sap_rows(db, sql_bal, {"plant": OB_PLANT, "mat": OB_MATERIAL_NO,
+                                              "f": from_date, "t": to_date})}
     plan_map = {r.dt: float(r.ob_plan or 0)
                 for r in plan_rows(sql_plan, {"f": from_date, "t": to_date})}
 

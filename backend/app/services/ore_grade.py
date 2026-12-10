@@ -36,6 +36,7 @@ they are ever inspected at ROM1, without a code change.
 from datetime import date, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from app.services.sap_source import sap_rows
 
 PLANT            = "1200"
 STORAGE_LOCATION = "ROM1"
@@ -72,7 +73,7 @@ def get_ore_grade_weighted(db: Session, from_date: date, to_date: date) -> dict:
         sel.append(f"COALESCE(SUM(CASE WHEN MATERIAL_NO = :m_{k} "
                    f"THEN RESULT * ACTUAL_LOT_QUANTITY END), 0) AS {k}_num")
 
-    rows = db.execute(text(f"""
+    rows = sap_rows(db, text(f"""
         SELECT QLT_START_DATE AS dt,
                {', '.join(sel)},
                COALESCE(SUM(ACTUAL_LOT_QUANTITY), 0)          AS tot_qty,
@@ -89,7 +90,7 @@ def get_ore_grade_weighted(db: Session, from_date: date, to_date: date) -> dict:
           AND  QLT_START_DATE BETWEEN :fd AND :td
         GROUP BY QLT_START_DATE
         ORDER BY QLT_START_DATE
-    """), params).fetchall()
+    """), params)
 
     by_date = {}
     tot_num = tot_qty = 0.0

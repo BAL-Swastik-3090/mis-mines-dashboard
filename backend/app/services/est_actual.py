@@ -51,8 +51,20 @@ def posted_days(db: Session, sql: str, params: dict) -> set[date]:
     The caller supplies the query because the filter differs -- plant and
     material are not the same for ore, overburden and concentrate -- but the
     test never does: one row for a day means SAP has answered it.
+
+    ON THE FEED, like every other SAP read. It was on balcorpdb, which made
+    lcm_cob ask ONE question of TWO databases: the concentrate figure came
+    through sap_one, and the test for whether SAP had answered that day came
+    straight from MySQL, four lines later. The two copies do not hold the same
+    rows, so the figure and the test that qualifies it could disagree -- a day
+    SAP had posted could be counted as unanswered and quietly estimated over.
+
+    The caller's SQL must therefore touch SAP tables only, which is already
+    what this function is for; sap_rows falls back to the MySQL session it is
+    handed if the feed is unreachable, so the old behaviour is still the floor.
     """
-    return {r[0] for r in db.execute(text(sql), params) if r[0] is not None}
+    from app.services.sap_source import sap_rows
+    return {r[0] for r in sap_rows(db, text(sql), params) if r[0] is not None}
 
 
 def rows(fd: date, td: date, materials: tuple[str, ...]
