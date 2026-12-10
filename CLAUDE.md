@@ -49,11 +49,6 @@ So, before you take a number: check the files, check the log, ask the
 database what has already been claimed, leave room above all three, and say
 in the team channel which number you are taking.
 
-```bash
-ls minehub/migrations/ | tail -5
-python minehub/apply_migration.py --status | tail -3
-```
-
 **And a replay is not proved by the files existing.** Sort them the way
 `apply_migration.py` does — by full stem — and check that nothing references
 a table a later file creates. A duplicate number is where that breaks, and it
@@ -63,6 +58,64 @@ breaks on a new environment, which is the one place nobody is watching.
 ls minehub/migrations/ | tail -5
 python minehub/apply_migration.py --status | tail -3
 ```
+
+**Renaming an applied migration orphans its record, silently.**
+`apply_migration.py` keys on the full stem, so the log row keeps pointing at
+a filename that no longer exists and the renamed file reads as never applied.
+
+This is the duplicate-number problem wearing a different face, and it had
+already happened six times before anybody looked. Six files were shifted up
+by three — `104`-`109` became `107`-`112` — after they had been applied and
+recorded. On **10 December 2026** `schema_migration` still held all six under
+their old names, and all six counted as unrecorded.
+
+Finding them is one query. Run it after any rename, and before you conclude
+from `--status` that something was never applied:
+
+```bash
+backend/venv/Scripts/python.exe -I -c "
+import sys, pathlib; sys.path.insert(0, r'D:\Mines_Dashboard\backend')
+from sqlalchemy import text
+from app.minehub_db import SessionLocal
+files = {p.stem for p in pathlib.Path('minehub/migrations').glob('*.sql')}
+db = SessionLocal()
+rows = {r[0] for r in db.execute(text('select migration_id from minehub.schema_migration'))}
+print('recorded but no file of that name:', sorted(rows - files) or 'none')"
+```
+
+When you fix one, **move the old row's `applied_at` onto the correctly-named
+row before deleting it**. That timestamp is the only record of when the
+migration really ran; the six repaired on 10 December kept their true
+November dates that way. A row re-recorded today, saying today, is worse
+evidence than the one you threw out.
+
+One orphan is deliberate: `086_the_sap_rows_kept_where_we_can_index_them`.
+The `086` on disk is a different migration, not a renaming of that one, so
+there is nothing to merge it into. It belongs to the OData set the DBA
+applies. Leave it.
+
+**And "the objects exist" is not the test on its own.** A later migration may
+remove an earlier one's work on purpose, so an artefact-by-artefact check
+reports a false negative and tempts you to re-run something that already ran.
+
+Migration 117 created unique index `availability_event_one_open_per_asset`.
+Migration 161 dropped it deliberately, replacing it with
+`availability_event_one_open_per_asset_source` — the same guarantee, widened
+by `source`. Checked on its own, 117 shows 10 of 11 artefacts present and
+looks half-applied. It is fully applied. Read forward through the later files
+before believing an absence.
+
+**What the log holds, as of 10 December 2026:** 162 recorded, 14 not. Forty
+of those were recorded that day by proving each one against `minehub` —
+every table, column, index, constraint, function, trigger, view and
+permission code the file creates — not by `--reconcile`.
+
+**Never run `--reconcile`.** It records every unrecorded file at once, and
+`142_the_mine_has_one_list_of_places_not_three` is among them: the superseded
+Location Master design, which carries a DO-NOT-APPLY banner and genuinely has
+not run — not one of its ten artefacts exists. Reconciling would stamp it
+applied and the next person would skip it forever. The remaining thirteen are
+the DBA's to record, because only he knows the dates.
 
 **Writing one after the fact is not the same thing.** A migration recovered
 from a live database is a guess until it is proved. Both 096 and 098 were
