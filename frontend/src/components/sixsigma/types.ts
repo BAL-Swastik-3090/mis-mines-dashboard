@@ -133,6 +133,8 @@ export interface BdWindow {
   /** Which source each part of the period came from: the Why-Why register
    *  (with its RCA) or, where the register has no entries yet, SAP IW29. */
   sources?: { source: "register" | "sap"; from: string; to: string; n: number }[];
+  /** The register could not be read by this login, so the whole period is from SAP. */
+  register_unreadable?: boolean;
 }
 
 export interface Breakdowns {
