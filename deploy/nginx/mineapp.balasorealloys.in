@@ -1,38 +1,73 @@
 # HOTO tablets from anywhere -- mineapp.balasorealloys.in
 #
-# The public name. 117.240.74.195 is forwarded to this host (192.168.10.29),
-# and from inside the company network the same name reaches it too, so ONE
-# address works for a tablet on mine Wi-Fi, office Wi-Fi or a SIM.
+# The public name for the HOTO tablet API, and nothing else. The dashboard
+# stays on mines.balasorealloys.in, inside the network. Only the tablet
+# endpoints under /api/hoto/device/ are passed to the backend; everything
+# else asked of this name is a 404, including "/" -- the mine asked that the
+# address show nothing to anybody who opens it.
 #
-# ── ONLY THE TABLET ENDPOINTS ARE ON THE INTERNET ───────────────────────────
-# Everything a tablet does is under /api/hoto/device/ (hello, sync, sessions,
-# photos, locations, register, claim, and the signed APK link). Those check
-# the device's own token, or need a person in the office to approve the
-# device first. The dashboard, its login page and every other /api route
-# stay on mines.balasorealloys.in, inside the network. Anything else asked of
-# this name gets a 404.
+# ── WHY THIS SITE HAS A PORT OF ITS OWN (8443) ──────────────────────────────
+# This host serves about 28 sites on 443 and picks one by the name asked for.
+# On 10 Dec 2026 the public IP 117.240.74.195 was forwarded to 443 here, and
+# asking it for mines.balasorealloys.in returned the internal dashboard --
+# every site on this host was one Host header away from the internet. A
+# server block cannot stop that: the other 27 sites would each need guarding.
 #
-# ── WHY THIS FILE IS NEEDED AT ALL ──────────────────────────────────────────
-# This host serves 28 sites. A name with no server block of its own falls
-# through to the default one, which is the HR Management System -- that is
-# what mineapp.balasorealloys.in showed on 10 Dec 2026 before this file.
+# So the public IP is to be forwarded to 8443 instead, where only two things
+# listen: this site, and a catch-all that closes the connection (444) for any
+# other name or a bare IP. Nothing on 443 changes. See
+# docs/hoto-network-request.md for the firewall side.
 #
-# The certificate is the same wildcard as mines.balasorealloys.in
-# (*.balasorealloys.in), so nothing new is needed for TLS.
+# 443 stays below as well, so tablets keep working on the day the forward is
+# switched, whichever side moves first.
+#
+# ── TLS ON 8443 ─────────────────────────────────────────────────────────────
+# The handshake uses the protocols and ciphers of the DEFAULT server on the
+# port, before the name is known, so the catch-all carries the same settings
+# as this site: TLS 1.2 and 1.3, forward-secret AEAD ciphers only. On 443 the
+# host's shared default still decides, which is one more reason the public
+# forward belongs on 8443. The certificate is the same wildcard
+# (*.balasorealloys.in).
+#
+# ── WHAT IS LIMITED, AND WHY THESE NUMBERS ──────────────────────────────────
+#   register   5 a minute per address. Anybody may ask to join; nobody needs
+#              to ask more than a few times.
+#   claim      30 a minute. A waiting tablet checks every 10 s.
+#   the rest   10 a second, bursts of 200. A tablet back in signal after a
+#              shift sends a day of handovers and photos at once, and tablets
+#              behind one mobile carrier or one Wi-Fi share an address.
+#   bodies     512 KB, except photos (8 MB: a photo is at most 6 MB plus its
+#              form). A handover is a few KB; a location batch of 500 fixes
+#              about 75 KB.
+# A request to an endpoint that needs a device key and carries none is
+# refused here, before the backend reads its body.
 #
 # Install (needs sudo on this host):
-#   sudo cp mineapp.balasorealloys.in /etc/nginx/sites-available/
-#   sudo ln -s /etc/nginx/sites-available/mineapp.balasorealloys.in /etc/nginx/sites-enabled/
+#   sudo cp ~/mineapp.balasorealloys.in /etc/nginx/sites-available/
 #   sudo nginx -t && sudo systemctl reload nginx
-# `nginx -t` refuses a broken file before anything changes, and a reload
-# keeps every other site serving throughout.
+# (the sites-enabled link already exists). `nginx -t` refuses a broken file
+# before anything changes; a reload keeps every other site serving.
 
-# Asking to join and checking for approval need no token, so they are the two
-# calls anyone on the internet can make. Limit them per address. A waiting
-# tablet checks every 10 s, and tablets on the same Wi-Fi or carrier can share
-# one public address, so this is generous for real devices and still stops a
-# script filling the approval queue.
-limit_req_zone $binary_remote_addr zone=mines_hoto_join:1m rate=60r/m;
+limit_req_zone  $binary_remote_addr zone=mines_hoto_register:1m rate=5r/m;
+limit_req_zone  $binary_remote_addr zone=mines_hoto_claim:1m    rate=30r/m;
+limit_req_zone  $binary_remote_addr zone=mines_hoto_api:2m      rate=10r/s;
+limit_conn_zone $binary_remote_addr zone=mines_hoto_conn:2m;
+
+# ── the catch-all on the public port ────────────────────────────────────────
+server {
+    listen 8443 ssl default_server;
+    server_name _;
+
+    ssl_certificate     /etc/ssl/certs/fullchain.crt;
+    ssl_certificate_key /etc/ssl/private/private_decrypted.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers on;
+    server_tokens off;
+
+    # Any name but ours, or none: close without a word.
+    return 444;
+}
 
 server {
     listen 80;
@@ -41,50 +76,97 @@ server {
 }
 
 server {
+    listen 8443 ssl;
     listen 443 ssl;
     server_name mineapp.balasorealloys.in;
 
     ssl_certificate     /etc/ssl/certs/fullchain.crt;
     ssl_certificate_key /etc/ssl/private/private_decrypted.key;
-
-    # A handover photo is at most 6 MB (services/hoto_photos.py), plus the
-    # form around it.
-    client_max_body_size 8M;
-
-    gzip on;
-    gzip_types application/json;
-
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers on;
     server_tokens off;
 
-    # A plain answer at the root, so anybody checking from a phone browser
-    # sees the name is reaching the right server.
-    location = / {
-        default_type text/plain;
-        return 200 "Kaliapani HOTO tablet server\n";
+    client_max_body_size 512k;
+
+    # Responses nginx writes itself (404, 401, 429) are JSON, like the
+    # backend's, so a tablet reads every refusal the same way.
+    default_type application/json;
+
+    # ── headers, set once ──────────────────────────────────────────────────
+    # The backend sets HSTS and nosniff on what it serves, but not on what
+    # nginx answers itself (a 404, a 429). Set here with `always` so every
+    # response carries them, and the backend's copies are hidden so none is
+    # sent twice. no-store: a claim answer carries a device key and a sync
+    # answer carries the operator register; neither belongs in any cache.
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Cache-Control "no-store" always;
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header Cache-Control;
+    # Tablets are not browsers; the dashboard's CORS answer means nothing here.
+    proxy_hide_header Access-Control-Allow-Credentials;
+    proxy_hide_header Access-Control-Allow-Origin;
+
+    # Inherited by every location below that does not set its own.
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    # The client's address as nginx saw it, not a list the client started.
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    # A redirect from the backend must never send a tablet to plain http.
+    proxy_redirect http://$host/ https://$host/;
+    proxy_read_timeout 120s;
+
+    limit_req_status  429;
+    limit_conn_status 429;
+    error_page 429 = @too_many;
+    error_page 401 = @no_key;
+
+    location @too_many {
+        return 429 '{"detail":{"message":"Too many requests from this network. Try again in a minute."}}';
+    }
+    location @no_key {
+        return 401 '{"detail":{"message":"This device is not allowed.","problems":["this endpoint is for enrolled devices and needs a device token"]}}';
     }
 
-    location ~ ^/api/hoto/device/(register|claim)$ {
-        limit_req zone=mines_hoto_join burst=60 nodelay;
-        limit_req_status 429;
+    # ── joining: no key yet, so these two are limited hardest ──────────────
+    location = /api/hoto/device/register {
+        limit_req zone=mines_hoto_register burst=10 nodelay;
         proxy_pass http://127.0.0.1:8006;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_read_timeout 60s;
     }
-
-    location /api/hoto/device/ {
+    location = /api/hoto/device/claim {
+        limit_req zone=mines_hoto_claim burst=30 nodelay;
         proxy_pass http://127.0.0.1:8006;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        # A tablet back in signal after a shift sends its queue in one go.
-        proxy_read_timeout 120s;
     }
 
+    # ── an enrolled tablet's own calls ─────────────────────────────────────
+    location = /api/hoto/device/photos {
+        if ($http_x_hoto_device = "") { return 401; }
+        client_max_body_size 8M;
+        limit_req  zone=mines_hoto_api burst=200 nodelay;
+        limit_conn mines_hoto_conn 20;
+        proxy_pass http://127.0.0.1:8006;
+    }
+    location ~ ^/api/hoto/device/(hello|sync|sessions|locations)$ {
+        if ($http_x_hoto_device = "") { return 401; }
+        limit_req  zone=mines_hoto_api burst=200 nodelay;
+        limit_conn mines_hoto_conn 20;
+        proxy_pass http://127.0.0.1:8006;
+    }
+
+    # ── the app itself, by a signed link from the dashboard ────────────────
+    # 43 MB a time: two downloads at once per address is plenty.
+    location ^~ /api/hoto/device/app/ {
+        limit_req  zone=mines_hoto_api burst=20 nodelay;
+        limit_conn mines_hoto_conn 2;
+        proxy_pass http://127.0.0.1:8006;
+    }
+
+    # Everything else -- "/", the dashboard, docs, a trailing slash, a guess.
     location / {
-        return 404;
+        return 404 '{"detail":"Not Found"}';
     }
 }
