@@ -55,7 +55,12 @@ def app_by_link(rid: str, exp: int = 0, sig: str = ""):
 
 def _device(x_hoto_device: str | None = Header(default=None),
             db: Session = Depends(get_minehub_db)) -> dict:
-    """The enrolled tablet making this request."""
+    """The enrolled tablet making this request.
+
+    Also puts a time limit on every statement the request runs, before the
+    first one. FastAPI hands this dependency and the handler the same session,
+    so the limit covers the handler's work too, not just the key check."""
+    dev.limit_device_request(db)
     try:
         return dev.authenticate(db, x_hoto_device)
     except dev.DeviceError as e:
@@ -181,6 +186,8 @@ def device_register(payload: dict, request: Request,
     that asks again while waiting does not fill the approval queue with copies
     of itself.
     """
+    # Unauthenticated, so the time limit matters here most of all.
+    dev.limit_device_request(db)
     try:
         return dev.register(
             db,
@@ -211,6 +218,7 @@ def device_claim(payload: dict, db: Session = Depends(get_minehub_db)) -> dict:
     where it would be written into every access log between here and the
     device, and because collecting a credential changes the row.
     """
+    dev.limit_device_request(db)
     try:
         return dev.claim(db, payload.get("install_id", ""),
                          payload.get("claim_secret", ""))
