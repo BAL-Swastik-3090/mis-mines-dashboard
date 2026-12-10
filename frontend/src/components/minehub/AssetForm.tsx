@@ -232,6 +232,9 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   const [docs, setDocs] = useState<DocRow[]>([
     emptyDoc("INSURANCE"), emptyDoc("FITNESS"), emptyDoc("ROAD_TAX"),
   ]);
+  // Saved papers the bin button took off this sheet. They go with the save;
+  // without this the bin only hid the row and the paper came back on reload.
+  const [removedDocs, setRemovedDocs] = useState<number[]>([]);
   const [scheds, setScheds] = useState<SchedRow[]>([emptySched()]);
   const [idents, setIdents] = useState<IdentRow[]>(
     prefill?.telematics_code
@@ -354,6 +357,7 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
         asForm[k] = typeof v === "number" ? trimNumber(v) : trimNumber(String(v));
       });
       setF(asForm);
+      setRemovedDocs([]);
       setDocs((a.documents ?? []).map((d: Record<string, unknown>) => {
         const row = {
           document_type: String(d.document_type ?? "INSURANCE"),
@@ -607,7 +611,8 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
         // Documents go with the save. They were not being sent at all, so a
         // renewed date enabled the button, posted nothing, and came back
         // "nothing changed" — the edit lost and the message technically true.
-        const r = await api.put(`/minehub/assets/${id}`, { ...f, documents: docs });
+        const r = await api.put(`/minehub/assets/${id}`,
+          { ...f, documents: docs, removed_documents: removedDocs });
         setSaved(snapshot);
         const papers = r.data?.documents?.touched
           ? " " + r.data.documents.message : "";
@@ -1407,7 +1412,14 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
                         ? { ...x, amount: v } : x))} />
                   </td>
                   <td className="w-[46px] text-center">
-                    <button onClick={() => setDocs(docs.filter((_, j) => j !== i))}
+                    <button type="button" onClick={() => {
+                        if (d.asset_compliance_id) {
+                          if (!window.confirm(`Remove ${docLabel(d.document_type)} from this machine? `
+                            + "It leaves the list and its alerts when you save; the record of it is kept.")) return;
+                          setRemovedDocs((r) => [...r, d.asset_compliance_id as number]);
+                        }
+                        setDocs(docs.filter((_, j) => j !== i));
+                      }}
                       className="text-txt-light hover:text-rose" aria-label="Remove">
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
