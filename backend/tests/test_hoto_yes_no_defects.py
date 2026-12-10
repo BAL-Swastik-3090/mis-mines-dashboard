@@ -49,7 +49,7 @@ def check(name, got, want):
 db = next(get_minehub_db())
 
 ROPS = db.execute(text("""
-    SELECT i.item_id, i.label, t.asset_type_id FROM hoto_checklist_item i
+    SELECT i.item_id, i.label, t.asset_type_id, t.template_id FROM hoto_checklist_item i
       JOIN hoto_checklist_section s ON s.section_id = i.section_id
       JOIN hoto_checklist_template t ON t.template_id = s.template_id
      WHERE i.response_type = 'YES_NO' AND i.is_critical AND i.adverse_answer = 'YES'
@@ -59,13 +59,16 @@ asset = db.execute(text("""
     SELECT a.asset_id, a.fleet_code FROM asset a
      WHERE a.asset_type_id = :t ORDER BY a.asset_id LIMIT 1"""),
     {"t": ROPS["asset_type_id"]}).mappings().first()
+# ONE checklist, not every ACTIVE one for the type. Since migration 170 an
+# asset type can have two ACTIVE versions at once (the old one stays for
+# tablets still holding it), and answering both is no handover anybody files.
 items = db.execute(text("""
     SELECT i.item_id, i.response_type, i.min_value, i.max_value, i.adverse_answer
       FROM hoto_checklist_item i
       JOIN hoto_checklist_section s ON s.section_id = i.section_id
       JOIN hoto_checklist_template t ON t.template_id = s.template_id
-     WHERE t.asset_type_id = :t AND t.status = 'ACTIVE' AND i.status = 'ACTIVE'"""),
-    {"t": ROPS["asset_type_id"]}).mappings().all()
+     WHERE t.template_id = :tid AND i.status = 'ACTIVE'"""),
+    {"tid": ROPS["template_id"]}).mappings().all()
 
 
 def clean(i):
@@ -92,6 +95,8 @@ session_id = None
 try:
     r = cap.submit(db, {
         "client_uuid": str(uuid.uuid4()), "asset_id": asset["asset_id"],
+        # As the app does: the checklist it actually showed.
+        "template_id": ROPS["template_id"],
         "session_type": "START_HANDOVER", "captured_at": "2025-01-20T06:10:00+05:30",
         "meter_reading": 100, "status": "BLOCKED", "responses": answers,
     }, "test")

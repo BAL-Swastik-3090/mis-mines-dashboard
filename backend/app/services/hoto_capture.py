@@ -597,7 +597,36 @@ def submit(db: Session, payload: dict[str, Any], actor: str, *,
     template_drift = (claimed_tpl is not None and claimed_tpl != head["template_id"]) or \
                      (claimed_ver is not None and claimed_ver != head["version"])
 
-    items = _items_for(db, head["template_id"])
+    # ── ANSWERS ARE CHECKED AGAINST THE CHECKLIST THAT WAS SHOWN ─────────────
+    # A tablet resolves its checklist from the masters it last synced. On the
+    # day a new version is published, a tablet that has not synced since
+    # shows the previous one -- and every answer it sends is to that one's
+    # items. Checked against the new version, each of its checks was
+    # "unanswered" and the handover was refused, permanently, though it
+    # happened exactly as recorded. Migration 170 would have done this to
+    # every Dozer, Excavator and Tipper handover filed on a stale tablet.
+    #
+    # So when the device names a template that this office actually published
+    # for this machine type (ACTIVE, or RETIRED since) and whose scope admits
+    # this machine's site, its answers are checked against that one and it is
+    # stored as answered. A DRAFT was never sent to any tablet, and a template
+    # for another machine type was never shown for this one; either falls back
+    # to the version in force. The mismatch is still raised below, so the
+    # office sees which tablets are behind.
+    used = head
+    if template_drift and isinstance(claimed_tpl, int) and not isinstance(claimed_tpl, bool):
+        shown = db.execute(text("""
+            SELECT template_id, name, version, plant_id, org_unit_id, effective_from
+              FROM hoto_checklist_template
+             WHERE template_id = :t AND asset_type_id = :at
+               AND status IN ('ACTIVE', 'RETIRED')
+               AND (plant_id IS NULL OR plant_id = :plant)
+        """), {"t": claimed_tpl, "at": asset["asset_type_id"],
+               "plant": asset["plant_id"]}).mappings().first()
+        if shown:
+            used = dict(shown)
+
+    items = _items_for(db, used["template_id"])
     answers = {int(r["item_id"]): r for r in (payload.get("responses") or [])}
     verdict = evaluate(items, answers)
 
@@ -667,7 +696,7 @@ def submit(db: Session, payload: dict[str, Any], actor: str, *,
         "u": client_uuid, "a": asset_id, "si": payload.get("shift_instance_id"),
         "dep": payload.get("deployment_id"), "st": session_type, "seq": seq,
         "op": payload.get("operator_id"), "emp": payload.get("operator_emp_id"),
-        "tpl": head["template_id"], "ver": head["version"],
+        "tpl": used["template_id"], "ver": used["version"],
         "meter": payload.get("meter_reading"),
         "uom": payload.get("meter_uom") or asset["reading_uom"],
         "fuel": payload.get("fuel_level"), "loc": payload.get("location_id"),
@@ -707,7 +736,9 @@ def submit(db: Session, payload: dict[str, Any], actor: str, *,
             detail.append(f"device said {device_status}, server says {server_status}")
         if template_drift:
             detail.append(f"device answered template {claimed_tpl} v{claimed_ver}, "
-                          f"in force was {head['template_id']} v{head['version']}")
+                          f"in force was {head['template_id']} v{head['version']}"
+                          + ("; checked against the one it answered" if used is not head
+                             else "; checked against the one in force"))
         # ops_exception.hoto_id points at the superseded `hoto` table, so the
         # session reference goes in the detail until phase 8 repoints it.
         db.execute(text("""

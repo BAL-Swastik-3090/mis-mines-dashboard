@@ -40,7 +40,7 @@ def check(name, got, want):
 
 db = next(get_minehub_db())
 ROPS = db.execute(text("""
-    SELECT i.item_id, i.label, t.asset_type_id FROM hoto_checklist_item i
+    SELECT i.item_id, i.label, t.asset_type_id, t.template_id FROM hoto_checklist_item i
       JOIN hoto_checklist_section s ON s.section_id = i.section_id
       JOIN hoto_checklist_template t ON t.template_id = s.template_id
      WHERE i.response_type = 'YES_NO' AND i.is_critical AND i.adverse_answer = 'YES'
@@ -48,13 +48,16 @@ ROPS = db.execute(text("""
      ORDER BY i.item_id LIMIT 1""")).mappings().first()
 asset = db.execute(text("SELECT asset_id FROM asset WHERE asset_type_id = :t ORDER BY asset_id LIMIT 1"),
                    {"t": ROPS["asset_type_id"]}).scalar()
+# ONE checklist, not every ACTIVE one for the type. Since migration 170 an
+# asset type can have two ACTIVE versions at once (the old one stays for
+# tablets still holding it), and answering both is no handover anybody files.
 items = db.execute(text("""
     SELECT i.item_id, i.response_type, i.min_value, i.max_value, i.adverse_answer
       FROM hoto_checklist_item i
       JOIN hoto_checklist_section s ON s.section_id = i.section_id
       JOIN hoto_checklist_template t ON t.template_id = s.template_id
-     WHERE t.asset_type_id = :t AND t.status = 'ACTIVE' AND i.status = 'ACTIVE'"""),
-    {"t": ROPS["asset_type_id"]}).mappings().all()
+     WHERE t.template_id = :tid AND i.status = 'ACTIVE'"""),
+    {"tid": ROPS["template_id"]}).mappings().all()
 people = [r[0] for r in db.execute(text(
     "SELECT operator_id FROM operator WHERE profile_status = 'ACTIVE' ORDER BY operator_id LIMIT 2"))]
 
@@ -81,6 +84,8 @@ def file(kind, at, op, other, faulty):
                 a.update(answer="YES", remark="crack in the left post", photo_count=1)
     r = cap.submit(db, {
         "client_uuid": str(uuid.uuid4()), "asset_id": asset, "session_type": kind,
+        # As the app does: the checklist it actually showed.
+        "template_id": ROPS["template_id"],
         "captured_at": at, "meter_reading": 100, "operator_id": op,
         "counterpart_operator_id": other, "responses": answers,
         "status": "BLOCKED" if faulty else "SUBMITTED"}, "test")
