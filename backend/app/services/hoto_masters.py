@@ -218,11 +218,9 @@ def operators(db: Session, *, plant_id: int | None = None) -> list[dict[str, Any
     what NULL means on this column elsewhere in the schema, and a relief
     driver who covers two sites has to be reachable from both.
 
-    A DEVICE WITH NO PLANT gets the unscoped list, deliberately and visibly.
-    Returning nothing would leave a tablet unable to name anybody, which is a
-    worse failure than the one being fixed; so the breadth is reported to the
-    caller instead and shown on the Devices screen, where somebody can assign
-    the site and close it. Silence was the actual bug here, not breadth.
+    `plant_id=None` here means every site. That is a question a signed-in
+    dashboard user may ask; a TABLET with no site never gets to ask it --
+    `sync_bundle` sends such a tablet nobody (see there).
 
     Competency is sent down so the device can *say* an operator is taking a
     machine he is not signed off on. It does not refuse him: the mine has not
@@ -285,7 +283,8 @@ def shifts(db: Session) -> list[dict[str, Any]]:
             for r in rows]
 
 
-def sync_bundle(db: Session, *, plant_id: int | None = None) -> dict[str, Any]:
+def sync_bundle(db: Session, *, plant_id: int | None = None,
+                for_device: bool = False) -> dict[str, Any]:
     """Everything a device needs, in one round trip.
 
     One call rather than five, because the moment a tablet has a network is
@@ -294,17 +293,35 @@ def sync_bundle(db: Session, *, plant_id: int | None = None) -> dict[str, Any]:
 
     `server_time` is returned so the device can measure its own clock drift
     rather than trusting it.
+
+    ── A TABLET WITH NO SITE IS SENT NOBODY ──────────────────────────────────
+    `for_device` says the caller is a tablet, holding only a device key. Such
+    a tablet with no site used to be sent every ACTIVE operator in the
+    company -- names, employee numbers, competencies -- on the reasoning that
+    a tablet unable to name anybody was the worse failure. It is not the
+    worse failure for a tablet approved without a site by mistake, or one
+    taken out of the mine: it is the whole register, on a device. So it gets
+    an empty list until the office sets its site, and `operator_scope` says
+    why ("NO_SITE") for anybody reading the bundle.
+
+    The app is unaffected by that value -- it does not read the field, and an
+    empty list is a list it already caches -- and the handovers it captured
+    before still go: the server checks those operators exist, not that the
+    tablet was sent them (hoto_capture._check_people).
+
+    The dashboard's own /api/hoto/sync is a signed-in person and keeps the
+    old behaviour, "UNSCOPED" included.
     """
+    no_site = for_device and plant_id is None
     bundle = {
         "server_time": datetime.now().astimezone().isoformat(),
-        # Says plainly how wide this bundle is. A device with no site gets
-        # every site's operators, and the dashboard turns this into a visible
-        # warning rather than letting it pass unnoticed again.
-        "operator_scope": ("plant" if plant_id is not None else "UNSCOPED"),
+        # Says plainly how wide this bundle is.
+        "operator_scope": ("NO_SITE" if no_site else
+                           "plant" if plant_id is not None else "UNSCOPED"),
         "assets": assets(db, plant_id=plant_id),
-        # Scoped to the device's own site. See operators() for what an
-        # unscoped device gets and why it is reported rather than refused.
-        "operators": operators(db, plant_id=plant_id),
+        # Scoped to the device's own site; see operators(), and above for a
+        # tablet that has none.
+        "operators": [] if no_site else operators(db, plant_id=plant_id),
         "locations": locations(db),
         "shifts": shifts(db),
         "templates": [],
