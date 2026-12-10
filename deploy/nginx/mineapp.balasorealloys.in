@@ -1,0 +1,90 @@
+# HOTO tablets from anywhere -- mineapp.balasorealloys.in
+#
+# The public name. 117.240.74.195 is forwarded to this host (192.168.10.29),
+# and from inside the company network the same name reaches it too, so ONE
+# address works for a tablet on mine Wi-Fi, office Wi-Fi or a SIM.
+#
+# ── ONLY THE TABLET ENDPOINTS ARE ON THE INTERNET ───────────────────────────
+# Everything a tablet does is under /api/hoto/device/ (hello, sync, sessions,
+# photos, locations, register, claim, and the signed APK link). Those check
+# the device's own token, or need a person in the office to approve the
+# device first. The dashboard, its login page and every other /api route
+# stay on mines.balasorealloys.in, inside the network. Anything else asked of
+# this name gets a 404.
+#
+# ── WHY THIS FILE IS NEEDED AT ALL ──────────────────────────────────────────
+# This host serves 28 sites. A name with no server block of its own falls
+# through to the default one, which is the HR Management System -- that is
+# what mineapp.balasorealloys.in showed on 10 Dec 2026 before this file.
+#
+# The certificate is the same wildcard as mines.balasorealloys.in
+# (*.balasorealloys.in), so nothing new is needed for TLS.
+#
+# Install (needs sudo on this host):
+#   sudo cp mineapp.balasorealloys.in /etc/nginx/sites-available/
+#   sudo ln -s /etc/nginx/sites-available/mineapp.balasorealloys.in /etc/nginx/sites-enabled/
+#   sudo nginx -t && sudo systemctl reload nginx
+# `nginx -t` refuses a broken file before anything changes, and a reload
+# keeps every other site serving throughout.
+
+# Asking to join and checking for approval need no token, so they are the two
+# calls anyone on the internet can make. Limit them per address. A waiting
+# tablet checks every 10 s, and tablets on the same Wi-Fi or carrier can share
+# one public address, so this is generous for real devices and still stops a
+# script filling the approval queue.
+limit_req_zone $binary_remote_addr zone=mines_hoto_join:1m rate=60r/m;
+
+server {
+    listen 80;
+    server_name mineapp.balasorealloys.in;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name mineapp.balasorealloys.in;
+
+    ssl_certificate     /etc/ssl/certs/fullchain.crt;
+    ssl_certificate_key /etc/ssl/private/private_decrypted.key;
+
+    # A handover photo is at most 6 MB (services/hoto_photos.py), plus the
+    # form around it.
+    client_max_body_size 8M;
+
+    gzip on;
+    gzip_types application/json;
+
+    server_tokens off;
+
+    # A plain answer at the root, so anybody checking from a phone browser
+    # sees the name is reaching the right server.
+    location = / {
+        default_type text/plain;
+        return 200 "Kaliapani HOTO tablet server\n";
+    }
+
+    location ~ ^/api/hoto/device/(register|claim)$ {
+        limit_req zone=mines_hoto_join burst=60 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8006;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+    }
+
+    location /api/hoto/device/ {
+        proxy_pass http://127.0.0.1:8006;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        # A tablet back in signal after a shift sends its queue in one go.
+        proxy_read_timeout 120s;
+    }
+
+    location / {
+        return 404;
+    }
+}
