@@ -76,6 +76,11 @@ export interface SyncReport {
   /** What the office changed since the last refresh (core/notices.ts). Empty when
    *  nothing did, or the lists were not refreshed. */
   changes: Change[];
+  /** 401 or 403 when the office refused the TABLET on any call in this run
+   *  (see isDeviceRefusal), otherwise null. A 401 is what sends a tablet
+   *  whose key came from another server back to the join screen: see
+   *  recheckRefusedKey in enrolment.ts, which the callers run on it. */
+  tabletRefused: number | null;
 }
 
 const BASE_BACKOFF_SECONDS = 15;
@@ -100,6 +105,11 @@ export function backoffSeconds(attempts: number): number {
  */
 export function isDeviceRefusal(status: number): boolean {
   return status === 401 || status === 403;
+}
+
+/** Note a refusal of the tablet. 401 wins over 403: it is the one acted on. */
+function refusedTablet(report: SyncReport, status: number): void {
+  if (report.tabletRefused !== 401) report.tabletRefused = status;
 }
 
 /** Whether this HTTP status means "try again" or "stop and tell somebody". */
@@ -165,7 +175,7 @@ export async function syncNow(args: {
     locationsSent: 0, photosAwaitingSession: 0,
     machinesCached: null, clockDriftSeconds: null,
     stillQueued: 0, mastersRefreshed: false, problems: [], retryAfterSeconds: null,
-    changes: [],
+    changes: [], tabletRefused: null,
   };
 
   for (const uuid of await dueSessions(store, now, force)) {
@@ -222,6 +232,7 @@ export async function syncNow(args: {
     } else if (r) {
       report.problems.push(`Could not refresh the machine list (${r.status}).`);
       await log(store, 'MASTERS', null, false, r.status, null);
+      if (isDeviceRefusal(r.status)) refusedTablet(report, r.status);
     }
   }
 
@@ -320,6 +331,7 @@ async function sendSession(store: Store, transport: Transport, uuid: string,
     await mark(store, uuid, 'queued', describe(answer.body), now, true);
     await log(store, 'SESSION', uuid, false, answer.status, describe(answer.body));
     if (isDeviceRefusal(answer.status)) {
+      refusedTablet(report, answer.status);
       report.problems.push(
         `The office did not accept this tablet (${describe(answer.body)}). ` +
         `Nothing has been lost: the handovers stay here and go once that is put right.`);
@@ -471,6 +483,7 @@ async function sendPhoto(store: Store, transport: Transport, p: PhotoRow,
 
   if (isRetryable(answer.status) || isDeviceRefusal(answer.status)) {
     // A refusal of the tablet, not of the photograph: see isDeviceRefusal.
+    if (isDeviceRefusal(answer.status)) refusedTablet(report, answer.status);
     await store.runAsync(
       `UPDATE photo SET sync_state = 'queued', sync_attempts = sync_attempts + 1
         WHERE photo_uuid = ?`, [p.photo_uuid]);
@@ -536,6 +549,16 @@ export async function sendLocations(
       await log(store, 'LOCATIONS', null, true, 200, `${rows.length} sent`);
       if (rows.length < LOCATION_BATCH) return;
       continue;                     // more waiting: keep going
+    }
+
+    // A refusal of the TABLET says nothing about the positions, and is put
+    // right by approving the tablet, after which they go. Until 10 Dec a 401
+    // here deleted the batch, so a tablet whose key the office did not know
+    // threw away every position it had queued, at every sync.
+    if (isDeviceRefusal(answer.status)) {
+      refusedTablet(report, answer.status);
+      await log(store, 'LOCATIONS', null, false, answer.status, describe(answer.body));
+      return;
     }
 
     if (!isRetryable(answer.status)) {

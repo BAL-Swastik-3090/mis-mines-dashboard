@@ -188,7 +188,22 @@ describe('sending a handover', () => {
       expect(r.sessionsRefused).toBe(0);
       expect((await stateOf(U1)).sync_state).toBe('queued');
       expect(r.problems.join(' ')).toContain('did not accept this tablet');
+      // What the app acts on: a 401 asks the office whether it knows this
+      // installation at all (enrolment.recheckRefusedKey).
+      expect(r.tabletRefused).toBe(status);
     }
+  });
+
+  it('says so when only the machine list was refused, with nothing waiting to send', async () => {
+    const t = fakeTransport({ getBundle: async () => ({ status: 401, body: { detail: 'x' } }) });
+    const r = await syncNow({ store, transport: t, force: true, refreshMasters: true });
+    expect(r.tabletRefused).toBe(401);
+  });
+
+  it('reports no refusal of the tablet when the office accepted it', async () => {
+    await queuedHandover();
+    const r = await syncNow({ store, transport: fakeTransport(), force: true });
+    expect(r.tabletRefused).toBeNull();
   });
 
   it('puts back a handover parked as refused because the tablet was', async () => {

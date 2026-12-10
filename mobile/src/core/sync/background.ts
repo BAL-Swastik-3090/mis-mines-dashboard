@@ -25,6 +25,13 @@
  * than the ten minutes of an open app: the list is about 100 kB, and a tablet
  * in a cab may be on a SIM all day. The notification itself is posted by
  * whatever the app registered with setAnnouncer -- core does not draw.
+ *
+ * ── AND IT KEEPS THE RELEASE'S RULES ABOUT THE SERVER ────────────────────────
+ * The tracker can wake an updated app before anybody opens it, so this does
+ * what startup does first: a release drops a server address set by hand on
+ * 0.3.0, with its key (dropServerOverride). A 401 is handled as the screens
+ * handle it (recheckRefusedKey), so a key the office never issued is let go
+ * here too, and the next person to open the app finds the join screen.
  */
 
 import { adapt, openDb } from '../db/open';
@@ -33,7 +40,9 @@ import { syncNow, waiting } from './engine';
 import type { Change } from '../notices';
 import type { Store } from '../capture/store';
 import { httpTransport } from './transport';
-import { storedBaseUrl, storedToken } from './enrolment';
+import {
+  dropServerOverride, recheckRefusedKey, storedBaseUrl, storedToken,
+} from './enrolment';
 import { tryLock, unlock } from './lock';
 
 const MIN_GAP_MS = 60_000;
@@ -62,6 +71,7 @@ export async function mastersOlderThan(
 export async function sendFromBackground(opts: { force?: boolean } = {}): Promise<number | null> {
   const now = Date.now();
   if (!opts.force && now - lastRun < MIN_GAP_MS) return null;
+  await dropServerOverride().catch(() => false);
   if (!(await storedBaseUrl()) || !(await storedToken())) return null;   // not set up yet
   if (!tryLock(now)) return null;
   lastRun = now;
@@ -76,6 +86,7 @@ export async function sendFromBackground(opts: { force?: boolean } = {}): Promis
       refreshMasters: mastersDue,
     });
     if (report.changes.length && announcer) await announcer(report.changes).catch(() => undefined);
+    if (report.tabletRefused === 401) await recheckRefusedKey().catch(() => 'kept');
     return report.sessionsSent + report.photosSent + report.locationsSent;
   } catch {
     return null;
