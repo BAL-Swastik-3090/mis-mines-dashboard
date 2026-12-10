@@ -9,7 +9,7 @@ in `app.json` before building (`python scripts/build_local_apk.py` copies them
 into the Android build). That script builds the release. A test build for a
 laptop needs `--dev`, comes out as `hoto-local-dev.apk`, and is never published.
 
-## 0.4.0 (build 4) — not built yet
+## 0.4.0 (build 4) — 10 December 2026
 
 - Works from anywhere: the tablet sends on mine Wi-Fi, office Wi-Fi or mobile data, with the office server built in
 - The server's address is no longer shown anywhere in the app. The Sending screen says only "The office server"
