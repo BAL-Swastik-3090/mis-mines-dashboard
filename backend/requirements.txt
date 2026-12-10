@@ -34,6 +34,10 @@ pymssql==2.4.1
 # Market prices: IBM publishes Average Sale Price as PDF tables, and the
 # news collectors read RSS.
 pdfplumber==0.11.10
+# Pinned on its own, not left to pdfplumber: the tablet photo upload decodes
+# and re-saves every photo with it (hoto_photos.py), so it is a direct
+# dependency. 12.3.0 is the version that was tested; pdfplumber needs >=12.2.
+Pillow==12.3.0
 # Some IBM issues are published as scans -- two of the eight currently on the
 # page -- and those months were silently skipped. pypdfium2 renders the pages
 # (a self-contained wheel, no system libraries -- pdfplumber already pulls it,
