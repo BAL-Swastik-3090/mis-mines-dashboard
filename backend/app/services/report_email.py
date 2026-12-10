@@ -24,7 +24,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.services import mailer
+from app.services import mailer, report_message
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ EMP_TBL = "balcorpdb.v_employee_master"
 def get_schedule(pg: Session, report_key: str = "executive_summary") -> dict | None:
     row = pg.execute(text("""
         SELECT schedule_id, report_key, send_at, days, date_window, view_state,
-               subject, enabled, created_by, created_at, updated_by, updated_at
+               enabled, created_by, created_at, updated_by, updated_at
           FROM minehub.report_schedule
          WHERE report_key = :k"""), {"k": report_key}).mappings().first()
     if not row:
@@ -116,14 +116,36 @@ def ensure_schedule(pg: Session, report_key: str, who: str) -> dict:
         VALUES (:k, '14:00', :w, :w)
         ON CONFLICT (report_key) DO NOTHING"""), {"k": report_key, "w": who})
     pg.commit()
-    return get_schedule(pg, report_key)  # type: ignore[return-value]
+    got = get_schedule(pg, report_key)  # type: ignore[assignment]
+    # A schedule with no circulation has nowhere to put a recipient, and the
+    # screen would show an Add button that cannot work. Migration 175 seeds
+    # one for every schedule that existed when it ran; this covers a schedule
+    # created AFTER it, which is the first run on a new environment.
+    if got:
+        ensure_circulation(pg, got["schedule_id"], who)
+    return got  # type: ignore[return-value]
+
+
+def ensure_circulation(pg: Session, schedule_id: int, who: str) -> None:
+    pg.execute(text("""
+        INSERT INTO minehub.report_circulation
+               (schedule_id, name, sort_order, created_by)
+        SELECT :s, 'Main circulation', 1, :w
+         WHERE NOT EXISTS (SELECT 1 FROM minehub.report_circulation
+                            WHERE schedule_id = :s)"""),
+        {"s": schedule_id, "w": who})
+    pg.commit()
 
 
 def update_schedule(pg: Session, report_key: str, body: dict, who: str) -> dict:
-    """Change the time, the days, the window, the opening view or the subject.
+    """Change the time, the days, the window or the opening view.
 
     Only the keys actually present are touched, so a screen that knows about
     four fields cannot blank a fifth it has never heard of.
+
+    The SUBJECT and the COVERING NOTE are no longer here. They belong to a
+    circulation -- see migration 175 -- because a report may go out to two
+    audiences in different words, and a mail has only one body.
     """
     sets, params = [], {"k": report_key, "w": who}
 
@@ -146,10 +168,15 @@ def update_schedule(pg: Session, report_key: str, body: dict, who: str) -> dict:
         # empty frame and the first anyone knows of it is the 14:00 mail.
         sets.append("view_state = CAST(:vs AS JSONB)")
         params["vs"] = json.dumps(_clean_view_state(body["view_state"]))
-    if "subject" in body:
-        sets.append("subject = :sub")
-        params["sub"] = (str(body["subject"]).strip() or None
-                         if body["subject"] is not None else None)
+    # A caller still sending the wording here is one that has not been
+    # updated, and silently ignoring it would let somebody edit the note on an
+    # old screen and watch the change not happen.
+    for gone in ("subject", "body_html"):
+        if gone in body:
+            raise ValueError(
+                "The subject and the covering note now belong to a "
+                "circulation, not to the schedule. Save them through "
+                "/report-email/circulations/{id}.")
     if "enabled" in body:
         sets.append("enabled = :en")
         params["en"] = bool(body["enabled"])
@@ -243,11 +270,14 @@ def _clean_days(v: Any) -> list[int]:
 def recipients(pg: Session, schedule_id: int,
                include_removed: bool = False) -> list[dict]:
     rows = pg.execute(text(f"""
-        SELECT recipient_id, emp_id, email, display_name, kind, source,
-               active, added_by, added_at, removed_by, removed_at
-          FROM minehub.report_recipient
-         WHERE schedule_id = :s {'' if include_removed else 'AND active'}
-         ORDER BY active DESC, kind, lower(email)"""),
+        SELECT r.recipient_id, r.circulation_id, c.name AS circulation,
+               r.emp_id, r.email, r.display_name, r.kind, r.source,
+               r.active, r.added_by, r.added_at, r.removed_by, r.removed_at
+          FROM minehub.report_recipient r
+          JOIN minehub.report_circulation c USING (circulation_id)
+         WHERE r.schedule_id = :s {'' if include_removed else 'AND r.active'}
+         ORDER BY c.sort_order, c.circulation_id,
+                  r.active DESC, r.kind, lower(r.email)"""),
         {"s": schedule_id}).mappings().all()
     out = []
     for r in rows:
@@ -262,7 +292,8 @@ def recipients(pg: Session, schedule_id: int,
 
 def add_recipient(pg: Session, schedule_id: int, *, email: str,
                   emp_id: str | None, display_name: str | None,
-                  kind: str, source: str, who: str) -> dict:
+                  kind: str, source: str, who: str,
+                  circulation_id: int | None = None) -> dict:
     addr = (email or "").strip()
     if not addr:
         raise ValueError("An address is required.")
@@ -281,23 +312,43 @@ def add_recipient(pg: Session, schedule_id: int, *, email: str,
     if source == "master" and not (emp_id or "").strip():
         raise ValueError("An address taken from the employee master needs its emp_id.")
 
+    # WHICH MAIL they are on. Defaulted to the report's first circulation so
+    # an older caller, and a report that has only ever had one, both still
+    # work without naming it.
+    cid = circulation_id or pg.execute(text("""
+        SELECT min(circulation_id) FROM minehub.report_circulation
+         WHERE schedule_id = :s"""), {"s": schedule_id}).scalar()
+    if not cid:
+        raise ValueError("This report has no circulation to add anybody to.")
+    owner = pg.execute(text(
+        "SELECT schedule_id FROM minehub.report_circulation "
+        "WHERE circulation_id = :c"), {"c": cid}).scalar()
+    if owner != schedule_id:
+        raise ValueError("That circulation belongs to a different report.")
+
+    # SCHEDULE-WIDE, not per circulation. Two circulations both holding one
+    # address means that person receives the same report twice, under two
+    # different covering notes, and reasonably concludes one of them is wrong.
     existing = pg.execute(text("""
-        SELECT recipient_id FROM minehub.report_recipient
-         WHERE schedule_id = :s AND lower(email) = lower(:e) AND active"""),
+        SELECT c.name FROM minehub.report_recipient r
+          JOIN minehub.report_circulation c USING (circulation_id)
+         WHERE r.schedule_id = :s AND lower(r.email) = lower(:e) AND r.active"""),
         {"s": schedule_id, "e": addr}).scalar()
     if existing:
-        raise ValueError(f"{addr} is already on the list.")
+        raise ValueError(f"{addr} is already on the list, under {existing}.")
 
     rid = pg.execute(text("""
         INSERT INTO minehub.report_recipient
-               (schedule_id, emp_id, email, display_name, kind, source, added_by)
-        VALUES (:s, :emp, :e, :n, :k, :src, :w)
+               (schedule_id, circulation_id, emp_id, email, display_name,
+                kind, source, added_by)
+        VALUES (:s, :c, :emp, :e, :n, :k, :src, :w)
         RETURNING recipient_id"""),
-        {"s": schedule_id, "emp": (emp_id or "").strip() or None, "e": addr,
+        {"s": schedule_id, "c": cid,
+         "emp": (emp_id or "").strip() or None, "e": addr,
          "n": (display_name or "").strip() or None, "k": kind,
          "src": source, "w": who}).scalar()
     pg.commit()
-    return {"recipient_id": rid, "email": addr}
+    return {"recipient_id": rid, "email": addr, "circulation_id": cid}
 
 
 def remove_recipient(pg: Session, schedule_id: int, recipient_id: int,
@@ -314,7 +365,30 @@ def remove_recipient(pg: Session, schedule_id: int, recipient_id: int,
     return {"ok": True}
 
 
-def search_employees(pg: Session, term: str, limit: int = 25) -> list[dict]:
+def set_kind(pg: Session, schedule_id: int, recipient_id: int,
+             kind: str, who: str) -> dict:
+    """Move somebody between To and Cc.
+
+    A separate operation rather than remove-and-re-add: re-adding would close
+    the original row and open a new one, so the list would show everybody as
+    having joined the distribution on the day somebody tidied the Cc field.
+    """
+    k = (kind or "").strip().lower()
+    if k not in {"to", "cc"}:
+        raise ValueError("A recipient is either 'to' or 'cc'.")
+    n = pg.execute(text("""
+        UPDATE minehub.report_recipient
+           SET kind = :k
+         WHERE recipient_id = :r AND schedule_id = :s AND active"""),
+        {"k": k, "r": recipient_id, "s": schedule_id}).rowcount
+    pg.commit()
+    if not n:
+        raise ValueError("That recipient is not on the list.")
+    logger.info("recipient %s moved to %s by %s", recipient_id, k.upper(), who)
+    return {"recipient_id": recipient_id, "kind": k}
+
+
+def search_employees(pg: Session, term: str, limit: int = 60) -> list[dict]:
     """Name or ID lookup for the add-recipient box, WITH the address.
 
     Of the 959 people on the master who are not Withdrawn, 414 carry an email
@@ -323,6 +397,20 @@ def search_employees(pg: Session, term: str, limit: int = 25) -> list[dict]:
 
     ILIKE rather than LIKE: Postgres is case-sensitive where MySQL was not,
     and a LIKE carried over unchanged matches nothing typed in the wrong case.
+
+    DEPARTMENT is matched too, by PREFIX, because the real request is "copy in
+    the IT team" and typing seven names to express that is not a search. The
+    prefix is what keeps it usable: "IT" as a substring appears inside
+    SECURITY, QUALITY INSPECTION TESTIN and a dozen others, so a %term% over
+    department would answer "IT" with most of the mine. As a prefix it answers
+    with the 7-person IT department, and INFORMATION & TECHNOLOGY -- a
+    separate department of 24 -- stays one keystroke away under "INFO".
+
+    The ORDER BY is doing real work, not tidying. "IT" also matches AMIT and
+    SMITH through the name substring, so without it the seven people actually
+    wanted sit scattered down a list of sixty. Department matches lead, then
+    people who HAVE an address -- somebody without one cannot be picked at all
+    until it is typed in, so they belong at the bottom of a list, not the top.
     """
     t = (term or "").strip()
     if len(t) < 2:
@@ -331,10 +419,14 @@ def search_employees(pg: Session, term: str, limit: int = 25) -> list[dict]:
         SELECT empid AS emp_id, empname AS name, department, designation,
                email, status
           FROM {EMP_TBL}
-         WHERE (empid ILIKE :like OR empname ILIKE :like)
+         WHERE (empid ILIKE :like OR empname ILIKE :like
+                OR department ILIKE :starts)
            AND (status IS NULL OR status <> 'Withdrawn')
-         ORDER BY empname
-         LIMIT :lim"""), {"like": f"%{t}%", "lim": limit}).mappings().all()
+         ORDER BY (department ILIKE :starts) DESC,
+                  (email IS NOT NULL AND upper(btrim(email)) <> 'NA') DESC,
+                  department, empname
+         LIMIT :lim"""),
+        {"like": f"%{t}%", "starts": f"{t}%", "lim": limit}).mappings().all()
     out = []
     for r in rows:
         d = dict(r)
@@ -346,6 +438,159 @@ def search_employees(pg: Session, term: str, limit: int = 25) -> list[dict]:
         d["deliverable"] = bool(addr) and mailer.allowed(addr)
         out.append(d)
     return out
+
+
+# ------------------------------------------------------------- circulations
+# A CIRCULATION IS ONE OUTGOING MAIL: its own subject, covering note, To and
+# Cc. A report may have several, because a mail has exactly one body and the
+# mine wants different words for the HODs and for management.
+#
+# What does NOT multiply is the render. The runner produces the attachment
+# once per run and gives the same bytes to every circulation -- three
+# audiences cost three SMTP conversations, not three headless browsers.
+
+def circulations(pg: Session, schedule_id: int) -> list[dict]:
+    rows = pg.execute(text("""
+        SELECT c.circulation_id, c.name, c.subject, c.body_html,
+               c.sort_order, c.enabled, c.created_by, c.created_at,
+               c.updated_by, c.updated_at,
+               count(r.recipient_id) FILTER (WHERE r.active)              AS people,
+               count(r.recipient_id) FILTER (WHERE r.active
+                                               AND r.kind = 'to')         AS to_count,
+               count(r.recipient_id) FILTER (WHERE r.active
+                                               AND r.kind = 'cc')         AS cc_count
+          FROM minehub.report_circulation c
+          LEFT JOIN minehub.report_recipient r USING (circulation_id)
+         WHERE c.schedule_id = :s
+         GROUP BY c.circulation_id
+         ORDER BY c.sort_order, c.circulation_id"""),
+        {"s": schedule_id}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def add_circulation(pg: Session, schedule_id: int, name: str, who: str) -> dict:
+    n = (name or "").strip()
+    if not n:
+        raise ValueError("A circulation needs a name — it is how you tell them apart.")
+    if len(n) > 80:
+        raise ValueError("That name is too long; 80 characters is the limit.")
+    clash = pg.execute(text("""
+        SELECT 1 FROM minehub.report_circulation
+         WHERE schedule_id = :s AND lower(btrim(name)) = lower(btrim(:n))"""),
+        {"s": schedule_id, "n": n}).scalar()
+    if clash:
+        raise ValueError(f"There is already a circulation called {n}.")
+    nxt = pg.execute(text(
+        "SELECT coalesce(max(sort_order), 0) + 1 FROM minehub.report_circulation "
+        "WHERE schedule_id = :s"), {"s": schedule_id}).scalar()
+    cid = pg.execute(text("""
+        INSERT INTO minehub.report_circulation
+               (schedule_id, name, sort_order, created_by)
+        VALUES (:s, :n, :o, :w) RETURNING circulation_id"""),
+        {"s": schedule_id, "n": n, "o": nxt, "w": who}).scalar()
+    pg.commit()
+    return {"circulation_id": cid, "name": n}
+
+
+def update_circulation(pg: Session, schedule_id: int, circulation_id: int,
+                       body: dict, who: str) -> dict:
+    """Partial. Only the keys present are touched."""
+    sets, args = [], {"c": circulation_id, "s": schedule_id, "w": who}
+
+    if "name" in body:
+        n = (body.get("name") or "").strip()
+        if not n:
+            raise ValueError("A circulation needs a name.")
+        clash = pg.execute(text("""
+            SELECT 1 FROM minehub.report_circulation
+             WHERE schedule_id = :s AND circulation_id <> :c
+               AND lower(btrim(name)) = lower(btrim(:n))"""),
+            {"s": schedule_id, "c": circulation_id, "n": n}).scalar()
+        if clash:
+            raise ValueError(f"There is already a circulation called {n}.")
+        sets.append("name = :n"); args["n"] = n
+
+    if "subject" in body:
+        sets.append("subject = :sub")
+        args["sub"] = report_message.validate(
+            body.get("subject"), what="subject", limit=report_message.MAX_SUBJECT)
+
+    if "body_html" in body:
+        sets.append("body_html = :bod")
+        args["bod"] = report_message.validate(
+            body.get("body_html"), what="covering note", limit=report_message.MAX_BODY)
+
+    if "enabled" in body:
+        sets.append("enabled = :en"); args["en"] = bool(body.get("enabled"))
+
+    if not sets:
+        return one_circulation(pg, schedule_id, circulation_id)
+
+    sets += ["updated_by = :w", "updated_at = now()"]
+    n_ = pg.execute(text(
+        f"UPDATE minehub.report_circulation SET {', '.join(sets)} "
+        "WHERE circulation_id = :c AND schedule_id = :s"), args).rowcount
+    pg.commit()
+    if not n_:
+        raise ValueError("That circulation does not belong to this report.")
+    return one_circulation(pg, schedule_id, circulation_id)
+
+
+def one_circulation(pg: Session, schedule_id: int, circulation_id: int) -> dict:
+    row = pg.execute(text("""
+        SELECT circulation_id, name, subject, body_html, sort_order, enabled,
+               created_by, created_at, updated_by, updated_at
+          FROM minehub.report_circulation
+         WHERE circulation_id = :c AND schedule_id = :s"""),
+        {"c": circulation_id, "s": schedule_id}).mappings().first()
+    if not row:
+        raise ValueError("No such circulation on this report.")
+    return dict(row)
+
+
+def remove_circulation(pg: Session, schedule_id: int, circulation_id: int) -> dict:
+    """Delete a circulation. Its recipients go with it, by ON DELETE CASCADE.
+
+    THE LAST ONE CANNOT GO. A report with no circulation has nowhere to put a
+    recipient, and the screen would offer an Add button that could not work.
+    Switch it off instead -- `enabled` exists for exactly that.
+    """
+    left = pg.execute(text(
+        "SELECT count(*) FROM minehub.report_circulation WHERE schedule_id = :s"),
+        {"s": schedule_id}).scalar()
+    if left <= 1:
+        raise ValueError(
+            "This is the only circulation. Switch it off rather than deleting "
+            "it — a report with none has nowhere to put a recipient.")
+    people = pg.execute(text(
+        "SELECT count(*) FROM minehub.report_recipient "
+        "WHERE circulation_id = :c AND active"), {"c": circulation_id}).scalar()
+    n = pg.execute(text(
+        "DELETE FROM minehub.report_circulation "
+        "WHERE circulation_id = :c AND schedule_id = :s"),
+        {"c": circulation_id, "s": schedule_id}).rowcount
+    pg.commit()
+    if not n:
+        raise ValueError("That circulation does not belong to this report.")
+    return {"ok": True, "removed_people": people}
+
+
+def set_circulation(pg: Session, schedule_id: int, recipient_id: int,
+                    circulation_id: int, who: str) -> dict:
+    """Move somebody to another circulation -- i.e. onto a different mail."""
+    owner = pg.execute(text(
+        "SELECT schedule_id FROM minehub.report_circulation "
+        "WHERE circulation_id = :c"), {"c": circulation_id}).scalar()
+    if owner != schedule_id:
+        raise ValueError("That circulation belongs to a different report.")
+    n = pg.execute(text("""
+        UPDATE minehub.report_recipient SET circulation_id = :c
+         WHERE recipient_id = :r AND schedule_id = :s AND active"""),
+        {"c": circulation_id, "r": recipient_id, "s": schedule_id}).rowcount
+    pg.commit()
+    if not n:
+        raise ValueError("That recipient is not on the list.")
+    return {"recipient_id": recipient_id, "circulation_id": circulation_id}
 
 
 # ---------------------------------------------------------------------- runs

@@ -2614,6 +2614,14 @@ export default function ExecutiveSummarySection() {
           onClick={handleHtml}
           disabled={q.isLoading || busy || !d}
           data-export-hide
+          /* THE HOOK THE SCHEDULED RENDERER CLICKS. Not a class name and not
+             the button's text, either of which a restyle or a reword would
+             break silently at 10:30 with nobody watching. The renderer presses
+             the control a person presses, deliberately: a separate code path
+             for the unattended send is one that can drift from the one people
+             use. See backend/app/services/report_render.py. */
+          data-export-trigger="executive-summary"
+          data-export-state={htmlDone ? "done" : busy || q.isLoading || !d ? "busy" : "ready"}
           title="Download the Executive Summary as a self-contained HTML file"
           className={`
             shrink-0 flex items-center gap-[6px] px-3 py-1.5 rounded

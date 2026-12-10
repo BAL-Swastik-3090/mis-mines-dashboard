@@ -102,7 +102,7 @@ from app.services.despatch_grade import (
 from app.services.plant_output import _totals as _plant_totals, get_plant_output
 from app.services.quality_e2e import mine_assay_by_consignment
 from app.services.sap_movement import PRODUCTION_QTY
-from app.services.sap_source import sap_session
+from app.services.sap_source import sap_rows, sap_session
 
 # The four rows of every grade table on the sheet, in its order.
 GRADES: tuple[tuple[str, str], ...] = (
@@ -741,7 +741,7 @@ def sap_arrivals(db: Session, today: date,
     # day — the ore grades are summed back together because the mine entered
     # one ore figure and the comparison has to be like for like.
     sap: dict[tuple[date, str], float] = {}
-    for r in db.execute(text(f"""
+    for r in sap_rows(db, text(f"""
             SELECT POSTING_DATE AS d,
                    SUM(CASE WHEN PLANT = :mine AND MATERIAL_NO IN
                             (:hg, :mg, :lg) THEN ({PRODUCTION_QTY}) ELSE 0 END) AS ore,

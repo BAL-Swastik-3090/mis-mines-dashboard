@@ -120,6 +120,23 @@ class Settings(BaseSettings):
     # an unset allowlist is a missing decision, not permission.
     report_email_domains: str = Field(default="balasorealloys.com")
 
+    # Where the renderer opens the dashboard. Its OWN address, reached over the
+    # compose network -- never a URL a caller supplies. A scheduler that
+    # fetches whatever address it is handed is an SSRF engine pointed at the
+    # inside of the network.
+    report_dashboard_url: str = Field(default="http://localhost:3333")
+
+    # Whose permissions the render runs with. Empty means "the person who last
+    # saved the schedule", which is the safer default: the mail can then never
+    # contain more than that person could see on their own screen. Set this
+    # only if the mine would rather name a service account.
+    report_bot_emp_id: str = Field(default="")
+
+    # How often the reporter wakes to see whether the send time has arrived.
+    # Sixty seconds is fine: the window is a minute wide and a missed minute is
+    # recovered by the catch-up below, not by polling harder.
+    report_tick_seconds: int = Field(default=60)
+
     class Config:
         env_file = str(_ENV_FILE)
         env_file_encoding = "utf-8"
