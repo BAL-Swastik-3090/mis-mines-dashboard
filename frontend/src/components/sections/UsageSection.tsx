@@ -132,16 +132,75 @@ const WEEK = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /** Screens grouped the way somebody thinks about the platform. "Equipment 360
  *  had 284 views" is a fact about a page; "the registers had 431" is a fact
- *  about a part of the job. */
+ *  about a part of the job.
+ *
+ *  THE GROUPS MIRROR THE SIDEBAR, deliberately. A reader comparing this chart
+ *  against the rail they navigate by should find the same shape in both; a
+ *  second opinion about what belongs together would make the two disagree and
+ *  neither would be wrong.
+ *
+ *  EVERY PAGE IS NAMED. Until December 2026 this map held eighteen entries
+ *  while fifty-one pages were being recorded, and the thirty-three missing
+ *  ones fell to "Other" -- including Executive Summary, the single most-read
+ *  screen on the platform at 2,992 views. "Other" was not a small remainder,
+ *  it was the largest module on the chart, and every named module was
+ *  reported lower than it really was.
+ *
+ *  So when a page is added, add it here. What is left in "Other" is then a
+ *  real signal: a path being recorded that is not a page of this application.
+ */
 const MODULE: Record<string, string> = {
   "/": "MIS", "/mis": "MIS",
-  "/oee": "Dashboards", "/intelligence": "Dashboards", "/market": "Dashboards",
-  "/fuel-management": "Dashboards", "/ev-tracking": "Dashboards",
+
+  // The flat list at the top of the rail: what people read, as opposed to
+  // what they fill in or administer.
+  "/executive-summary": "Dashboards",
+  "/equipment-availability": "Dashboards",
   "/weather": "Dashboards",
-  "/minehub": "Registers", "/manpower": "Registers", "/organisation": "Registers",
-  "/operations": "Operations", "/workforce": "Operations", "/capacity": "Operations",
-  "/gate": "Operations", "/weighbridge": "Operations",
+  "/oee": "Dashboards",
+  "/lcm": "Dashboards",
+  "/intelligence": "Dashboards",
+  "/amira": "Dashboards",
+  "/six-sigma": "Dashboards",
+  "/hourly-mis": "Dashboards",
+  "/market": "Dashboards",
+  "/fuel-management": "Dashboards",
+  "/ev-tracking": "Dashboards",
+  "/product-costing": "Dashboards",
+
+  // Its own module rather than a fourteenth dashboard: following a
+  // requisition to payment is a different job, done by different people,
+  // and folded into Dashboards nobody could ever ask how much it is used.
+  "/pr-po": "Procurement",
+
+  "/minehub": "Registers", "/manpower": "Registers",
+  "/organisation": "Registers",
+
+  "/operations": "Operations", "/workforce": "Operations",
+  "/capacity": "Operations", "/gate": "Operations",
+  "/weighbridge": "Operations", "/weighbridge-sap": "Operations",
+
+  // The sidebar's three grouped sections, kept as three modules. Rolling
+  // them together would answer "how much typing happens here" but lose the
+  // thing worth knowing, which is which of the three is actually used.
+  "/hoto-board": "Handover", "/hoto-register": "Handover",
+  "/hoto-defects": "Handover", "/hoto-checklists": "Handover",
+  "/hoto-devices": "Handover", "/hoto-stickers": "Handover",
+  "/hoto-app": "Handover",
+
+  "/plan-despatch": "Plans", "/plan-cobp": "Plans",
+  "/plan-excavation": "Plans", "/plan-faces": "Plans",
+
+  "/entry-prev-day": "Daily Entry", "/entry-stock": "Daily Entry",
+  "/entry-reserve": "Daily Entry", "/entry-rom": "Daily Entry",
+  "/entry-rom-stack": "Daily Entry", "/entry-desilting": "Daily Entry",
+  "/entry-oee-master": "Daily Entry", "/entry-shifting-actual": "Daily Entry",
+  "/entry-shifting-plan": "Daily Entry", "/entry-dewatering": "Daily Entry",
+  "/entry-hourly": "Daily Entry", "/entry-dsr": "Daily Entry",
+  "/entry-fecr-rate": "Daily Entry",
+
   "/access-control": "Administration", "/usage": "Administration",
+  "/data-health": "Administration",
 };
 
 /** How often somebody came, in bands. The thresholds are printed beside each
