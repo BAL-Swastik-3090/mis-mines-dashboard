@@ -108,6 +108,13 @@ def list_units(request: Request, include_inactive: bool = Query(True), pg: Sessi
     return _read(lambda: {"units": svc.units(pg, None, None, include_inactive) if svc.ready(pg) else []})
 
 
+@router.get("/master-machines")
+def list_master_machines(request: Request, pg: Session = Depends(get_minehub_db)) -> dict:
+    """The Equipment master (Equipment 360): the only machines the sheet may list."""
+    perm.require(request, MANAGE, "manage the daily shift report's machine list")
+    return _read(lambda: {"machines": svc.master_machines(pg)})
+
+
 @router.post("/units")
 def add_unit(request: Request, body: dict = Body(...), pg: Session = Depends(get_minehub_db)) -> dict:
     perm.require(request, MANAGE, "manage the daily shift report's machine list")

@@ -31,6 +31,14 @@ interface Shift { code: string; name: string; start: string; end: string; hours:
 interface Unit {
   unit_id: number; section: "EQUIPMENT" | "DUMPER"; party: string | null; name: string;
   name_shift_log: string | null; sort_order: number; is_active: boolean;
+  /** The machine in the Equipment master (Equipment 360) this row is. */
+  asset_id?: number | null; asset_ref?: string | null;
+}
+/** A machine in the Equipment master, as the machine list's picker offers it. */
+interface MasterMachine {
+  asset_id: number; asset_ref: string | null; fleet_code: string | null; label: string;
+  type_name: string | null; owner: string | null; status: string; registration_no: string | null;
+  in_fleet: boolean; on_sheet: { unit_id: number; name: string; section: string } | null;
 }
 interface MatCol { code: string; label: string; uom: string; for_equipment: boolean; for_dumper: boolean }
 interface LossCol { code: string; label: string; loss_type: string | null }
@@ -442,8 +450,8 @@ export default function DailyShiftReportEntry({
         <span className="font-condensed font-bold text-[13px] text-navy tracking-widest uppercase">Enter Daily Shift Report</span>
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           {canEdit && f && (
-            <button type="button" onClick={carryOmr} className={btn} title="Fill empty OMRs with each machine's previous closing reading">
-              <Undo2 size={13} /> Carry OMR from previous shift
+            <button type="button" onClick={carryOmr} className={btn} title="Copies each machine's CMR (closing reading) from the previous shift into this shift's empty OMR cells">
+              <Undo2 size={13} /> Carry CMR from previous shift
             </button>
           )}
           {f && (
@@ -569,7 +577,7 @@ export default function DailyShiftReportEntry({
         ) : f && (
           <>
             {/* ── equipment block ────────────────────────────────────────── */}
-            <div ref={eqGrid} className="max-h-[60vh] overflow-auto border-l border-t border-[#bfbfbf]">
+            <div ref={eqGrid} className="isolate max-h-[60vh] overflow-auto border-l border-t border-[#bfbfbf]">
               <table className="border-separate border-spacing-0 text-[12px] bg-white">
                 <thead className="sticky top-0 z-20">
                   <tr>
@@ -609,7 +617,7 @@ export default function DailyShiftReportEntry({
                         <td className={`${gl} sticky left-0 z-10 bg-white text-center text-[#595959]`}>{r + 1}</td>
                         {input("E", r, 0, u)}
                         <td className={`${gl} sticky left-[34px] z-10 bg-white px-1.5 font-semibold text-navy whitespace-nowrap`}
-                            title={u.name_shift_log ? `Shift log: ${u.name_shift_log}` : undefined}>{u.name}</td>
+                            title={u.asset_ref ? `Equipment 360: ${u.asset_ref}` : "Not linked to the Equipment master"}>{u.name}</td>
                         {input("E", r, 1, u)}
                         {input("E", r, 2, u)}
                         <td className={calcCls}>{run != null ? fmt(run) : ""}</td>
@@ -657,7 +665,7 @@ export default function DailyShiftReportEntry({
 
             {/* ── dumper block ───────────────────────────────────────────── */}
             {dmUnits.length > 0 && (
-              <div ref={dmGrid} className="max-h-[50vh] overflow-auto border-l border-t border-[#bfbfbf] inline-block max-w-full align-top">
+              <div ref={dmGrid} className="isolate max-h-[50vh] overflow-auto border-l border-t border-[#bfbfbf] inline-block max-w-full align-top">
                 <table className="border-separate border-spacing-0 text-[12px] bg-white">
                   <thead className="sticky top-0 z-20">
                     <tr>
@@ -677,7 +685,7 @@ export default function DailyShiftReportEntry({
                         <tr key={u.unit_id} className={!u.is_active ? "opacity-60" : ""}>
                           <td className={`${gl} sticky left-0 z-10 bg-white text-center text-[#595959]`}>{r + 1}</td>
                           <td className={`${gl} sticky left-[34px] z-10 bg-white px-1.5 font-semibold text-navy whitespace-nowrap`}
-                              title={[u.party, u.name_shift_log ? `Shift log: ${u.name_shift_log}` : null].filter(Boolean).join(" · ") || undefined}>
+                              title={[u.party, u.asset_ref ? `Equipment 360: ${u.asset_ref}` : null].filter(Boolean).join(" · ") || undefined}>
                             {u.name}{u.party && <span className="ml-1 text-[10px] font-normal text-[#7f7f7f]">{u.party}</span>}
                           </td>
                           {input("D", r, 0, u)}
@@ -806,32 +814,60 @@ function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Pro
     queryFn: async () => (await api.get("/daily-shift-report/units", { params: { include_inactive: true } })).data,
     staleTime: 10 * 1000,
   });
+  // The Equipment master (Equipment 360): a machine goes on the sheet only as one of these.
+  const mq = useQuery<{ machines: MasterMachine[] }>({
+    queryKey: ["daily-shift-report", "master-machines"],
+    queryFn: async () => (await api.get("/daily-shift-report/master-machines")).data,
+    staleTime: 10 * 1000,
+  });
   const [section, setSection] = useState<"EQUIPMENT" | "DUMPER" | "LOCATIONS" | "REMARK">("EQUIPMENT");
-  const [draft, setDraft] = useState({ name: "", party: "", name_shift_log: "" });
-  const [edit, setEdit] = useState<Record<number, { name?: string; party?: string; name_shift_log?: string; sort_order?: string }>>({});
+  const [draft, setDraft] = useState({ asset_id: "" });
+  const [edit, setEdit] = useState<Record<number, { asset_id?: string; sort_order?: string }>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string[]>([]);
 
   const list = (lq.data?.units ?? []).filter((u) => u.section === section);
+  const machines = useMemo(() => mq.data?.machines ?? [], [mq.data]);
+  const byId = useMemo(() => new Map(machines.map((m) => [m.asset_id, m])), [machines]);
+  const unlinked = list.filter((u) => u.is_active && u.asset_id == null).length;
+  /** The picker for one row: machines still in the fleet and not on another
+   *  row of the sheet, grouped by type — plus the row's own machine. */
+  const options = (own: number | null | undefined, unitId: number | null) => {
+    const groups = new Map<string, MasterMachine[]>();
+    for (const m of machines) {
+      const mine = own != null && m.asset_id === own;
+      if (!mine && (!m.in_fleet || (m.on_sheet && m.on_sheet.unit_id !== unitId))) continue;
+      const g = m.type_name ?? "Other";
+      groups.set(g, [...(groups.get(g) ?? []), m]);
+    }
+    return [...groups.entries()].map(([g, ms]) => (
+      <optgroup key={g} label={g}>
+        {ms.map((m) => (
+          <option key={m.asset_id} value={m.asset_id}>
+            {m.label}{m.fleet_code && m.fleet_code !== m.label ? ` · ${m.fleet_code}` : ""} · {m.owner ?? "—"}
+            {m.asset_ref ? ` · ${m.asset_ref}` : ""}{m.in_fleet ? "" : ` (${m.status.toLowerCase()})`}
+          </option>
+        ))}
+      </optgroup>
+    ));
+  };
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key); setErr([]);
-    try { await fn(); await lq.refetch(); await onChanged(); }
+    try { await fn(); await lq.refetch(); await mq.refetch(); await onChanged(); }
     catch (e) { setErr(apiProblem(e, "The change was not saved.")); }
     finally { setBusy(null); }
   };
   const add = () => run("add", async () => {
-    await api.post("/daily-shift-report/units", {
-      section, name: draft.name, party: draft.party || null, name_shift_log: draft.name_shift_log || null,
-    });
-    setDraft({ name: "", party: "", name_shift_log: "" });
+    // Name and party are the Equipment master's: only the machine is sent.
+    await api.post("/daily-shift-report/units", { section, asset_id: Number(draft.asset_id) });
+    setDraft({ asset_id: "" });
   });
+  const draftM = draft.asset_id ? byId.get(Number(draft.asset_id)) : undefined;
   const saveRow = (u: Unit) => {
     const e = edit[u.unit_id];
     if (!e) return;
     const body: Record<string, unknown> = {};
-    if (e.name != null) body.name = e.name;
-    if (e.party != null) body.party = e.party || null;
-    if (e.name_shift_log != null) body.name_shift_log = e.name_shift_log || null;
+    if (e.asset_id) body.asset_id = Number(e.asset_id);
     if (e.sort_order != null) body.sort_order = e.sort_order;
     void run(`u${u.unit_id}`, async () => {
       await api.patch(`/daily-shift-report/units/${u.unit_id}`, body);
@@ -855,9 +891,16 @@ function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Pro
             ? "The Location column takes only these names. A location is never deleted — retire it and it leaves the dropdown, but filed shifts keep it."
             : section === "REMARK"
             ? "The REMARKS:- line shown under every shift and printed in the Excel download."
-            : <>A machine is never deleted — retire it and it leaves the sheet, but its filed shifts keep it. &quot;Shift-log name&quot; links it to IMOS.</>}
+            : <>Every machine is picked from the Equipment master — one not there must be registered in Equipment 360 first.
+                Name and party come from Equipment 360 (nickname, and supplier or hiring contractor) — change them there.
+                A machine is never deleted — retire it and it leaves the sheet, but its filed shifts keep it.</>}
         </span>
       </div>
+      {(section === "EQUIPMENT" || section === "DUMPER") && unlinked > 0 && (
+        <p className="mb-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+          {unlinked} machine{unlinked === 1 ? " is" : "s are"} not linked to the Equipment master yet (amber below). Pick each one&apos;s machine and press Save.
+        </p>
+      )}
       {section === "REMARK" ? <RemarkEditor value={fixedRemark} onChanged={onChanged} />
         : section === "LOCATIONS" ? <LocationsList onChanged={onChanged} /> : <>
       {err.length > 0 && <ul className="mb-2 list-disc pl-4">{err.map((x) => <li key={x} className="text-[11px] text-danger">{x}</li>)}</ul>}
@@ -869,9 +912,9 @@ function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Pro
             <thead className="sticky top-0 bg-[#9bc2e6] text-[#0b2545]">
               <tr>
                 <th className="px-1.5 py-1 text-left w-[60px]">Order</th>
-                <th className="px-1.5 py-1 text-left">Name</th>
-                <th className="px-1.5 py-1 text-left w-[110px]">Party</th>
-                <th className="px-1.5 py-1 text-left">Shift-log name</th>
+                <th className="px-1.5 py-1 text-left w-[380px]">Equipment master</th>
+                <th className="px-1.5 py-1 text-left">Name on the sheet</th>
+                <th className="px-1.5 py-1 text-left w-[160px]">Party</th>
                 <th className="px-1.5 py-1 w-[150px]" />
               </tr>
             </thead>
@@ -879,12 +922,26 @@ function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Pro
               {list.map((u) => {
                 const e = edit[u.unit_id] ?? {};
                 const set = (k: keyof typeof e, v: string) => setEdit((p) => ({ ...p, [u.unit_id]: { ...p[u.unit_id], [k]: v } }));
+                // What the sheet will show: the picked machine's master values (live).
+                const picked = e.asset_id ? byId.get(Number(e.asset_id)) : undefined;
+                const linked = u.asset_id != null || !!picked;
                 return (
                   <tr key={u.unit_id} className={`border-t border-[#eee] ${u.is_active ? "" : "opacity-50"}`}>
                     <td className="px-1.5 py-0.5"><input className={fld} value={e.sort_order ?? String(u.sort_order)} onChange={(x) => set("sort_order", x.target.value)} /></td>
-                    <td className="px-1.5 py-0.5"><input className={fld} value={e.name ?? u.name} onChange={(x) => set("name", x.target.value)} /></td>
-                    <td className="px-1.5 py-0.5"><input className={fld} value={e.party ?? (u.party ?? "")} onChange={(x) => set("party", x.target.value)} /></td>
-                    <td className="px-1.5 py-0.5"><input className={fld} value={e.name_shift_log ?? (u.name_shift_log ?? "")} onChange={(x) => set("name_shift_log", x.target.value)} /></td>
+                    <td className="px-1.5 py-0.5">
+                      <select className={`${fld} ${(e.asset_id ?? u.asset_id) == null || (e.asset_id ?? String(u.asset_id ?? "")) === "" ? "bg-amber-50 border-amber-300" : "bg-white"}`}
+                              value={e.asset_id ?? (u.asset_id != null ? String(u.asset_id) : "")}
+                              title={u.asset_id != null ? byId.get(u.asset_id)?.registration_no ?? undefined : "Not linked to the Equipment master"}
+                              onChange={(x) => set("asset_id", x.target.value)}>
+                        {u.asset_id == null && <option value="">— not linked — pick the machine</option>}
+                        {options(u.asset_id, u.unit_id)}
+                      </select>
+                    </td>
+                    <td className="px-1.5 py-0.5 font-semibold text-[#0b2545]">
+                      {picked ? picked.label : u.name}
+                      {!linked && <span className="ml-1.5 text-[10px] font-normal text-amber-700">(old sheet name — pick its machine)</span>}
+                    </td>
+                    <td className="px-1.5 py-0.5 text-[#404040]">{picked ? (picked.owner ?? "—") : (u.party ?? "—")}</td>
                     <td className="px-1.5 py-0.5 text-right whitespace-nowrap">
                       {edit[u.unit_id] && (
                         <button type="button" disabled={busy != null} onClick={() => saveRow(u)}
@@ -901,11 +958,17 @@ function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Pro
               })}
               <tr className="border-t border-[#d4d4d4] bg-[#f6faf6]">
                 <td className="px-1.5 py-1 text-[10.5px] text-txt-muted">new</td>
-                <td className="px-1.5 py-1"><input className={fld} placeholder="Name as on the sheet" value={draft.name} onChange={(x) => setDraft((d) => ({ ...d, name: x.target.value }))} /></td>
-                <td className="px-1.5 py-1"><input className={fld} placeholder="Party" value={draft.party} onChange={(x) => setDraft((d) => ({ ...d, party: x.target.value }))} /></td>
-                <td className="px-1.5 py-1"><input className={fld} placeholder="Name in IMOS shift log (optional)" value={draft.name_shift_log} onChange={(x) => setDraft((d) => ({ ...d, name_shift_log: x.target.value }))} /></td>
+                <td className="px-1.5 py-1">
+                  <select className={`${fld} bg-white`} value={draft.asset_id} onChange={(x) => setDraft({ asset_id: x.target.value })}>
+                    <option value="">{mq.isLoading ? "Reading the Equipment master…" : "Pick from the Equipment master…"}</option>
+                    {options(null, null)}
+                  </select>
+                </td>
+                <td className="px-1.5 py-1 font-semibold text-[#0b2545]">{draftM?.label ?? <span className="font-normal text-txt-muted">from the master</span>}</td>
+                <td className="px-1.5 py-1 text-[#404040]">{draftM ? (draftM.owner ?? "—") : ""}</td>
                 <td className="px-1.5 py-1 text-right">
-                  <button type="button" disabled={busy != null || !draft.name.trim()} onClick={() => void add()}
+                  <button type="button" disabled={busy != null || !draft.asset_id} onClick={() => void add()}
+                          title={draft.asset_id ? undefined : "Pick the machine from the Equipment master first"}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#217346] text-white text-[11px] font-semibold disabled:opacity-40">
                     {busy === "add" ? <Loader2 size={10} className="animate-spin" /> : <Plus size={11} />} Add
                   </button>

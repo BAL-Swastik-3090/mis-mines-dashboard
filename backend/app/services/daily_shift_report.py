@@ -112,11 +112,19 @@ def _shift(pg: Session, d: date, code: str) -> dict:
 # ── masters ─────────────────────────────────────────────────────────────────
 def units(pg: Session, d: date | None = None, shift: str | None = None, include_inactive: bool = False) -> list[dict]:
     """The sheet's machines and dumpers in its order: the active ones, plus any
-    with figures on the shift shown -- retiring a unit must not hide them."""
+    with figures on the shift shown -- retiring a unit must not hide them.
+
+    A row linked to the Equipment master shows the master's nickname and party,
+    read live, so a change in Equipment 360 shows here at once. The stored name
+    and party are only the fallback for a row not linked yet."""
     return _rows(pg, f"""
-        SELECT u.unit_id, u.section, u.party, u.name, u.name_shift_log, u.sort_order, u.is_active,
-               u.asset_id, u.oee_equip_id
+        SELECT u.unit_id, u.section,
+               COALESCE(m.owner, u.party) AS party,
+               COALESCE(m.label, u.name) AS name,
+               u.name_shift_log, u.sort_order, u.is_active,
+               u.asset_id, u.oee_equip_id, m.asset_ref, m.registration_no
           FROM minehub.dsr_unit u
+          LEFT JOIN ({_ASSET_SQL}) m ON m.asset_id = u.asset_id
          WHERE {"TRUE" if include_inactive else "u.is_active"}
             OR (CAST(:d AS date) IS NOT NULL AND EXISTS (
                   SELECT 1 FROM minehub.dsr_unit_shift s
@@ -486,9 +494,11 @@ def save(pg: Session, d: date, code: str, body: dict, actor: str) -> dict:
 
 def history(pg: Session, d: date, code: str, limit: int) -> list[dict]:
     _require_ready(pg)
-    return [{**r, "entry_date": r["entry_date"].isoformat() if r["entry_date"] else None} for r in _rows(pg, """
-        SELECT u.name AS unit_name, u.party, l.field, l.action, l.old_value, l.new_value, l.entry_id, l.entry_date
+    return [{**r, "entry_date": r["entry_date"].isoformat() if r["entry_date"] else None} for r in _rows(pg, f"""
+        SELECT COALESCE(m.label, u.name) AS unit_name, COALESCE(m.owner, u.party) AS party,
+               l.field, l.action, l.old_value, l.new_value, l.entry_id, l.entry_date
           FROM minehub.dsr_log l LEFT JOIN minehub.dsr_unit u ON u.unit_id = l.unit_id
+          LEFT JOIN ({_ASSET_SQL}) m ON m.asset_id = u.asset_id
          WHERE l.report_date = :d AND l.shift_code = :s
          ORDER BY l.entry_date DESC, l.log_id DESC LIMIT :n""", {"d": d, "s": code, "n": limit})]
 
@@ -516,12 +526,36 @@ def _unit_problems(pg: Session, body: dict, unit: int | None) -> tuple[dict, lis
             problems.append("Order must be a whole number.")
     if "is_active" in body:
         out["is_active"] = bool(body["is_active"])
+    if body.get("asset_id") not in (None, ""):
+        a = _master_machine(pg, body["asset_id"])
+        if a is None:
+            problems.append("Pick the machine from the Equipment master.")
+        else:
+            if a["status"] in RETIRED_ASSET_STATUS:
+                problems.append(f"{a['label']} is {a['status'].lower()} in the Equipment master and cannot go on the sheet.")
+            other = _rows(pg, """SELECT name, section FROM minehub.dsr_unit
+                                  WHERE asset_id = :a AND is_active AND unit_id IS DISTINCT FROM :u""",
+                          {"a": a["asset_id"], "u": unit})
+            if other:
+                problems.append(f"{a['label']} is already on the sheet as {other[0]['name']} "
+                                f"({'Dumpers' if other[0]['section'] == 'DUMPER' else 'Equipment'}).")
+            out["asset_id"] = a["asset_id"]
+            out["_asset"] = a
     return out, problems
 
 
 def add_unit(pg: Session, body: dict, actor: str) -> dict:
     _require_ready(pg)
     vals, problems = _unit_problems(pg, body, None)
+    a = vals.pop("_asset", None)
+    if body.get("asset_id") in (None, ""):
+        problems.append("Pick the machine from the Equipment master. A machine that is not there "
+                        "must be registered in Equipment 360 first.")
+    if a is not None:
+        # The name and party ARE the master's (read live by units()); the copy
+        # kept here is only a fallback should the link ever be lost.
+        vals["name"] = (a["label"] or "")[:80]
+        vals["party"] = (a["owner"] or "")[:60] or None
     if not vals.get("name") or not vals.get("section"):
         problems.append("A machine needs a section and a name.")
     if not actor:
@@ -532,19 +566,18 @@ def add_unit(pg: Session, body: dict, actor: str) -> dict:
     if so is None:
         so = (pg.execute(text("SELECT COALESCE(max(sort_order), 0) + 10 FROM minehub.dsr_unit WHERE section = :s"),
                          {"s": vals["section"]}).scalar_one())
-    dup = _rows(pg, """SELECT unit_id, is_active FROM minehub.dsr_unit
-                        WHERE section = :s AND lower(btrim(COALESCE(party, ''))) = lower(btrim(COALESCE(:p, '')))
-                          AND lower(btrim(name)) = lower(btrim(:n))""",
-                {"s": vals["section"], "p": vals.get("party"), "n": vals["name"]})
+    dup = _rows(pg, """SELECT unit_id FROM minehub.dsr_unit WHERE asset_id = :a AND NOT is_active""",
+                {"a": vals.get("asset_id")})
     if dup:
-        raise DsrError([f"{vals['name']} is already on the list{'' if dup[0]['is_active'] else ' (retired — bring it back instead)'}."])
+        raise DsrError([f"{vals['name']} is already on the list (retired — bring it back instead)."])
     uid = pg.execute(text("""
-        INSERT INTO minehub.dsr_unit (section, party, name, name_shift_log, sort_order, entry_id, updated_by)
-        VALUES (:sec, :p, :n, :l, :so, :e, :e) RETURNING unit_id"""),
+        INSERT INTO minehub.dsr_unit (section, party, name, name_shift_log, sort_order, asset_id, entry_id, updated_by)
+        VALUES (:sec, :p, :n, :l, :so, :a, :e, :e) RETURNING unit_id"""),
         {"sec": vals["section"], "p": vals.get("party"), "n": vals["name"], "l": vals.get("name_shift_log"),
-         "so": so, "e": actor}).scalar_one()
+         "so": so, "a": vals.get("asset_id"), "e": actor}).scalar_one()
     _link(pg, uid)
-    _log(pg, None, None, uid, "UNIT", "INSERT", None, f"{vals['section']} · {vals.get('party') or '—'} · {vals['name']}", actor)
+    _log(pg, None, None, uid, "UNIT", "INSERT", None,
+         f"{vals['section']} · {vals.get('party') or '—'} · {vals['name']} · {a['asset_ref'] if a else '—'}", actor)
     return {"unit_id": uid}
 
 
@@ -554,7 +587,19 @@ def update_unit(pg: Session, uid: int, body: dict, actor: str) -> dict:
     if not cur:
         raise DsrError(["Unknown machine."])
     vals, problems = _unit_problems(pg, body, uid)
+    a = vals.pop("_asset", None)
     vals.pop("section", None)   # a machine does not change block; retire it and add it to the other
+    if a is not None or cur[0]["asset_id"] is not None:
+        # A linked row takes its name and party from the Equipment master only.
+        vals.pop("name", None)
+        vals.pop("party", None)
+        if a is not None:
+            vals["name"] = (a["label"] or "")[:80]
+            vals["party"] = (a["owner"] or "")[:60] or None
+    if "asset_id" in body and body["asset_id"] in (None, ""):
+        problems.append("A machine stays linked to the Equipment master; pick another machine instead.")
+    if vals.get("is_active") and not cur[0]["is_active"] and not (vals.get("asset_id") or cur[0]["asset_id"]):
+        problems.append("Link it to a machine in the Equipment master before bringing it back.")
     if not actor:
         problems.append("The change has no signed-in author.")
     if problems:
@@ -572,11 +617,11 @@ def update_unit(pg: Session, uid: int, body: dict, actor: str) -> dict:
 
 
 def _link(pg: Session, uid: int) -> None:
-    """Tie a unit to the portal's asset and OEE masters by its shift-log name."""
+    """Tie a unit to the OEE master by its shift-log name. The Equipment master
+    machine (asset_id) is picked by hand and is never overwritten here."""
     pg.execute(text("""
         UPDATE minehub.dsr_unit u
-           SET asset_id = (SELECT a.asset_id FROM minehub.asset a WHERE upper(a.fleet_code) = upper(u.name_shift_log) LIMIT 1),
-               oee_equip_id = (SELECT m.id FROM minehub.oee_equip_master m
+           SET oee_equip_id = (SELECT m.id FROM minehub.oee_equip_master m
                                 WHERE upper(btrim(m.name_shift_log)) = upper(btrim(u.name_shift_log)) LIMIT 1)
          WHERE u.unit_id = :u"""), {"u": uid})
 
@@ -698,3 +743,45 @@ def set_fixed_remark(pg: Session, body: dict, actor: str) -> dict:
                {"v": v, "e": actor})
     _log(pg, None, None, None, "FIXED_REMARK", "UPDATE" if was is not None else "INSERT", was, v, actor)
     return {"action": "saved"}
+
+
+# ── the Equipment master (Equipment 360) ────────────────────────────────────
+# The portal's own rule for a machine that has left the fleet for good
+# (productivity.py, workforce.py): it cannot be put on the sheet.
+RETIRED_ASSET_STATUS = ("DISPOSED", "SCRAPPED", "CANNIBALISED")
+
+_ASSET_SQL = """
+    SELECT a.asset_id, a.asset_ref, a.fleet_code, a.nickname, a.registration_no, a.status, a.ownership,
+           t.name AS type_name,
+           COALESCE(NULLIF(btrim(a.nickname), ''), a.fleet_code) AS label,
+           -- The party the sheet prints: a hired machine's owner (the contractor),
+           -- otherwise the Supplier set in Equipment 360.
+           COALESCE(CASE WHEN a.ownership = 'HIRED' THEN p.display_name END,
+                    sp.display_name, p.display_name,
+                    CASE WHEN a.ownership = 'OWN' THEN 'BAL' END) AS owner
+      FROM minehub.asset a
+      LEFT JOIN minehub.asset_type t ON t.asset_type_id = a.asset_type_id
+      LEFT JOIN minehub.party p      ON p.party_id = a.owner_party_id
+      LEFT JOIN minehub.party sp     ON sp.party_id = a.supplier_party_id"""
+
+
+def _master_machine(pg: Session, asset_id: Any) -> dict | None:
+    try:
+        aid = int(asset_id)
+    except (TypeError, ValueError):
+        return None
+    r = _rows(pg, _ASSET_SQL + " WHERE a.asset_id = :a", {"a": aid})
+    return r[0] if r else None
+
+
+def master_machines(pg: Session) -> list[dict]:
+    """Every machine in the Equipment master, with the sheet row it is on (if
+    any). The picker offers the ones still in the fleet and not yet on the sheet."""
+    rows = _rows(pg, _ASSET_SQL + " ORDER BY t.name NULLS LAST, label")
+    on = {r["asset_id"]: r for r in _rows(pg, """SELECT asset_id, unit_id, name, section FROM minehub.dsr_unit
+                                                  WHERE asset_id IS NOT NULL AND is_active""")}
+    for r in rows:
+        u = on.get(r["asset_id"])
+        r["in_fleet"] = r["status"] not in RETIRED_ASSET_STATUS
+        r["on_sheet"] = {"unit_id": u["unit_id"], "name": u["name"], "section": u["section"]} if u else None
+    return rows
