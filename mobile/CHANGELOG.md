@@ -6,12 +6,18 @@ publishing it.
 
 Each new version needs a higher build: raise `version` and `android.versionCode`
 in `app.json` before building (`python scripts/build_local_apk.py` copies them
-into the Android build).
+into the Android build). That script builds the release. A test build for a
+laptop needs `--dev`, comes out as `hoto-local-dev.apk`, and is never published.
 
 ## 0.4.0 (build 4) — not built yet
 
 - Works from anywhere: the tablet sends on mine Wi-Fi, office Wi-Fi or mobile data, with the office server built in
-- The server's address is no longer shown anywhere in the app. The Sending screen says only "The office server", and the box IT uses to change it starts empty
+- The server's address is no longer shown anywhere in the app. The Sending screen says only "The office server"
+- The app talks only to the office server, and only over a secure connection. "Server moved? (IT only)" on the Sending screen and "Server settings (IT only)" on the set-up screen are gone, so nobody can point a tablet at another server
+- A tablet that IT had pointed at a test server asks the office to allow it once after this update, and says why. Handovers already on it are kept, and are sent as soon as it is allowed
+- A tablet the office has never allowed goes to the set-up screen instead of failing every send on the home screen
+- Positions waiting on a tablet the office did not accept are kept until it is accepted. They used to be thrown away
+- The app's data is no longer included in Android backups, and the app no longer asks to draw over other apps
 - "Cannot reach the office server" now says to check Wi-Fi or mobile data, instead of naming an address
 - Settings no longer has an "Office server" row; its IT link is now "Sending and waiting"
 - The office's new handover checklist (tyre mounted or track chain mounted) reaches the tablet with the next sync. No update is needed for that
