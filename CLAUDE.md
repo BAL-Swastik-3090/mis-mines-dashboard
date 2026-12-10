@@ -16,15 +16,15 @@ exists in the one place nobody can copy it from.
 **What it has already cost.** Four tables ran for months with no migration
 behind them — `desilting_plan` and the three `technoton_*` tables, 4.6
 million rows between them. They were finally written down in migration 099.
-**That table of four is no longer the live answer; ask the checker, not this
-file.** As of 9 December 2026 the live answer is three, and they belong to
-nobody in this repo:
 
-| Table | Rows | Created by |
-|---|---|---|
-| `asset_tag` | 7 | an unwritten `migration-157` |
-| `asset_tag_link` | 0 | the same |
-| `asset_type_document` | 0 | the same |
+**On 10 December 2026 the checker reported, for the first time, "All 213
+declared".** Do not read that as the permanent answer — read it as what the
+checker says, and run it yourself. It got there because three workstreams
+each wrote down what they had been building live: nine `dsr_*` and eight
+`mines_hourly_*` tables (146-153), and the equipment-alert set including
+`asset_tag` and `dsr_setting` (151-162), which had been created against the
+live database as an unwritten `migration-157` and `MIGRATION_162` and are now
+157 and 162 on disk.
 
 Three more pairs nearly joined them and were caught at review in November
 2026 — the equipment excavation plan (migration 096) and the four shifting
@@ -34,27 +34,30 @@ and early December, and were declared on 9 December by migrations 146-153.
 
 **Numbers are not yours just because the repo has not used them.** On 9
 December 2026 the repo's highest file was 156 while the live database had
-already been written to by a `MIGRATION_162` — at 23:40 that same evening,
-creating `dsr_setting`. Numbers claimed live and never written down that day:
-`migration-152` and `MIGRATION_153` (since written and merged), then
-`migration-157` (`asset_tag`, 10:49) and `MIGRATION_162` (`dsr_setting`,
-23:40). Two branches also arrived at 146-151 independently, so those six
-numbers now each name two files.
-
-The repo is therefore NOT the high-water mark, and the gap is not a few
-numbers — it was six. Ask the database what has been claimed, not `ls`:
-
-```sql
-SELECT DISTINCT entry_id FROM minehub.dsr_location   -- and any new table
-UNION SELECT DISTINCT created_by FROM minehub.asset_tag;
-```
+already been written to by a `MIGRATION_162`, created at 23:40 that evening.
+Three teams were numbering at once, and **thirteen numbers now name more than
+one file**: 073, 110, and every number from 146 to 156. **151 names three.**
 
 `apply_migration.py` keys on the full filename, so nothing collides or is
-skipped, but within a shared number the files run in ALPHABETICAL order, not
-the order anybody intended.
+skipped — but within a shared number the files run in ALPHABETICAL order, not
+the order anybody intended. Today that is survivable: no file needs a table
+that a later-sorting file creates, which was checked rather than assumed. It
+is luck, not design. The next collision is one where
+`156_an_alert...` has to run after `156_the_shift...` and cannot.
 
-So: check the files AND the log, leave room above whatever you find, and say
-in the team channel which number you are taking before you write it.
+So, before you take a number: check the files, check the log, ask the
+database what has already been claimed, leave room above all three, and say
+in the team channel which number you are taking.
+
+```bash
+ls minehub/migrations/ | tail -5
+python minehub/apply_migration.py --status | tail -3
+```
+
+**And a replay is not proved by the files existing.** Sort them the way
+`apply_migration.py` does — by full stem — and check that nothing references
+a table a later file creates. A duplicate number is where that breaks, and it
+breaks on a new environment, which is the one place nobody is watching.
 
 ```bash
 ls minehub/migrations/ | tail -5
