@@ -56,8 +56,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from jose import jwt
-from jose.exceptions import ExpiredSignatureError, JWTError
+# PyJWT, not python-jose (10 Dec 2026). python-jose 3.3.0 carries
+# CVE-2024-33663 and CVE-2024-33664. Neither reaches this file -- HS256 is
+# pinned and nothing here uses JWE -- but every dependency scan reports them,
+# and the project is unmaintained. The tokens are the same standard HS256
+# JWTs, so cookies issued before the switch keep working.
+import jwt
+from jwt import ExpiredSignatureError, PyJWTError as JWTError
 
 from app.config import get_settings
 
