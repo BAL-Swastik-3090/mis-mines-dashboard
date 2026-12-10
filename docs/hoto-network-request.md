@@ -1,12 +1,20 @@
 # Request to the network team: HOTO public address
 
-**Subject:** Change the port forward for mineapp.balasorealloys.in (117.240.74.195): 443 to 8443
+> **Item 1 is WITHDRAWN. Do not act on it.**
+>
+> The public IP 117.240.74.195 carries nine public sites, not only HOTO. Forwarding it to 8443 would take the other eight off the internet.
+>
+> The plan instead (IT, 10 Dec 2026) keeps 443 everywhere. The web server gets a second internal IP that serves only the public sites, and the forward points to that IP. That plan is being written up separately.
+>
+> Items 2 and 3 below still stand.
+
+**Subject:** ~~Change the port forward for mineapp.balasorealloys.in (117.240.74.195): 443 to 8443~~ (withdrawn)
 
 Dear Network Team,
 
 Thank you for setting up the public address for the HOTO tablet app (mineapp.balasorealloys.in, 117.240.74.195). We need one change to it before the VAPT, and two smaller ones.
 
-## 1. Forward the public IP to port 8443, not 443 (urgent)
+## 1. ~~Forward the public IP to port 8443, not 443~~ (WITHDRAWN, see the note at the top)
 
 **Today:** 117.240.74.195, TCP 443, is forwarded to 192.168.10.29, TCP 443.
 

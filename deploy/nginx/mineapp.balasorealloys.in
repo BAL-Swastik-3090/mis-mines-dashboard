@@ -6,28 +6,24 @@
 # else asked of this name is a 404, including "/" -- the mine asked that the
 # address show nothing to anybody who opens it.
 #
-# ── WHY THIS SITE HAS A PORT OF ITS OWN (8443) ──────────────────────────────
-# This host serves about 28 sites on 443 and picks one by the name asked for.
-# On 10 Dec 2026 the public IP 117.240.74.195 was forwarded to 443 here, and
-# asking it for mines.balasorealloys.in returned the internal dashboard --
-# every site on this host was one Host header away from the internet. A
-# server block cannot stop that: the other 27 sites would each need guarding.
+# ── THE PUBLIC IP IS SHARED (decided 10 Dec 2026) ───────────────────────────
+# 117.240.74.195 is forwarded to 443 on this host, which serves about 35 sites
+# and picks one by the name asked for. Nine of them are public, this one among
+# them; the rest are internal, yet answer from the internet too if asked by
+# name. A server block here cannot stop that.
 #
-# So the public IP is to be forwarded to 8443 instead, where only two things
-# listen: this site, and a catch-all that closes the connection (444) for any
-# other name or a bare IP. Nothing on 443 changes. See
-# docs/hoto-network-request.md for the firewall side.
+# An earlier version of this file gave this site a port of its own (8443) for
+# the forward to point at. WITHDRAWN: the forward carries all nine public
+# sites, and moving it to 8443 would have taken the other eight off the
+# internet. IT's plan keeps 443 and gives this host a second internal IP that
+# serves only the public sites; the forward then points there. When that
+# lands, this site's `listen` line takes that address (listen <ip>:443 ssl).
 #
-# 443 stays below as well, so tablets keep working on the day the forward is
-# switched, whichever side moves first.
-#
-# ── TLS ON 8443 ─────────────────────────────────────────────────────────────
-# The handshake uses the protocols and ciphers of the DEFAULT server on the
-# port, before the name is known, so the catch-all carries the same settings
-# as this site: TLS 1.2 and 1.3, forward-secret AEAD ciphers only. On 443 the
-# host's shared default still decides, which is one more reason the public
-# forward belongs on 8443. The certificate is the same wildcard
-# (*.balasorealloys.in).
+# ── TLS ─────────────────────────────────────────────────────────────────────
+# This site asks for TLS 1.2 and 1.3 with forward-secret AEAD ciphers only.
+# Until it has an address of its own, the handshake may still follow the
+# host's default server on 443, which is shared and is not changed here. The
+# certificate is the host's wildcard (*.balasorealloys.in).
 #
 # ── WHAT IS LIMITED, AND WHY THESE NUMBERS ──────────────────────────────────
 #   register   5 a minute per address. Anybody may ask to join; nobody needs
@@ -42,37 +38,17 @@
 # A request to an endpoint that needs a device key and carries none is
 # refused here, before the backend reads its body.
 #
-# Install (needs sudo on this host):
+# Install (needs sudo on this host, and the user's go-ahead: nothing is to
+# change on this host until IT has settled the second-IP plan):
 #   sudo cp ~/mineapp.balasorealloys.in /etc/nginx/sites-available/
 #   sudo nginx -t && sudo systemctl reload nginx
-#   sudo ufw status | grep -E '\b(443|8443)\b'     # this host runs ufw
-#   sudo ufw allow 8443/tcp                         # only if 8443 is not listed
 # (the sites-enabled link already exists). `nginx -t` refuses a broken file
-# before anything changes; a reload keeps every other site serving. ufw was
-# found active on 10 Dec 2026; without the allow, the forward to 8443 would
-# reach a closed port and every tablet would stop syncing. Opening it exposes
-# nothing else: on 8443 only this site answers.
+# before anything changes; a reload keeps every other site serving.
 
 limit_req_zone  $binary_remote_addr zone=mines_hoto_register:1m rate=5r/m;
 limit_req_zone  $binary_remote_addr zone=mines_hoto_claim:1m    rate=30r/m;
 limit_req_zone  $binary_remote_addr zone=mines_hoto_api:2m      rate=10r/s;
 limit_conn_zone $binary_remote_addr zone=mines_hoto_conn:2m;
-
-# ── the catch-all on the public port ────────────────────────────────────────
-server {
-    listen 8443 ssl default_server;
-    server_name _;
-
-    ssl_certificate     /etc/ssl/certs/fullchain.crt;
-    ssl_certificate_key /etc/ssl/private/private_decrypted.key;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
-    ssl_prefer_server_ciphers on;
-    server_tokens off;
-
-    # Any name but ours, or none: close without a word.
-    return 444;
-}
 
 server {
     listen 80;
@@ -81,7 +57,6 @@ server {
 }
 
 server {
-    listen 8443 ssl;
     listen 443 ssl;
     server_name mineapp.balasorealloys.in;
 

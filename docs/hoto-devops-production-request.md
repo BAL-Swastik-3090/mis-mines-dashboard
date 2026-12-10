@@ -61,7 +61,7 @@ python minehub/apply_migration.py minehub/migrations/172_a_photo_keeps_the_hash_
 
 ## Not for DevOps (Mines IT is handling these)
 - **nginx entry for the tablet address:** the updated file is `deploy/nginx/mineapp.balasorealloys.in`, installed with sudo on 192.168.10.29.
-- **Port forward:** the network team is moving it from 443 to 8443.
+- **Separating the public sites from the internal ones:** IT's plan, keeping 443 (a second internal IP on the web server that serves only the public sites). An earlier "443 to 8443" request is withdrawn.
 - **Tablet app 0.4.0:** built and published from the dashboard's HOTO > App page after this deploy.
 
 ## Rolling back
