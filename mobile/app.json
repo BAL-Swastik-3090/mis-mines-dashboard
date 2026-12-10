@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kaliapani HOTO",
     "slug": "kaliapani-hoto",
-    "version": "0.2.0",
+    "version": "0.4.0",
     "orientation": "default",
     "scheme": "kaliapanihoto",
     "userInterfaceStyle": "light",
@@ -12,7 +12,8 @@
     ],
     "android": {
       "package": "in.balasorealloys.kaliapani.hoto",
-      "versionCode": 2,
+      "versionCode": 4,
+      "allowBackup": false,
       "permissions": [
         "android.permission.CAMERA",
         "android.permission.ACCESS_FINE_LOCATION",
@@ -27,7 +28,8 @@
         "android.permission.RECORD_AUDIO",
         "android.permission.READ_MEDIA_IMAGES",
         "android.permission.READ_EXTERNAL_STORAGE",
-        "android.permission.WRITE_EXTERNAL_STORAGE"
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW"
       ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -37,6 +39,13 @@
     "plugins": [
       "expo-router",
       "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#d8201a"
+        }
+      ],
       [
         "expo-camera",
         {

@@ -461,6 +461,19 @@ def register_export(request: Request,
             return "The operator"
         return r.get("recorded_by_name") or r.get("recorded_by_emp_id") or ""
 
+    # ── A REMARK IS NOT A FORMULA ───────────────────────────────────────────
+    # Remarks, names and reasons arrive from a tablet, typed by whoever held
+    # it. A cell that starts with = + - @ (or a tab or carriage return) is
+    # run by Excel as a formula when the register is opened -- a remark of
+    # =HYPERLINK(...) would be a link in the mine manager's spreadsheet.
+    # Such text gets a leading apostrophe, which Excel shows as plain text.
+    # Only strings: a meter reading or a fuel level is a number and is left
+    # alone, minus sign included.
+    def _cell(v):
+        if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + v
+        return v
+
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["Reference", "Captured", "Production day", "Shift", "Machine",
@@ -471,7 +484,7 @@ def register_export(request: Request,
                 "Halves disagree on", "Device", "Reached the office",
                 "Delay (min)", "Remarks"])
     for r in rows:
-        w.writerow([
+        w.writerow([_cell(v) for v in [
             r["session_ref"], r["captured_at"].isoformat() if r.get("captured_at") else "",
             r.get("production_day") or "", r.get("shift_code") or "",
             r["fleet_code"], r["asset_type_name"], kind.get(r["session_type"], r["session_type"]),
@@ -488,7 +501,7 @@ def register_export(request: Request,
             r["received_at"].isoformat() if r.get("received_at") else "",
             r.get("sync_delay_minutes") if r.get("sync_delay_minutes") is not None else "",
             r.get("remarks") or "",
-        ])
+        ]])
     name = f"hoto-register-{from_date or 'all'}-to-{to_date or 'now'}.csv"
     # The BOM is for Excel, which otherwise reads names in Odia or with an
     # accent as mojibake.

@@ -30,6 +30,7 @@ from sqlalchemy import text                                   # noqa: E402
 from app.minehub_db import get_minehub_db                     # noqa: E402
 from app.services import hoto_capture as cap                  # noqa: E402
 from app.services import hoto_register as register            # noqa: E402
+from app.services.hoto_masters import resolve_template        # noqa: E402
 
 ok = True
 
@@ -52,13 +53,17 @@ asset = db.execute(text("""
       JOIN hoto_checklist_template t ON t.asset_type_id = at.asset_type_id
      WHERE t.status = 'ACTIVE' ORDER BY a.asset_id LIMIT 1""")).mappings().first()
 
+# ONE checklist -- the one a tablet is sent today -- not every ACTIVE one for
+# the type. Since migration 170 an asset type can have two ACTIVE versions at
+# once (the old one stays for tablets still holding it), and answering both is
+# no handover anybody files.
 items = db.execute(text("""
     SELECT i.item_id, i.response_type, i.min_value, i.max_value, i.adverse_answer
       FROM hoto_checklist_item i
       JOIN hoto_checklist_section s ON s.section_id = i.section_id
       JOIN hoto_checklist_template t ON t.template_id = s.template_id
-     WHERE t.asset_type_id = :at AND t.status = 'ACTIVE' AND i.status = 'ACTIVE'
-"""), {"at": asset["asset_type_id"]}).mappings().all()
+     WHERE t.template_id = :tid AND i.status = 'ACTIVE'
+"""), {"tid": resolve_template(db, asset["asset_type_id"])["template_id"]}).mappings().all()
 
 people = [r[0] for r in db.execute(text("""
     SELECT operator_id FROM operator WHERE profile_status = 'ACTIVE'

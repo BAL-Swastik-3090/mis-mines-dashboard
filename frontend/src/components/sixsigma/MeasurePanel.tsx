@@ -215,6 +215,7 @@ function BlandAltman({ m, dp }: { m: Msa; dp: number }) {
 
 function bdNote(bd: Breakdowns | null) {
   const w = bd?.window;
+  if (w?.register_unreadable) return "The breakdown register could not be read, and SAP has no breakdowns in the selected period.";
   if (!w || !w.extent_from) return "The breakdown register is empty.";
   return `The breakdown register covers ${niceDate(w.extent_from)} – ${niceDate(w.extent_to!)}; there are no records in the selected period.`;
 }
@@ -265,7 +266,8 @@ function Descriptive({ bd }: { bd: Breakdowns | null }) {
   ] : [];
   return (
     <Panel title="Descriptive statistics — downtime per breakdown" icon={Table2}
-           subtitle={bd?.n ? `${niceDate(bd.from!)} – ${niceDate(bd.to!)} · n = ${bd.n} events · hours` : "Breakdown register · hours"}>
+           subtitle={bd?.n ? `${niceDate(bd.from!)} – ${niceDate(bd.to!)} · n = ${bd.n} events · hours`
+             + (bd.window?.register_unreadable ? " · all from SAP (the Why-Why register could not be read)" : "") : "Breakdown register · hours"}>
       {D ? (
         <>
           <table className="w-full text-[12.5px]">

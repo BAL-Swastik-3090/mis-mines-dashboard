@@ -38,7 +38,7 @@ import logging
 import secrets
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -124,8 +124,11 @@ def reissue(db: Session, device_code: str, actor: str) -> dict[str, Any]:
             [f"{code} is revoked. Enrol it again rather than re-issuing to it."], status=409)
 
     token = secrets.token_urlsafe(TOKEN_BYTES)
+    # An approval still waiting to be collected is cancelled too: authenticate()
+    # refuses any row that holds one, so leaving it would refuse this new token.
     db.execute(text("""
         UPDATE hoto_device SET token_hash = :h, token_issued_at = now(),
+               pending_token = NULL, pending_token_expires_at = NULL,
                status = 'ACTIVE', remarks = COALESCE(remarks, '') ||
                ' | token re-issued by ' || :by || ' on ' || to_char(now(), 'DD Mon YYYY')
          WHERE device_id = :d
@@ -204,6 +207,9 @@ def revoke(db: Session, device_code: str, actor: str, reason: str) -> dict[str, 
         UPDATE hoto_device
            SET status = 'REVOKED', revoked_by = :by, revoked_at = now(),
                token_hash = NULL,
+               -- An approval nobody collected is a credential in the clear;
+               -- a revoked row has no reason to keep one.
+               pending_token = NULL, pending_token_expires_at = NULL,
                remarks = COALESCE(remarks || ' | ', '') || :r
          WHERE device_code = :c AND status <> 'REVOKED'
     """), {"c": code, "by": actor, "r": reason.strip()}).rowcount
@@ -221,6 +227,10 @@ def revoke(db: Session, device_code: str, actor: str, reason: str) -> dict[str, 
 
 
 def listing(db: Session) -> list[dict[str, Any]]:
+    # The approver is about to read the queue, so it should be the real one:
+    # nothing in it older than a week, and no approval shown as still
+    # collectable after its pickup window closed.
+    expire_stale(db)
     rows = db.execute(text("""
         SELECT d.device_id, d.device_code, d.label, d.profile, d.status,
                d.plant_id, p.name AS plant_name, d.location_id, l.name AS location_name,
@@ -330,44 +340,100 @@ def people(db: Session, device_id: int, days: int = 30) -> list[dict[str, Any]]:
 
 # ── letting a tablet in ──────────────────────────────────────────────────────
 
+# ── EVERY DEVICE REQUEST GETS A TIME LIMIT ──────────────────────────────────
+# The tablet API faces the internet and shares the dashboard's workers and its
+# database pool. The server's own statement_timeout is 0 -- no limit -- so one
+# slow statement on a device path would hold a pooled connection for as long
+# as it liked, and enough of them would starve the dashboard. Ten seconds is
+# about three times the whole masters bundle (3-5 s on 10 Dec 2026, over
+# dozens of statements), so nothing a tablet legitimately does comes near it.
+#
+# SET LOCAL, not SET: it ends with the transaction, so the limit can never
+# leak into a pooled connection that the dashboard picks up next. That also
+# means one SET is not enough -- the handlers commit part-way through (seen()
+# does, for one) -- so it is set again at the start of every transaction this
+# request's session opens.
+
+DEVICE_STATEMENT_TIMEOUT_MS = 10_000
+
+
+def limit_device_request(db: Session) -> None:
+    """Cap every statement for the rest of this request's session."""
+    sql = f"SET LOCAL statement_timeout = {int(DEVICE_STATEMENT_TIMEOUT_MS)}"
+
+    def _each_transaction(session, transaction, connection):
+        connection.exec_driver_sql(sql)
+
+    # On this one session only: it is made for the request and closed after,
+    # and the listener goes with it.
+    event.listen(db, "after_begin", _each_transaction)
+    if db.in_transaction():
+        db.execute(text(sql))
+
+
 def authenticate(db: Session, token: str | None) -> dict[str, Any]:
     """Resolve a device token, or refuse.
 
-    Compared with `hmac.compare_digest` against the stored hash. A plain `==`
-    on a hash leaks its prefix through timing, which is a small thing until the
-    credential it protects can file handovers against any machine in the mine.
+    ── FOUND BY ITS HASH, ONE ROW ───────────────────────────────────────────
+    This used to read every device that had a token and compare each in turn,
+    on every request a tablet made. That is one full read of the table per
+    call from the internet, growing with the fleet. Now the presented token is
+    hashed and looked up through the index migration 171 puts on token_hash.
+
+    Looking up by the hash does not leak the stored value through timing in a
+    way anyone can use: what the index compares is SHA-256 of whatever the
+    caller sent, and nobody can choose an input to steer that towards a stored
+    hash. The found row is still checked with `hmac.compare_digest`, which
+    is what decides.
+
+    ── A KEY THAT WAS NEVER COLLECTED IS NOT A KEY ──────────────────────────
+    approve() leaves the new credential in `pending_token`, in the clear, for
+    the device to collect, and claim() empties it in the same step as handing
+    it over. So a row that still holds one has a credential that has not
+    reached any device by the only route it legitimately can. Anyone
+    presenting it read it from the database. Refused, with the same answer as
+    an unknown token, so the refusal says nothing about why.
+
+    ── NO MAXIMUM AGE, YET ───────────────────────────────────────────────────
+    A collected key does not expire. The review asked for a maximum age with
+    rotation, and it is right, but the tablets in the field (app 0.3.0) have no
+    way to fetch a new key: expiring theirs would lock every one of them out
+    at once, mid-shift, with handovers still on them. Rotation needs an app
+    release first; `token_issued_at` is already there for when it comes.
     """
     if not token:
         raise DeviceError(["this endpoint is for enrolled devices and needs a device token"],
                           status=401)
 
     digest = _hash(token)
-    # Candidates are narrowed by the hash itself; the comparison below is what
-    # actually decides, and is constant-time.
-    rows = db.execute(text("""
+    r = db.execute(text("""
         SELECT device_id, device_code, label, profile, status, plant_id, token_hash,
-               decided_reason
-          FROM hoto_device WHERE token_hash IS NOT NULL
-    """)).mappings().all()
+               decided_reason, (pending_token IS NOT NULL) AS uncollected
+          FROM hoto_device WHERE token_hash = :h
+    """), {"h": digest}).mappings().first()
 
-    for r in rows:
-        if hmac.compare_digest(r["token_hash"], digest):
-            if r["status"] == "SUSPENDED":
-                why = (r["decided_reason"] or "").strip()
-                raise DeviceError(
-                    [f"{r['device_code']} has been blocked by the office"
-                     + (f": {why}" if why else "")
-                     + ". Its handovers stay on it and go once it is unblocked."],
-                    status=403)
-            if r["status"] != "ACTIVE":
-                raise DeviceError(
-                    [f"{r['device_code']} is {r['status'].lower()}. "
-                     "Ask whoever administers HOTO to re-enable it."], status=403)
-            return {k: r[k] for k in
-                    ("device_id", "device_code", "label", "profile", "plant_id")}
-
-    raise DeviceError(["this device token is not recognised — the tablet may need "
-                       "re-enrolling"], status=401)
+    unknown = DeviceError(["this device token is not recognised — the tablet may need "
+                           "re-enrolling"], status=401)
+    if not r or not hmac.compare_digest(r["token_hash"], digest):
+        raise unknown
+    if r["uncollected"]:
+        logger.warning("device %s: its uncollected credential was presented -- "
+                       "refused, it can only have come from the database",
+                       r["device_code"])
+        raise unknown
+    if r["status"] == "SUSPENDED":
+        why = (r["decided_reason"] or "").strip()
+        raise DeviceError(
+            [f"{r['device_code']} has been blocked by the office"
+             + (f": {why}" if why else "")
+             + ". Its handovers stay on it and go once it is unblocked."],
+            status=403)
+    if r["status"] != "ACTIVE":
+        raise DeviceError(
+            [f"{r['device_code']} is {r['status'].lower()}. "
+             "Ask whoever administers HOTO to re-enable it."], status=403)
+    return {k: r[k] for k in
+            ("device_id", "device_code", "label", "profile", "plant_id")}
 
 
 def seen(db: Session, device_id: int, app_version: str | None = None,
@@ -401,14 +467,23 @@ def seen(db: Session, device_id: int, app_version: str | None = None,
 # never did.
 # ─────────────────────────────────────────────────────────────────────────────
 
+import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 #: How long an approved-but-uncollected credential stays collectable. A device
 #: that has not called in within this has probably not been handed out yet, and
 #: a credential sitting in a row for a fortnight is a credential, not a hand-off.
 PICKUP_HOURS = 48
+
+#: How long a request may wait for an answer before it lapses, and how many may
+#: wait at once. Registering is open to anyone who has the app, so without
+#: these the approval queue is something a stranger can fill (review item 12).
+#: Fifty is far more than the mine has ever had waiting -- the whole fleet is
+#: under ten -- and a week is long enough for anyone who is actually expected.
+PENDING_DAYS = 7
+PENDING_MAX = 50
 
 #: The device generates this and keeps it. It is NOT the credential -- it only
 #: proves that the thing collecting the credential is the same installation
@@ -429,20 +504,128 @@ def _clean(v: str | None, limit: int) -> str | None:
     return v[:limit] or None
 
 
+# ── A DEVICE'S FIRST NAME IS RANDOM, AND SAYABLE ────────────────────────────
+# It was DEV-001, DEV-002 ... which tells anyone who registers how many devices
+# there are and what the next one will be called (review item 12). Now it is
+# four characters drawn at random, from an alphabet chosen to survive being
+# read out over a phone: no 0/O, 1/I/L, 2/Z, 5/S, 8/B or 6/G that look alike,
+# and none of B, C, D, E, G, P, V, Z, which all sound like "T" down a bad line,
+# nor N, which sounds like M. Fifteen symbols, so about fifty thousand codes:
+# plenty for a fleet of tens, with a clash simply drawn again.
+#
+# Codes already given out stay as they are. The approver can still rename a
+# device at approval, which is when somebody knows what to call it.
+
+_CODE_ALPHABET = "FHJKMRTWXY34679"
+_CODE_LENGTH = 4
+
+
 def _next_device_code(db: Session) -> str:
-    """DEV-001, DEV-002 ... allocated by the server.
+    """A new, unused DEV-xxxx, allocated by the server.
 
     The device does not choose its own name. It would mean two tablets could
     both arrive as "TAB-01" and the second would be refused, with nothing the
-    person holding it could do about it. An approver can set a real code at
-    approval, which is when somebody actually knows what to call it.
+    person holding it could do about it.
     """
-    row = db.execute(text(r"""
-        SELECT COALESCE(max((substring(device_code from '^DEV-([0-9]+)$'))::int), 0) + 1 AS n
-          FROM hoto_device
-         WHERE device_code ~ '^DEV-[0-9]+$'
-    """)).mappings().first()
-    return "DEV-%03d" % row["n"]
+    for _ in range(25):
+        code = "DEV-" + "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+        taken = db.execute(text("SELECT 1 FROM hoto_device WHERE device_code = :c"),
+                           {"c": code}).first()
+        if not taken:
+            return code
+    # Twenty-five clashes in a row would need the space nearly full.
+    raise DeviceError(["no free device code could be found. Tell IT."], status=503)
+
+
+# ── WHAT LAPSES, AND WHAT HAPPENS TO IT ─────────────────────────────────────
+# Two things wait on a person or a device, and neither may wait for ever.
+#
+# AN APPROVAL NOBODY COLLECTED. approve() leaves the credential in the clear in
+# `pending_token` for the device to pick up within PICKUP_HOURS. Migration 119
+# said it "expires regardless", but nothing ever cleared it: the window only
+# stopped claim() from handing it over, and the plain credential stayed in the
+# row for good, with its hash still accepted (review item 5). Now, once the
+# window closes, the plain copy AND the hash are both erased and the device
+# goes back to waiting, so the office has to approve it again -- with the
+# pairing code, which means seeing the device. It keeps the code, name and
+# settings the approver gave it, so approving again is one click and the code.
+#
+# A REQUEST NOBODY ANSWERED. After PENDING_DAYS it is closed as REJECTED, which
+# is what the status check (migration 119) allows, with the reason saying it
+# lapsed. It is told apart from a person's refusal by having no approver: a
+# refusal always records who refused (reject() and the constraint
+# hoto_device_approval_is_attributed). A lapsed request is not a decision, so
+# the device may ask again -- see register() and claim().
+#
+# Done wherever the queue is looked at or added to -- the device checking, a
+# device registering, the dashboard listing -- rather than on a timer, since
+# there is no scheduler here to own one.
+
+LAPSED_REASON = ("Nobody answered this request within 7 days, so it lapsed. "
+                 "Ask again from the device.")
+
+
+def _lapsed(row: Any) -> bool:
+    """A request closed by time rather than by a person."""
+    return row["status"] == "REJECTED" and row["approved_at"] is None
+
+
+def expire_stale(db: Session) -> None:
+    """Erase uncollected approvals past their window, and close unanswered
+    requests past theirs. Commits only if it changed something."""
+    took_back = db.execute(text("""
+        UPDATE hoto_device
+           SET pending_token = NULL, pending_token_expires_at = NULL,
+               token_hash = NULL, token_issued_at = NULL,
+               status = CASE WHEN status = 'ACTIVE' THEN 'PENDING' ELSE status END,
+               -- Back in the queue as of now, or the week's limit below would
+               -- close a request that has only just been put back.
+               requested_at = CASE WHEN status = 'ACTIVE' THEN now() ELSE requested_at END,
+               approved_by = NULL, approved_at = NULL,
+               -- Every right-hand side here reads the row as it was, so this
+               -- still names the approver being erased above.
+               remarks = COALESCE(remarks || ' | ', '') || 'allowed by '
+                         || COALESCE(approved_by, 'the office')
+                         || ' but not collected within ' || CAST(:ph AS text) || ' hours, '
+                         || 'so the credential was erased on '
+                         || to_char(now(), 'DD Mon YYYY HH24:MI')
+                         || CASE WHEN status = 'ACTIVE'
+                                 THEN '; waiting to be allowed again' ELSE '' END
+         WHERE pending_token IS NOT NULL
+           AND (pending_token_expires_at IS NULL OR pending_token_expires_at <= now())
+        RETURNING device_code
+    """), {"ph": PICKUP_HOURS}).scalars().all()
+
+    lapsed = db.execute(text("""
+        UPDATE hoto_device
+           SET status = 'REJECTED', decided_reason = :why,
+               remarks = COALESCE(remarks || ' | ', '') || 'request lapsed unanswered on '
+                         || to_char(now(), 'DD Mon YYYY')
+         WHERE status = 'PENDING'
+           AND COALESCE(requested_at, enrolled_at) < now() - make_interval(days => :d)
+        RETURNING device_code
+    """), {"why": LAPSED_REASON, "d": PENDING_DAYS}).scalars().all()
+
+    if took_back or lapsed:
+        db.commit()
+    for c in took_back:
+        logger.warning("device %s: approval not collected within %s hours; "
+                       "its credential was erased", c, PICKUP_HOURS)
+    for c in lapsed:
+        logger.info("device %s: request lapsed after %s days unanswered", c, PENDING_DAYS)
+
+
+def _check_queue_room(db: Session) -> None:
+    """Refuse a new request when the queue is already full."""
+    waiting = db.execute(text(
+        "SELECT count(*) FROM hoto_device WHERE status = 'PENDING'")).scalar()
+    if waiting >= PENDING_MAX:
+        logger.warning("device registration refused: %s already waiting", waiting)
+        raise DeviceError(
+            [f"{waiting} devices are already waiting to be allowed, which is as many "
+             "as the office takes at once. Ask the office to allow or turn down the "
+             "waiting ones on the HOTO dashboard, under Devices, then ask again."],
+            status=429)
 
 
 def _waiting_message(status: str, code: str) -> str:
@@ -539,7 +722,10 @@ def register(db: Session, *, install_id: str, claim_secret: str,
     the database rather than leaving to this function.
     """
     problems: list[str] = []
-    install = (install_id or "").strip().lower()
+    # A body is whatever the caller sent; anything but a string is simply not
+    # a valid id or secret, rather than a 500.
+    install = str(install_id or "").strip().lower()
+    claim_secret = claim_secret if isinstance(claim_secret, str) else ""
     if not _UUID_RE.match(install):
         problems.append("this installation did not send a valid id")
     if len(claim_secret or "") < CLAIM_SECRET_MIN:
@@ -567,30 +753,61 @@ def register(db: Session, *, install_id: str, claim_secret: str,
     # does not overwrite one an approver has already corrected.
     label_in = _clean(label, 80)
 
+    # Nothing older than a week counts against the queue below.
+    expire_stale(db)
+
+    # One registration at a time from here to the commit, so two arriving
+    # together cannot both squeeze under the cap, or draw the same code. Held
+    # for milliseconds, and only by this function.
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('hoto_device.register'))"))
+
     existing = db.execute(text("""
-        SELECT device_id, device_code, status, claim_secret_hash
+        SELECT device_id, device_code, status, claim_secret_hash, approved_at
           FROM hoto_device WHERE install_id = :i
     """), {"i": install}).mappings().first()
 
     if existing:
+        # ── ONLY THE INSTALLATION THAT ASKED MAY ASK AGAIN ───────────────────
+        # Everything below changes what the approver reads -- the name, the
+        # owner, the note, the model -- and this used to do it for anyone who
+        # sent the install id, whatever secret came with it (review L4). The app
+        # always sends the secret it registered with, so for the real device
+        # nothing changes; for anyone else it is a refusal, before any update.
+        if not existing["claim_secret_hash"] or not hmac.compare_digest(
+                existing["claim_secret_hash"], _hash(claim_secret)):
+            db.rollback()
+            logger.warning("register: wrong claim secret for install %s (%s)",
+                           install, existing["device_code"])
+            raise DeviceError(
+                ["this installation cannot change that device's request"], status=403)
+
         # Asking twice is normal -- the app re-registers after a reinstall, and
         # while its request is still pending -- so this refreshes the facts
         # rather than creating a second row. It does NOT revive a device that
         # was turned down or stopped: that decision stands until a person
-        # changes it.
-        if existing["status"] in ("REJECTED", "REVOKED"):
+        # changes it. A request that merely LAPSED was never decided, so it
+        # goes back in the queue -- if there is room.
+        revive = _lapsed(existing)
+        if existing["status"] in ("REJECTED", "REVOKED") and not revive:
+            db.rollback()
             return {"device_code": existing["device_code"],
                     "status": existing["status"],
                     "message": ("This device was turned down. Speak to whoever "
                                 "administers HOTO -- registering again will not "
                                 "change it.")}
+        if revive:
+            try:
+                _check_queue_room(db)
+            except DeviceError:
+                db.rollback()
+                raise
         # COALESCE on every fact, not just the version. A device that asks
         # again while sending less than it did the first time -- an older
         # build, a permission it has since lost, a field the OS stopped
         # answering -- must not blank what the approver is looking at. Found
         # by the second registration in the flow test erasing the make and the
         # Android version the first one had supplied.
-        db.execute(text("""
+        status = db.execute(text("""
             UPDATE hoto_device
                SET label = COALESCE(:l, label),
                    platform = COALESCE(:pf, platform),
@@ -601,17 +818,30 @@ def register(db: Session, *, install_id: str, claim_secret: str,
                    build_number = COALESCE(:bn, build_number),
                    requested_by_name = COALESCE(:who, requested_by_name),
                    requested_note = COALESCE(:note, requested_note),
-                   requested_at = COALESCE(requested_at, now())
+                   status = CASE WHEN :rv THEN 'PENDING' ELSE status END,
+                   decided_reason = CASE WHEN :rv THEN NULL ELSE decided_reason END,
+                   requested_at = CASE WHEN :rv THEN now()
+                                       ELSE COALESCE(requested_at, now()) END,
+                   remarks = CASE WHEN :rv THEN COALESCE(remarks || ' | ', '')
+                                      || 'asked again on ' || to_char(now(), 'DD Mon YYYY')
+                                  ELSE remarks END
              WHERE device_id = :d
-        """), {**facts, "l": label_in, "d": existing["device_id"]})
+            RETURNING status
+        """), {**facts, "l": label_in, "d": existing["device_id"],
+               "rv": revive}).scalar()
         db.commit()
-        out_again = {"device_code": existing["device_code"], "status": existing["status"],
-                     "message": _waiting_message(existing["status"], existing["device_code"])}
-        # Its pairing code, but only to the installation that holds the secret.
-        if existing["status"] == "PENDING" and existing["claim_secret_hash"] and \
-                hmac.compare_digest(existing["claim_secret_hash"], _hash(claim_secret)):
+        out_again = {"device_code": existing["device_code"], "status": status,
+                     "message": _waiting_message(status, existing["device_code"])}
+        # Its pairing code: the secret was proved above.
+        if status == "PENDING":
             out_again["pairing_code"] = pairing_code(existing["claim_secret_hash"])
         return out_again
+
+    try:
+        _check_queue_room(db)
+    except DeviceError:
+        db.rollback()
+        raise
 
     # A label nobody typed beats a blank one: the hardware name is what the
     # approver would have written anyway.
@@ -645,14 +875,21 @@ def claim(db: Session, install_id: str, claim_secret: str) -> dict[str, Any]:
     The credential is handed over exactly once and then erased from the row --
     see migration 110 for why it is briefly there at all.
     """
-    install = (install_id or "").strip().lower()
+    # A body is whatever the caller sent; anything but a string is simply not
+    # a valid id or secret, rather than a 500.
+    install = str(install_id or "").strip().lower()
+    claim_secret = claim_secret if isinstance(claim_secret, str) else ""
     if not _UUID_RE.match(install):
         raise DeviceError(["this installation did not send a valid id"], status=400)
+
+    # Before reading the row, so an approval whose window has closed is
+    # already back to waiting, and a request a week old already lapsed.
+    expire_stale(db)
 
     row = db.execute(text("""
         SELECT device_id, device_code, label, profile, status, claim_secret_hash,
                pending_token, pending_token_expires_at, decided_reason,
-               track_location, location_interval_s
+               track_location, location_interval_s, approved_at
           FROM hoto_device WHERE install_id = CAST(:i AS uuid)
     """), {"i": install}).mappings().first()
 
@@ -669,6 +906,14 @@ def claim(db: Session, install_id: str, claim_secret: str) -> dict[str, Any]:
                        install, row["device_code"])
         raise DeviceError(
             ["this installation cannot collect that device's credential"], status=403)
+
+    if _lapsed(row):
+        # Answered as UNKNOWN on purpose. It is the one answer app 0.3.0 takes
+        # as "show the form and ask again"; REJECTED would put it on a screen
+        # that says asking again will not help, with nothing on the dashboard
+        # to undo it. register() puts the same row back in the queue.
+        return {"status": "UNKNOWN", "lapsed": True,
+                "device_code": row["device_code"], "message": LAPSED_REASON}
 
     out: dict[str, Any] = {
         "device_code": row["device_code"], "label": row["label"],
@@ -700,13 +945,10 @@ def claim(db: Session, install_id: str, claim_secret: str) -> dict[str, Any]:
         out["message"] = row["device_code"] + " is allowed. This device is ready."
         return out
 
-    # Active, but there is nothing to collect: either this install already holds
-    # the credential (the normal case -- it is just checking), or the pickup
-    # expired and a person has to re-issue.
-    out["message"] = (
-        row["device_code"] + " is allowed." if not expires else
-        row["device_code"] + " was allowed, but the credential was not collected "
-        "in time. Ask the office to re-issue it.")
+    # Active, and nothing to collect: this install already holds the
+    # credential and is just checking. (A pickup that expired never gets here:
+    # expire_stale() above has already put the device back to waiting.)
+    out["message"] = row["device_code"] + " is allowed."
     return out
 
 
@@ -770,7 +1012,7 @@ def approve(db: Session, device_code: str, actor: str, *,
                revoked_by = NULL, revoked_at = NULL
          WHERE device_id = :d
         RETURNING device_code, label, profile, status, track_location,
-                  location_interval_s, pending_token_expires_at
+                  location_interval_s, pending_token_expires_at, plant_id
     """), {"nc": wanted, "l": _clean(label, 80), "pr": profile, "pl": plant_id,
            "loc": location_id, "tl": track_location, "iv": location_interval_s,
            "h": _hash(token), "t": token, "ph": PICKUP_HOURS, "by": actor,
@@ -778,13 +1020,21 @@ def approve(db: Session, device_code: str, actor: str, *,
     db.commit()
     logger.info("device %s approved by %s", out["device_code"], actor)
 
+    note = (out["device_code"] + " will pick this up the next time it checks, "
+            "usually within a minute. Nobody needs to type anything into it.")
+    # ── A DEVICE WITH NO SITE READS EVERY SITE'S OPERATORS ───────────────────
+    # Review item 9. The dashboard's approval card has no site picker today, so
+    # requiring one here would make every approval fail; the site is set
+    # afterwards, in the device list. Until it is, the approver is at least
+    # told, in the note the card already shows, at the moment it matters.
+    if out["plant_id"] is None:
+        note += (" It has no site yet, so it will be sent every site's operators: "
+                 "set its site in the device list.")
     return {**dict(out),
             "pending_token_expires_at": out["pending_token_expires_at"].isoformat(),
             # Deliberately NOT the token. The device collects its own, and an
             # approver who never sees it cannot pass it on by mistake.
-            "note": (out["device_code"] + " will pick this up the next time it "
-                     "checks, usually within a minute. Nobody needs to type "
-                     "anything into it.")}
+            "note": note}
 
 
 def reject(db: Session, device_code: str, actor: str, reason: str) -> dict[str, Any]:
@@ -838,6 +1088,13 @@ def set_tracking(db: Session, device_code: str, actor: str, *,
 
 # ── where a device has been ─────────────────────────────────────────────────
 
+#: How far ahead of the server's clock a fix may be (a tablet's clock drifts a
+#: little), and how old a fix may be and still be worth a row (a tablet out of
+#: signal for a month has nothing useful to say about where it was).
+FIX_AHEAD_S = 5 * 60
+FIX_MAX_AGE_DAYS = 30
+
+
 def record_locations(db: Session, device_id: int,
                      fixes: list[dict[str, Any]]) -> dict[str, Any]:
     """Store a batch of position fixes from one device.
@@ -853,30 +1110,63 @@ def record_locations(db: Session, device_id: int,
         # than one request that times out halfway and is retried forever.
         raise DeviceError(["send at most 500 fixes at a time"], status=413)
 
-    def _num(f: dict[str, Any], k: str) -> float | None:
+    # ── EVERY BAD FIX IS DROPPED ON ITS OWN ──────────────────────────────────
+    # Review L10. `recorded_at` went to the database as whatever string arrived,
+    # so one the database could not read failed the whole batch with a 500 --
+    # which the app retries, so one bad fix blocked every fix behind it for
+    # good. And any time at all was accepted, so a fix from a tablet whose
+    # clock had jumped a year ahead became "where it is now" for a year, since
+    # that position only ever moves forward.
+    #
+    # Now each fix's time is read here, and one that cannot be read, is more
+    # than FIX_AHEAD_S in the future, or older than FIX_MAX_AGE_DAYS, is
+    # skipped and counted, and the rest of the batch goes in. The app sends
+    # ISO 8601 in UTC (toISOString), which is read exactly as before. A time
+    # with no zone is read in the database's zone, which is what the database
+    # did with one before. The numeric extras are bounded to their columns for
+    # the same reason: one wild speed must not cost the batch.
+    now = db.execute(text("SELECT now()")).scalar()
+    earliest = now - timedelta(days=FIX_MAX_AGE_DAYS)
+    latest = now + timedelta(seconds=FIX_AHEAD_S)
+
+    def _when(v: Any) -> datetime | None:
+        if not isinstance(v, str) or not v.strip() or len(v) > 40:
+            return None
+        try:
+            at = datetime.fromisoformat(v.strip())
+        except ValueError:
+            return None
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=now.tzinfo)
+        return at if earliest <= at <= latest else None
+
+    def _num(f: dict[str, Any], k: str, bound: float | None = None) -> float | None:
         v = f.get(k)
         try:
-            return None if v is None else float(v)
-        except (TypeError, ValueError):
+            x = None if v is None else float(v)
+        except (TypeError, ValueError, OverflowError):
             return None
+        if x is None or not math.isfinite(x) or (bound is not None and abs(x) >= bound):
+            return None
+        return x
 
     stored = 0
     skipped = 0
+    bad_time = 0
     newest: dict[str, Any] | None = None
 
     for f in fixes:
         if not isinstance(f, dict):
             skipped += 1
             continue
-        try:
-            lat = float(f["lat"])
-            lon = float(f["lon"])
-            rec = str(f["recorded_at"])
-        except (KeyError, TypeError, ValueError):
+        lat, lon = _num(f, "lat"), _num(f, "lon")
+        if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
             skipped += 1
             continue
-        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        rec = _when(f.get("recorded_at"))
+        if rec is None:
             skipped += 1
+            bad_time += 1
             continue
 
         cu = str(f.get("client_uuid") or "").strip().lower()
@@ -887,15 +1177,15 @@ def record_locations(db: Session, device_id: int,
         if src not in ("BACKGROUND", "FOREGROUND", "CAPTURE"):
             src = "BACKGROUND"
 
-        bat = f.get("battery_pct")
-        try:
-            bat = None if bat is None else max(0, min(100, int(bat)))
-        except (TypeError, ValueError):
-            bat = None
+        bat = _num(f, "battery_pct")
+        bat = None if bat is None else max(0, min(100, int(bat)))
 
         chg = f.get("is_charging")
         chg = None if chg is None else bool(chg)
 
+        # Bounds are the columns' own (numeric(7,1), (6,2), (5,1)), less a
+        # margin for rounding; past them the value is dropped, not the fix.
+        acc = _num(f, "accuracy_m", 999_999)
         row = db.execute(text("""
             INSERT INTO hoto_device_location
                 (device_id, recorded_at, lat, lon, accuracy_m, altitude_m,
@@ -906,18 +1196,27 @@ def record_locations(db: Session, device_id: int,
             ON CONFLICT (client_uuid) DO NOTHING
             RETURNING ping_id, recorded_at
         """), {"d": device_id, "rec": rec, "lat": lat, "lon": lon,
-               "acc": _num(f, "accuracy_m"), "alt": _num(f, "altitude_m"),
-               "spd": _num(f, "speed_mps"), "hdg": _num(f, "heading"),
+               "acc": acc, "alt": _num(f, "altitude_m", 999_999),
+               "spd": _num(f, "speed_mps", 9_999), "hdg": _num(f, "heading", 9_999),
                "bat": bat, "chg": chg, "src": src, "cu": cu}).mappings().first()
         if row:
             stored += 1
             if newest is None or row["recorded_at"] > newest["recorded_at"]:
                 newest = {"recorded_at": row["recorded_at"], "lat": lat, "lon": lon,
-                          "acc": _num(f, "accuracy_m"), "bat": bat, "chg": chg}
+                          "acc": acc, "bat": bat, "chg": chg}
+
+    if bad_time:
+        # Usually a tablet whose clock is wrong. Worth a line, since the track
+        # it is not sending is otherwise invisible.
+        logger.warning("device %s: %s of %s fixes skipped for an unreadable or "
+                       "out-of-range time", device_id, bad_time, len(fixes))
 
     if newest:
         # Only ever moves forward. A late-arriving old fix from a device that
-        # was out of signal must not drag "where is it now" backwards.
+        # was out of signal must not drag "where is it now" backwards. The one
+        # exception is a stored time that is itself in the future, which can
+        # only have come from a bad clock before fixes were checked: left, it
+        # would keep this position frozen until that date.
         db.execute(text("""
             UPDATE hoto_device
                SET last_location_at = :at, last_lat = :lat, last_lon = :lon,
@@ -925,10 +1224,11 @@ def record_locations(db: Session, device_id: int,
                    last_battery_pct = COALESCE(:bat, last_battery_pct),
                    last_is_charging = COALESCE(:chg, last_is_charging)
              WHERE device_id = :d
-               AND (last_location_at IS NULL OR last_location_at < :at)
+               AND (last_location_at IS NULL OR last_location_at < :at
+                    OR last_location_at > now() + make_interval(secs => :ahead))
         """), {"d": device_id, "at": newest["recorded_at"], "lat": newest["lat"],
                "lon": newest["lon"], "acc": newest["acc"], "bat": newest["bat"],
-               "chg": newest["chg"]})
+               "chg": newest["chg"], "ahead": FIX_AHEAD_S})
     db.commit()
     return {"stored": stored, "skipped": skipped,
             "duplicates": max(0, len(fixes) - stored - skipped)}

@@ -17,6 +17,13 @@
  * ── "CANNOT REACH THE SERVER" IS NOT "YOU WERE REFUSED" ──────────────────────
  * They look identical from here and mean opposite things, so they are never
  * merged into one message. One needs a network; the other needs a conversation.
+ *
+ * ── A TABLET THAT WAS WORKING YESTERDAY ──────────────────────────────────────
+ * From 0.4.0 a release talks only to the office server. A tablet that IT had
+ * pointed at a laptop arrives here after the update, having let go of the
+ * laptop's key (core/sync/enrolment.ts). Whoever is holding it has been using
+ * it for weeks, so the screen says why it is asking again and that nothing on
+ * it was lost -- the first thing they will worry about.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -25,8 +32,8 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import {
-  checkAccess, describeDevice, joinState, requestAccess, setBaseUrlOverride,
-  storedBaseUrl, trackingSettings, type JoinState,
+  checkAccess, describeDevice, joinState, rejoinNeeded, requestAccess, serverCanBeChanged,
+  setBaseUrlOverride, storedBaseUrl, trackingSettings, type JoinState,
 } from '@/core/sync/enrolment';
 import { applyTrackingSettings } from '@/core/location/tracker';
 
@@ -53,6 +60,7 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
   const [server, setServer] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [serverDraft, setServerDraft] = useState('');
+  const [rejoining, setRejoining] = useState(false);
 
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
@@ -60,9 +68,11 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
   useEffect(() => {
     void (async () => {
       setJoin(await joinState());
+      setRejoining(await rejoinNeeded());
       const s = await storedBaseUrl();
       setServer(s);
-      setServerDraft(s ?? '');
+      // Starts empty: the address is never shown (see serverChangedOnDevice).
+      setServerDraft('');
     })();
   }, []);
 
@@ -242,6 +252,8 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
           </Text>
         </View>
 
+        {rejoining && <Rejoining />}
+
         {problem && (
           <View style={styles.warn}>
             <Text style={styles.warnText}>{problem}</Text>
@@ -269,6 +281,8 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
         This device needs to be allowed before it can record handovers. Say who
         you are and the office will approve it.
       </Text>
+
+      {rejoining && <Rejoining />}
 
       <View style={styles.hardware}>
         <Text style={styles.hardwareLabel}>This device</Text>
@@ -355,6 +369,19 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
   );
 }
 
+/** Why a device that was in use is asking to join again. See the header. */
+function Rejoining() {
+  return (
+    <View style={styles.warn} testID="rejoining">
+      <Text style={styles.warnText}>
+        This app now sends only to the office server, so this device has to be
+        allowed there once. Handovers already on it are kept, and go as soon as
+        it is allowed.
+      </Text>
+    </View>
+  );
+}
+
 /**
  * The server address, kept off the main path.
  *
@@ -362,16 +389,26 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
  * laptop, whose address changes when the laptop gets a new lease. On a real
  * build nobody should ever open this, which is why it is a line of small text
  * rather than a field.
+ *
+ * And on a release it is not there at all (pre-VAPT review, 10 Dec 2026): a
+ * box that points the device elsewhere is a way to send its key anywhere.
+ * What is left is the one line a release still needs, for an APK built with
+ * no address, which the build script refuses to make.
  */
 function Advanced({ show, server, draft, onDraft, onToggle, onSave }: {
   show: boolean; server: string | null; draft: string;
   onDraft: (v: string) => void; onToggle: (v: boolean) => void; onSave: () => void;
 }) {
+  if (!serverCanBeChanged()) {
+    return server ? null : (
+      <Text style={styles.advancedLink}>This app was built without a server. Tell IT.</Text>
+    );
+  }
   if (!show) {
     return (
       <Pressable testID="advanced" onPress={() => onToggle(true)}>
         <Text style={styles.advancedLink}>
-          Sends to {server ?? 'nowhere — this app was built without a server'}
+          {server ? 'Server settings (IT only)' : 'This app was built without a server. Tell IT.'}
         </Text>
       </Pressable>
     );
@@ -387,11 +424,11 @@ function Advanced({ show, server, draft, onDraft, onToggle, onSave }: {
         autoCapitalize="none"
         autoCorrect={false}
         keyboardType="url"
-        placeholder="http://192.168.1.10:8990"
+        placeholder="Address from IT"
       />
       <Text style={styles.note}>
         Only change this if IT told you to. Leave it empty to go back to the
-        address this app was built with.
+        office server this app was built with.
       </Text>
       <View style={{ flexDirection: 'row', gap: 8 }}>
         <Pressable style={[styles.primary, { flex: 1 }]} onPress={onSave}>

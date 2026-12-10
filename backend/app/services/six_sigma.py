@@ -46,6 +46,7 @@ from typing import Any
 import numpy as np
 from scipy import stats
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
@@ -638,11 +639,20 @@ def _bd_records(fd: date, td: date) -> tuple[list[dict], dict]:
     """Breakdown events for [fd, td] and the window they describe."""
     from app import minehub_db
     win = {"from": None, "to": None, "extent_from": None, "extent_to": None,
-           "clamped": False, "no_overlap": False, "empty": True, "sources": []}
+           "clamped": False, "no_overlap": False, "empty": True, "sources": [],
+           "register_unreadable": False}
     if minehub_db.SessionLocal is None:
         return [], win
     with minehub_db.SessionLocal() as pg:
-        lo, hi = _reg_extent(pg)
+        try:
+            lo, hi = _reg_extent(pg)
+        except DBAPIError:
+            # The register (mpicc) is refused to this login -- production's
+            # mines_app until migration 182 is applied. Read the whole period
+            # from SAP instead of failing the section, and say so.
+            pg.rollback()
+            lo = hi = None
+            win["register_unreadable"] = True
         win.update({"extent_from": lo, "extent_to": hi})
         recs: list[dict] = []
         spans: list[tuple[str, date, date]] = []

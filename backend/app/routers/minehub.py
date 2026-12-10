@@ -24,7 +24,7 @@ from uuid import uuid4
 from fastapi import (APIRouter, Body, Depends, File, HTTPException, Query,
                      Request, UploadFile)
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db, test_connection
@@ -523,8 +523,13 @@ def get_asset(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
         "SELECT asset_compliance_id, document_type, document_no, provider, issuing_authority, "
         "       amount, valid_from, valid_upto, reminder_days, status, remarks, "
         "       (valid_upto - CURRENT_DATE) AS days_left "
-        "FROM asset_compliance WHERE asset_id = :id ORDER BY valid_upto NULLS LAST"
+        "FROM asset_compliance WHERE asset_id = :id AND superseded_at IS NULL "
+        "ORDER BY valid_upto NULLS LAST"
     ), {"id": asset_id}).mappings().all()]
+    # Only the papers in force. A renewed certificate's predecessor used to come
+    # back here too, so the sheet showed the paper twice, and saving the old row
+    # matched the current one by type and wrote last year's dates over it. The
+    # earlier ones are under "Earlier certificates", which reads its own history.
     out["schedules"] = [dict(r) for r in db.execute(text(
         "SELECT schedule_id, schedule_type, name, interval_value, interval_uom, "
         "       last_done_on, last_done_reading, next_due_on, next_due_reading, status, remarks, "
@@ -1008,6 +1013,14 @@ def update_asset(asset_id: int, request: Request, body: dict = Body(...),
     # nothing, and was answered with "nothing changed" — the edit discarded and
     # the message technically true.
     doc_result = _save_documents(db, request, asset_id, body.get("documents"))
+    removed = _remove_documents(db, request, asset_id, body.get("removed_documents"))
+    if removed:
+        doc_result["removed"] = removed
+        doc_result["touched"] += len(removed)
+        note = f"{len(removed)} removed."
+        doc_result["message"] = (doc_result["message"].rstrip(".") + ", " + note
+                                 if doc_result["message"].startswith("Documents:")
+                                 else "Documents: " + note)
 
     if not changes and not doc_result["touched"]:
         return {"ok": True, "asset_id": asset_id, "changed": 0,
@@ -1317,7 +1330,11 @@ def _save_documents(db, request: Request, asset_id: int, documents) -> dict:
         for field in DOC_FIELDS:
             if field not in incoming:
                 continue
-            if not _same(existing.get(field), incoming[field]):
+            # A blank box and an empty column are the same thing. Compared raw,
+            # '' against NULL was a change, so every save "corrected" every
+            # untouched paper and filled the trail with nothing-to-nothing rows.
+            if not _same(_empty_as_none(existing.get(field)),
+                         _empty_as_none(incoming[field])):
                 diff[field] = {"from": _jsonable(existing.get(field)),
                                "to": _jsonable(incoming[field])}
         if not diff:
@@ -1398,6 +1415,51 @@ def _save_documents(db, request: Request, asset_id: int, documents) -> dict:
             "added": added,
             "message": ("Documents: " + ", ".join(parts) + "."
                         if parts else "Nothing changed.")}
+
+
+def _remove_documents(db, request: Request, asset_id: int, ids) -> list:
+    """Take papers off a machine that the sheet's bin button removed.
+
+    The bin only ever dropped the row from the screen. Nothing was sent, so the
+    paper came back on the next load and the removal looked like it had failed.
+
+    The row is not deleted. It is closed — superseded with no successor — so it
+    leaves every "in force" list and alert, and the record that the machine
+    once carried it stays, with who removed it in the revision trail.
+    """
+    if not ids:
+        return []
+    wanted = {int(i) for i in ids if str(i).strip().isdigit()}
+    if not wanted:
+        return []
+    rows = db.execute(text("""
+        UPDATE asset_compliance
+           SET superseded_at = now(), updated_at = now()
+         WHERE asset_id = :a AND superseded_at IS NULL
+           AND asset_compliance_id IN :ids
+        RETURNING asset_compliance_id, document_type
+    """).bindparams(bindparam("ids", expanding=True)),
+        {"a": asset_id, "ids": sorted(wanted)}).mappings().all()
+    for r in rows:
+        db.execute(text("""
+            INSERT INTO asset_compliance_revision
+                (asset_compliance_id, asset_id, changes, reason, changed_by)
+            VALUES (:c, :a, CAST(:ch AS jsonb), :why, :by)
+        """), {"c": r["asset_compliance_id"], "a": asset_id,
+               "ch": json.dumps({"removed": {"from": False, "to": True}}),
+               "why": "Removed from the machine sheet", "by": _actor(request)})
+    if rows:
+        _activity(db, request, "ASSET_DOCUMENTS_SAVED", asset_id=asset_id,
+                  payload={"removed": [r["document_type"] for r in rows]})
+    return [{"document_type": r["document_type"],
+             "asset_compliance_id": r["asset_compliance_id"]} for r in rows]
+
+
+def _empty_as_none(value):
+    """'' and '   ' are NULL; everything else — numbers, dates — as it was."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
 
 
 def _blank(value):
@@ -2524,6 +2586,66 @@ def update_tag(asset_tag_id: int, request: Request, body: dict = Body(...),
     else:
         said = f"'{row['label']}' updated."
     return {**dict(row), "machines": carried, "message": said}
+
+
+@router.post("/tags/apply")
+def apply_tag_to_many(request: Request, body: dict = Body(...),
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """Put one label on, or take it off, every selected machine at once.
+
+    Labels come in groups — every hired tipper, every machine on night shift —
+    and opening forty rows one by one to tick the same chip is the job people
+    gave up on. Each machine keeps its own trail entry, so the history reads
+    the same as if it had been done by hand.
+    """
+    _require_manage(request, "label machines")
+    code = str(body.get("code") or "").strip().upper()
+    action = str(body.get("action") or "add").strip().lower()
+    if action not in ("add", "remove"):
+        raise HTTPException(400, "Say whether the label goes on (add) or comes off (remove).")
+    ids = sorted({int(i) for i in (body.get("asset_ids") or []) if str(i).strip().isdigit()})
+    if not ids:
+        raise HTTPException(400, "Select at least one machine.")
+    if len(ids) > 1000:
+        raise HTTPException(400, "That is more machines than the register holds.")
+    tag = db.execute(text(
+        "SELECT asset_tag_id, label, is_active FROM asset_tag WHERE code = :c"
+    ), {"c": code}).mappings().first()
+    if not tag:
+        raise HTTPException(400, f"No label with the code {code or '(blank)'}.")
+    if action == "add" and not tag["is_active"]:
+        raise HTTPException(400, f"{tag['label']} is retired — it can come off, but not go on.")
+
+    if action == "add":
+        changed = db.execute(text("""
+            INSERT INTO asset_tag_link (asset_id, asset_tag_id, tagged_by)
+            SELECT a.asset_id, :t, :by FROM asset a WHERE a.asset_id IN :ids
+            ON CONFLICT DO NOTHING
+            RETURNING asset_id
+        """).bindparams(bindparam("ids", expanding=True)),
+            {"t": tag["asset_tag_id"], "by": _actor(request), "ids": ids}).scalars().all()
+    else:
+        changed = db.execute(text("""
+            DELETE FROM asset_tag_link
+             WHERE asset_tag_id = :t AND asset_id IN :ids
+            RETURNING asset_id
+        """).bindparams(bindparam("ids", expanding=True)),
+            {"t": tag["asset_tag_id"], "ids": ids}).scalars().all()
+
+    for aid in changed:
+        _activity(db, request, "ASSET_TAGGED", asset_id=aid,
+                  payload={"added": [code] if action == "add" else [],
+                           "removed": [code] if action == "remove" else [],
+                           "bulk": True})
+    db.commit()
+    n, already = len(changed), len(ids) - len(changed)
+    verb = "now" if action == "add" else "no longer"
+    said = (f"{n} machine{'' if n == 1 else 's'} {verb} {tag['label']}."
+            if n else f"Nothing changed — {'all' if len(ids) > 1 else 'it'} "
+                      f"{'already carried' if action == 'add' else 'did not carry'} {tag['label']}.")
+    if n and already:
+        said += f" {already} {'already had' if action == 'add' else 'did not have'} it."
+    return {"changed": changed, "unchanged": already, "message": said}
 
 
 @router.put("/assets/{asset_id}/tags")

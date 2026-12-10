@@ -549,21 +549,56 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
     anchor.current = a.asset_id;
   };
 
+  // The header box works on the rows on screen and leaves the rest of the
+  // selection alone, so "search, select all, search again, select all" builds
+  // one selection instead of replacing it.
   const pickAll = () => {
-    setPicked(allPicked ? new Set() : new Set(visible.map((a) => a.asset_id)));
+    setPicked((was) => {
+      const next = new Set(was);
+      for (const a of visible) {
+        if (allPicked) next.delete(a.asset_id); else next.add(a.asset_id);
+      }
+      return next;
+    });
     anchor.current = null;
   };
 
-  // A selection of rows that are no longer on screen would act on things the
-  // person cannot see, so narrowing the list drops whatever fell out of it.
+  // A selection survives a search. People search for one machine, tick it,
+  // search for the next and tick that — dropping the first on the second
+  // search made picking a handful of machines by name impossible. What is
+  // selected but not on screen is said in the bar, so nothing is acted on
+  // unseen. Only machines that have left the register entirely are dropped.
   useEffect(() => {
     setPicked((was) => {
       if (was.size === 0) return was;
-      const here = new Set(visible.map((a) => a.asset_id));
-      const kept = [...was].filter((id) => here.has(id));
+      const known = new Set(assets.map((a) => a.asset_id));
+      const kept = [...was].filter((id) => known.has(id));
       return kept.length === was.size ? was : new Set(kept);
     });
-  }, [visible]);
+  }, [assets]);
+  const pickedAll = useMemo(
+    () => assets.filter((a) => picked.has(a.asset_id)), [assets, picked]);
+  const pickedHidden = pickedAll.length - pickedHere.length;
+
+  // ── one label on many machines ────────────────────────────────────────
+  const [bulkTag, setBulkTag] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const applyTag = async (action: "add" | "remove") => {
+    if (!bulkTag || pickedAll.length === 0) return;
+    setBulkBusy(true); setError(null);
+    try {
+      const r = await api.post("/minehub/tags/apply", {
+        code: bulkTag, action, asset_ids: pickedAll.map((a) => a.asset_id),
+      });
+      setNotice(r.data?.message ?? "Labels updated.");
+      await load(); void catalogue.reload();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(d ?? "Could not change the labels.");
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   // ── out to a spreadsheet ──────────────────────────────────────────────
   // The headings the importer reads back, so a register exported, corrected in
@@ -844,17 +879,45 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             <span className="inline-flex items-center gap-1.5 text-[12.5px]
                              font-semibold text-navy">
               <CheckSquare className="w-3.5 h-3.5 text-gold-dark" />
-              {picked.size} selected
+              {pickedAll.length} selected
             </span>
-            {!allPicked && (
+            {pickedHidden > 0 && (
+              <span className="text-[11.5px] text-txt-muted"
+                title={pickedAll.filter((a) => !pickedHere.includes(a))
+                  .map((a) => a.fleet_code || a.asset_ref).join(", ")}>
+                ({pickedHidden} not in this list)
+              </span>
+            )}
+            {!allPicked && visible.length > 0 && (
               <button type="button" onClick={pickAll}
                 className="text-[11.5px] font-semibold text-gold-dark hover:underline
                            underline-offset-2">
-                Select all {visible.length}
+                Select all {visible.length}{pickedHidden > 0 ? " here" : ""}
               </button>
             )}
             <span className="flex-1" />
-            <Button size="sm" variant="secondary" onClick={() => exportRows(pickedHere)}>
+            {mayManage && catalogue.tags.some((t) => t.is_active) && (
+              <span className="inline-flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5 text-txt-light" />
+                <select value={bulkTag} onChange={(e) => setBulkTag(e.target.value)}
+                  aria-label="Label for the selected machines" disabled={bulkBusy}
+                  className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-[12px]">
+                  <option value="">Label…</option>
+                  {catalogue.tags.filter((t) => t.is_active).map((t) => (
+                    <option key={t.code} value={t.code}>{t.label}</option>
+                  ))}
+                </select>
+                <Button size="sm" variant="secondary" disabled={!bulkTag || bulkBusy}
+                  onClick={() => void applyTag("add")}>
+                  Add to {pickedAll.length}
+                </Button>
+                <Button size="sm" variant="secondary" disabled={!bulkTag || bulkBusy}
+                  onClick={() => void applyTag("remove")}>
+                  Remove
+                </Button>
+              </span>
+            )}
+            <Button size="sm" variant="secondary" onClick={() => exportRows(pickedAll)}>
               <Download className="w-3.5 h-3.5" /> Export these
             </Button>
             <button type="button" onClick={() => { setPicked(new Set()); anchor.current = null; }}

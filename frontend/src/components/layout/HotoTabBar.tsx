@@ -52,16 +52,6 @@ export default function HotoTabBar() {
                          uppercase text-navy">
           HOTO
         </span>
-        {/* The module is under acceptance as a whole. One badge here says it
-            for every screen, instead of six badges saying it six times. */}
-        <span
-          title="Under user acceptance testing — still being checked by the people who own it"
-          className="rounded-[3px] bg-[#f5a623]/15 px-1.5 py-px text-[9px] font-bold
-                     uppercase leading-none tracking-wider text-[#c8960c]
-                     ring-1 ring-inset ring-[#f5a623]/40"
-        >
-          UAT
-        </span>
       </div>
 
       <nav className="flex flex-1 overflow-x-auto scrollbar-thin min-w-0">

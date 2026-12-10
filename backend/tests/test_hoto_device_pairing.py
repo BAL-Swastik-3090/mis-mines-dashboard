@@ -53,8 +53,11 @@ try:
           dvc.claim(db, A, SA).get("pairing_code"), code_a)
     again = dvc.register(db, install_id=A, claim_secret=SA, requested_by_name="Pair Test A")
     check("and when it registers again", again.get("pairing_code"), code_a)
-    stranger = dvc.register(db, install_id=A, claim_secret="x" * 40, requested_by_name="Someone")
-    check("not to anyone else using its install id", "pairing_code" in stranger, False)
+    # Since the pre-VAPT review (L4) someone else using its install id is
+    # refused outright, rather than answered without the code.
+    e = refusal(dvc.register, db, install_id=A, claim_secret="x" * 40, requested_by_name="Someone")
+    check("not to anyone else using its install id", (e and e.status, "pairing_code" in str(e)),
+          (403, False))
     listed = next(d for d in dvc.listing(db) if d["device_code"] == a["device_code"])
     check("never on the dashboard's list", code_a in json.dumps(listed, default=str), False)
 

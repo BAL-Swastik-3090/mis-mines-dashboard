@@ -110,6 +110,19 @@ test('a server that is briefly unwell keeps every fix', async () => {
   expect(await left()).toBe(3);
 });
 
+// Until 10 Dec a 401 fell into the branch below and the positions were
+// deleted: a tablet whose key the office did not know lost its whole queue at
+// every sync. Approving the tablet is the remedy, and then they go.
+test('a refusal of the TABLET keeps every fix', async () => {
+  await queue(3);
+  for (const status of [401, 403]) {
+    const t = transport({ postLocations: async () => ({ status, body: { detail: 'x' } }) });
+    const report = await syncNow({ store, transport: t, force: true });
+    expect(await left()).toBe(3);
+    expect(report.tabletRefused).toBe(status);
+  }
+});
+
 test('a batch the server will never take is dropped rather than retried forever',
   async () => {
     await queue(3);

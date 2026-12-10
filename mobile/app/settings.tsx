@@ -6,7 +6,7 @@
  *   Filled in by    -- who the tablet fills in by itself (gap G4), until when,
  *                      and a way to forget them when a supervisor hands the
  *                      tablet on before their 12 hours are up.
- *   This tablet     -- its name, the office server, the app version: what IT
+ *   This tablet     -- its name and the app version: what IT
  *                      asks for on the phone. Changing the server stays on the
  *                      sending screen, for IT, in English.
  */
@@ -21,7 +21,7 @@ import { useCapture } from '@/ui/useCapture';
 import { LanguageList } from '@/ui/Guide';
 import { forgetRecorder, rememberedUntil } from '@/core/capture/drafting';
 import type { CachedOperator } from '@/core/capture/masters';
-import { storedBaseUrl, storedCode, storedLabel } from '@/core/sync/enrolment';
+import { storedCode, storedLabel } from '@/core/sync/enrolment';
 import { useTerms } from '@/legal/acceptance';
 import { LOGO, LOGO_RATIO } from '@/ui/brand';
 
@@ -30,11 +30,11 @@ export default function Settings() {
   const store = useCapture((s) => s.store);
   const terms = useTerms((s) => s.accepted);
   const [remembered, setRemembered] = useState<{ who: CachedOperator; until: Date } | null>(null);
-  const [device, setDevice] = useState<{ label: string | null; code: string | null; server: string | null }>(
-    { label: null, code: null, server: null });
+  const [device, setDevice] = useState<{ label: string | null; code: string | null }>(
+    { label: null, code: null });
 
   const load = useCallback(async () => {
-    setDevice({ label: await storedLabel(), code: await storedCode(), server: await storedBaseUrl() });
+    setDevice({ label: await storedLabel(), code: await storedCode() });
     if (store) setRemembered(await rememberedUntil(store));
   }, [store]);
   useFocusEffect(useCallback(() => { void load(); }, [load]));
@@ -81,7 +81,6 @@ export default function Settings() {
 
       <Section icon="tablet" title={t('This tablet')}>
         <Row label={t('Name')} value={`${device.label ?? t('not set up')}${device.code ? ` · ${device.code}` : ''}`} />
-        <Row label={t('Office server')} value={device.server ?? '—'} />
         <Row label={t('App version')} value={Constants.expoConfig?.version ?? '—'} last />
       </Section>
 
@@ -117,7 +116,7 @@ export default function Settings() {
                    style={({ pressed }) => [styles.link, pressed && styles.pressed]}
                    onPress={() => router.push('/sync')}>
           <MaterialCommunityIcons name="cloud-upload-outline" size={24} color="#1e5f8a" />
-          <Text style={styles.linkText}>{t('Sending, waiting and the server address')}</Text>
+          <Text style={styles.linkText}>{t('Sending and waiting')}</Text>
           <MaterialCommunityIcons name="chevron-right" size={24} color="#9aa7b5" />
         </Pressable>
       </Section>

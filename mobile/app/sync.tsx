@@ -23,7 +23,8 @@ import { useSync } from '@/ui/useSync';
 import { useCapture } from '@/ui/useCapture';
 import { plural, verb } from '../src/core/words';
 import {
-  setBaseUrlOverride, storedBaseUrl, storedCode, storedLabel,
+  serverCanBeChanged, serverChangedOnDevice, setBaseUrlOverride, storedBaseUrl, storedCode,
+  storedLabel,
 } from '@/core/sync/enrolment';
 
 interface Waiting {
@@ -67,9 +68,11 @@ export default function Sync() {
   const load = useCallback(async () => {
     if (!store) return;
     await refresh();
-    const base = await storedBaseUrl();
-    setServer(base);
-    setDraft(base ?? '');
+    // Which server, never the address itself -- see serverChangedOnDevice().
+    // The box to change it starts empty for the same reason.
+    setServer((await storedBaseUrl())
+      ? ((await serverChangedOnDevice()) ? 'changed' : 'built-in') : null);
+    setDraft('');
     setTablet(await storedLabel());
     setCode(await storedCode());
     setRows(await store.getAllAsync<Waiting>(
@@ -210,18 +213,28 @@ export default function Sync() {
           device is still the same approved device, talking to the same server
           at a different address. An earlier version threw the credential away
           as well, which meant somebody in an office had to approve the device
-          a second time for what was really a DHCP lease expiring. */}
+          a second time for what was really a DHCP lease expiring.
+
+          TEST BUILDS ONLY (pre-VAPT review, 10 Dec 2026). On a release the
+          box is not drawn at all: it let anybody holding an unlocked tablet
+          send its device key to an address they typed. A release talks to
+          the office server it was built for, and this says only that. */}
       <View style={styles.serverBox}>
         <Text style={styles.serverLabel}>This device</Text>
         <Text style={styles.serverValue}>{tablet ?? 'not set up'}{code ? ` · ${code}` : ''}</Text>
         <Text style={styles.serverLabel}>Sends to</Text>
-        <Text style={styles.serverValue}>{server ?? '—'}</Text>
+        <Text style={styles.serverValue}>
+          {server === 'built-in' ? 'The office server'
+            : server === 'changed' ? 'A server IT set on this tablet'
+            : 'Nowhere: this app was built without a server. Tell IT.'}
+        </Text>
 
-        {editingServer ? (
+        {!serverCanBeChanged() ? null : editingServer ? (
           <View style={{ gap: 8, marginTop: 8 }}>
             <Text style={styles.resetWarn}>
               Only change this if IT told you to. Nothing captured on this
               device is affected, and it stays the same approved device.
+              Leave it empty and save to go back to the office server.
             </Text>
             <TextInput
               testID="server-draft"
@@ -231,7 +244,7 @@ export default function Sync() {
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="url"
-              placeholder="http://192.168.1.10:8990"
+              placeholder="Address from IT"
             />
             <View style={{ flexDirection: 'row', gap: 8 }}>
               <Pressable
@@ -256,7 +269,7 @@ export default function Sync() {
           </View>
         ) : (
           <Pressable testID="change-server" onPress={() => setEditingServer(true)}>
-            <Text style={styles.serverChange}>Server moved? Change the address</Text>
+            <Text style={styles.serverChange}>Server moved? (IT only)</Text>
           </Pressable>
         )}
       </View>

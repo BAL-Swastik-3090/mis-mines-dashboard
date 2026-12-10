@@ -53,6 +53,14 @@ services:
       - REDIS_PORT=6379
     expose:
       - "8989"
+    # Uploaded files live OUTSIDE the container and outside this folder.
+    # /app/storage used to be inside the container, so every deploy that
+    # recreated it threw away every machine certificate, fuel document,
+    # operator document and published tablet APK — while the database went on
+    # listing them. The default path is a sibling of the deploy folder so the
+    # directory swap at deploy time cannot take it along either.
+    volumes:
+      - ${MINES_STORAGE_DIR:-../mines_storage}:/app/storage
     depends_on:
       - redis
     networks:

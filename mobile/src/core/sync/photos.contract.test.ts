@@ -127,14 +127,20 @@ describeLive('a photo reaching the server', () => {
     if (![200, 201].includes(r.status)) {
       throw new Error(`the server refused the photo: ${r.status} ${JSON.stringify(r.body)}`);
     }
-    expect(r.body).toMatchObject({ created: true, sha256: sha, size_bytes: bytes.length });
+    // What arrived is checked against the tablet's own hash and kept as
+    // received_sha256. What is STORED is the picture re-saved without its
+    // EXIF, GPS and other metadata (pre-VAPT review, 10 Dec 2026), so
+    // sha256 and size_bytes describe that, not the upload. The app reads
+    // only the status and photo_id from this answer.
+    expect(r.body).toMatchObject({ created: true, received_sha256: sha });
 
-    // And it reads back as the same image, not a re-encoded one.
+    // And it reads back as exactly what the server says it stored.
     const got = await fetch(`${API}/api/hoto/photos/${r.body.photo_id}`, { headers: auth() });
     expect(got.status).toBe(200);
     expect(got.headers.get('content-type')).toContain('image/jpeg');
     const back = Buffer.from(await got.arrayBuffer());
-    expect(createHash('sha256').update(back).digest('hex')).toBe(sha);
+    expect(createHash('sha256').update(back).digest('hex')).toBe(r.body.sha256);
+    expect(back.length).toBe(r.body.size_bytes);
   }, 60_000);
 
   it('a retry is one photo, not two', async () => {

@@ -356,18 +356,102 @@ def _differences(prior_payload_hash: str | None, now_hash: str) -> bool:
 def _existing(db: Session, client_uuid: str) -> dict | None:
     row = db.execute(text("""
         SELECT session_id, session_ref, client_uuid, asset_id, session_type, status,
-               blocked_reason, confirmed_at, received_at, payload_sha256
+               blocked_reason, confirmed_at, received_at, payload_sha256,
+               -- Whose it is. Compared, never returned; see submit().
+               device_id
           FROM hoto_session WHERE client_uuid = CAST(:u AS uuid)
     """), {"u": client_uuid}).mappings().first()
     return dict(row) if row else None
 
 
-def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
+# ── what a tablet may name ───────────────────────────────────────────────────
+
+#: The people a handover can name: each by an operator id and an employee
+#: number, which must be the same person.
+_PEOPLE = (
+    ("operator_id", "operator_emp_id", "the operator"),
+    ("counterpart_operator_id", "counterpart_emp_id", "the other side of the handover"),
+    ("recorded_by_operator_id", "recorded_by_emp_id", "whoever held the tablet"),
+)
+
+
+def _check_people(db: Session, payload: dict[str, Any],
+                  plant_id: int | None) -> tuple[dict[str, dict], list[str]]:
+    """The operators a tablet's handover names, as the register knows them.
+
+    ── WHY ──────────────────────────────────────────────────────────────────
+    A tablet could file a handover under any employee number at all. The
+    actor was read straight from `operator_emp_id`, so whatever string was
+    sent became `confirmed_by` and `created_by`, and the defects the handover
+    raised were attributed to it. The operator id at least had a foreign key
+    behind it; the employee number had nothing.
+
+    So every person named must be on the operator register, the id and the
+    employee number must be the same person, and -- when the tablet belongs
+    to a site -- that person must be one of the site's own, or one with no
+    site, who is everybody's (hoto_masters.operators says the same).
+
+    ── EXISTS, NOT "IS ACTIVE" ─────────────────────────────────────────────
+    A handover captured offline on Monday and synced on Thursday was valid on
+    Monday. If the operator was suspended on Tuesday, refusing it would throw
+    away a record of something that happened, so being on the register is
+    what is checked, not being active on it today. The employee number cannot
+    have moved in between: it is set when an operator is created and nothing
+    edits it (routers/operators.py, OPERATOR_FIELDS).
+
+    ── ONE ANSWER FOR "NOBODY" AND "NOT HERE" ──────────────────────────────
+    For a tablet with a site, an id that does not exist and an id from
+    another site get the same words, so a tablet cannot be used to find out
+    who works at the other sites.
+
+    Returns the operators found, by id field, and every problem.
+    """
+    found: dict[str, dict] = {}
+    problems: list[str] = []
+    for id_key, emp_key, who in _PEOPLE:
+        op_id, emp = payload.get(id_key), payload.get(emp_key)
+        if op_id is None and not emp:
+            continue
+        if op_id is not None:
+            row = db.execute(text("""
+                SELECT operator_id, operator_ref, plant_id FROM operator
+                 WHERE operator_id = :i
+            """), {"i": op_id}).mappings().first()
+        else:
+            row = db.execute(text("""
+                SELECT operator_id, operator_ref, plant_id FROM operator
+                 WHERE operator_ref = :e
+            """), {"e": emp}).mappings().first()
+        named = emp if emp else f"operator {op_id}"
+        elsewhere = (row is not None and plant_id is not None
+                     and row["plant_id"] is not None and row["plant_id"] != plant_id)
+        if row is None or elsewhere:
+            problems.append(f"{who} ({named}) is not one of this site's operators"
+                            if plant_id is not None else
+                            f"{who} ({named}) is not on the operator register")
+            continue
+        if emp and op_id is not None and row["operator_ref"] != emp:
+            problems.append(f"{who}: employee number {emp} does not belong to "
+                            f"operator {op_id}")
+            continue
+        found[id_key] = dict(row)
+    return found, problems
+
+
+def submit(db: Session, payload: dict[str, Any], actor: str, *,
+           device: dict[str, Any] | None = None) -> dict[str, Any]:
     """Accept one captured session.
 
     Returns `{"created": bool, ...}` — `created=False` means this capture had
     already been filed and the original is being returned unchanged, which is
     what a device's retry should see.
+
+    `device` is the authenticated tablet, when it is one, and `actor` then
+    only the fallback for a handover that names nobody. A tablet's handover
+    is checked against the tablet's own site, and is attributed to the
+    operator it names AS THE REGISTER KNOWS THEM, never to an employee number
+    taken on the tablet's word. The dashboard passes no device: there the
+    actor is the signed-in person.
     """
     if not actor:
         raise CaptureError(["no employee id on the request"])
@@ -381,6 +465,20 @@ def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
 
     prior = _existing(db, client_uuid)
     if prior:
+        # ── AND IS IT YOURS? ────────────────────────────────────────────────
+        # A replay answers with the stored record. Matched on client_uuid
+        # alone, that was any record: a tablet that sent another tablet's id
+        # got back its session, machine and verdict. The record must have come
+        # from the same place as the retry -- the same tablet, or, for the
+        # dashboard, no tablet. Refused without a word about the other record,
+        # and as a conflict, because filing it as new would collide with the
+        # unique id and fail as a 500 that the tablet retries for ever.
+        if prior.pop("device_id") != payload.get("device_id"):
+            raise CaptureConflict(
+                f"client_uuid {client_uuid} is already in use by a handover that "
+                f"did not come from here. Nothing was filed. A supervisor needs "
+                f"to look at this one.")
+
         # ── IS THIS THE SAME HANDOVER, OR A DIFFERENT ONE WEARING ITS NAME? ──
         #
         # This compared asset_id and session_type and nothing else, so a retry
@@ -450,11 +548,34 @@ def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise CaptureError(problems)
 
     asset = db.execute(text("""
-        SELECT a.asset_id, a.asset_type_id, a.current_reading, a.reading_uom, a.plant_id
+        SELECT a.asset_id, a.fleet_code, a.asset_type_id, a.current_reading,
+               a.reading_uom, a.plant_id
           FROM asset a WHERE a.asset_id = :a
     """), {"a": asset_id}).mappings().first()
     if not asset:
         raise CaptureError([f"no such machine: {asset_id}"], status=404)
+
+    # ── a tablet files for its own site, and under real names ───────────────
+    # Not "is the machine in service": a handover synced days late describes
+    # the machine as it was, and one since taken out of service was still
+    # handed over. The site is what is checked, and the people's existence.
+    if device is not None:
+        site = device.get("plant_id")
+        found, problems = _check_people(db, payload, site)
+        if site is not None and asset["plant_id"] != site:
+            # Strict, unlike operators: a tablet with a site is only ever
+            # sent its own site's machines (hoto_masters.assets), so it has
+            # no honest way to have captured any other.
+            problems.insert(0, f"{asset['fleet_code'] or asset_id} is not one of "
+                               f"this site's machines")
+        if problems:
+            # 422 and not 403. A 403 tells the tablet that IT was refused,
+            # and it keeps the handover queued and retries for ever. This is
+            # the handover being refused; the tablet parks it and shows why.
+            raise CaptureError(problems)
+        named = found.get("operator_id")
+        if named and named["operator_ref"]:
+            actor = named["operator_ref"]
 
     # ── the template, as resolved for the production day ────────────────────
     from app.services import hoto_masters as masters
@@ -476,7 +597,36 @@ def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
     template_drift = (claimed_tpl is not None and claimed_tpl != head["template_id"]) or \
                      (claimed_ver is not None and claimed_ver != head["version"])
 
-    items = _items_for(db, head["template_id"])
+    # ── ANSWERS ARE CHECKED AGAINST THE CHECKLIST THAT WAS SHOWN ─────────────
+    # A tablet resolves its checklist from the masters it last synced. On the
+    # day a new version is published, a tablet that has not synced since
+    # shows the previous one -- and every answer it sends is to that one's
+    # items. Checked against the new version, each of its checks was
+    # "unanswered" and the handover was refused, permanently, though it
+    # happened exactly as recorded. Migration 170 would have done this to
+    # every Dozer, Excavator and Tipper handover filed on a stale tablet.
+    #
+    # So when the device names a template that this office actually published
+    # for this machine type (ACTIVE, or RETIRED since) and whose scope admits
+    # this machine's site, its answers are checked against that one and it is
+    # stored as answered. A DRAFT was never sent to any tablet, and a template
+    # for another machine type was never shown for this one; either falls back
+    # to the version in force. The mismatch is still raised below, so the
+    # office sees which tablets are behind.
+    used = head
+    if template_drift and isinstance(claimed_tpl, int) and not isinstance(claimed_tpl, bool):
+        shown = db.execute(text("""
+            SELECT template_id, name, version, plant_id, org_unit_id, effective_from
+              FROM hoto_checklist_template
+             WHERE template_id = :t AND asset_type_id = :at
+               AND status IN ('ACTIVE', 'RETIRED')
+               AND (plant_id IS NULL OR plant_id = :plant)
+        """), {"t": claimed_tpl, "at": asset["asset_type_id"],
+               "plant": asset["plant_id"]}).mappings().first()
+        if shown:
+            used = dict(shown)
+
+    items = _items_for(db, used["template_id"])
     answers = {int(r["item_id"]): r for r in (payload.get("responses") or [])}
     verdict = evaluate(items, answers)
 
@@ -546,7 +696,7 @@ def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
         "u": client_uuid, "a": asset_id, "si": payload.get("shift_instance_id"),
         "dep": payload.get("deployment_id"), "st": session_type, "seq": seq,
         "op": payload.get("operator_id"), "emp": payload.get("operator_emp_id"),
-        "tpl": head["template_id"], "ver": head["version"],
+        "tpl": used["template_id"], "ver": used["version"],
         "meter": payload.get("meter_reading"),
         "uom": payload.get("meter_uom") or asset["reading_uom"],
         "fuel": payload.get("fuel_level"), "loc": payload.get("location_id"),
@@ -586,7 +736,9 @@ def submit(db: Session, payload: dict[str, Any], actor: str) -> dict[str, Any]:
             detail.append(f"device said {device_status}, server says {server_status}")
         if template_drift:
             detail.append(f"device answered template {claimed_tpl} v{claimed_ver}, "
-                          f"in force was {head['template_id']} v{head['version']}")
+                          f"in force was {head['template_id']} v{head['version']}"
+                          + ("; checked against the one it answered" if used is not head
+                             else "; checked against the one in force"))
         # ops_exception.hoto_id points at the superseded `hoto` table, so the
         # session reference goes in the detail until phase 8 repoints it.
         db.execute(text("""

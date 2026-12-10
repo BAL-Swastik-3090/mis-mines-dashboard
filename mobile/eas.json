@@ -10,7 +10,7 @@
       },
       "channel": "trial",
       "env": {
-        "EXPO_PUBLIC_HOTO_API": "https://mines.balasorealloys.in"
+        "EXPO_PUBLIC_HOTO_API": "https://mineapp.balasorealloys.in"
       }
     },
     "trial-dev": {
@@ -29,7 +29,7 @@
       },
       "channel": "production",
       "env": {
-        "EXPO_PUBLIC_HOTO_API": "https://mines.balasorealloys.in"
+        "EXPO_PUBLIC_HOTO_API": "https://mineapp.balasorealloys.in"
       }
     }
   },
