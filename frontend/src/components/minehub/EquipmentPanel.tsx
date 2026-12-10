@@ -11,15 +11,16 @@
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Search, Link2, Trash2, Check, Loader2, Radio, ChevronDown, ChevronRight,
-  Cpu, Zap, Plus, Building2, X, Rows3, LayoutGrid, CircleSlash, Gauge,
-  SlidersHorizontal, Layers, Download, CheckSquare,
+  Building2, Check, CheckSquare, ChevronDown, ChevronRight, CircleSlash, Cpu, Download, Gauge, Layers, LayoutGrid, Link2, Loader2, MessageSquare, Plus, Radio, Rows3, Search, SlidersHorizontal, Tag, Trash2, X, Zap,
 } from "lucide-react";
 import api from "@/lib/api";
 import ColumnFilter, {
   optionsFrom, matches, SortHeader, type SortDir,
 } from "./ColumnFilter";
 import CommentThread from "@/components/comments/CommentThread";
+import {
+  TagChips, TagEditor, TagManager, useTagCatalogue, type AssetTag,
+} from "./AssetTags";
 import { useAuth } from "@/contexts/useAuth";
 import AssetForm from "./AssetForm";
 import { toCsv, download } from "./spreadsheet";
@@ -42,9 +43,21 @@ interface Asset {
   version?: number; approval_status?: string;
   updated_at?: string | null; created_at?: string | null;
   last_changed_by?: string | null; last_changed_name?: string | null;
+  /** What the mine calls it — new, hired, carrying a breaker. Several at
+   *  once, which is why it is a list and not a column. */
+  tags?: AssetTag[] | null;
 }
 interface Identity { asset_identity_id: number; system: string; external_code: string }
-interface Unmapped { vehicle_desc: string; feed: string; rows_: number; last_seen: string }
+interface Unmapped {
+  vehicle_desc: string; feed: string; rows_: number; last_seen: string;
+  days_silent: number | null;
+  suggested_asset_id: number | null; suggested_fleet_code: string | null;
+  suggested_nickname: string | null; suggested_reason: string | null;
+}
+interface FeedHealth {
+  feeds: { feed: string; rows_: number; names: number; last_seen: string; days_silent: number | null }[];
+  days_silent: number | null;
+}
 
 /** Approval state is separate from operating state — a machine can be running
     while its record is still awaiting review. */
@@ -213,6 +226,38 @@ const SORT_WORDS: Record<SortKey, [string, string]> = {
   status:    ["Working first", "Scrapped first"],
 };
 
+/** Notes on a machine, on the row rather than inside it.
+ *
+ *  An open note is amber: somebody asked for something and nobody has closed
+ *  it. Once they are all closed the badge stays, in grey, because "this
+ *  machine has been talked about" is itself worth seeing before you expand.
+ *  Unread is marked with a dot rather than a second number -- two numbers on
+ *  a badge this size is a puzzle, not a signal. */
+function NoteBadge({ count, onOpen }: {
+  count?: { total: number; open: number; unread: number };
+  onOpen: () => void;
+}) {
+  if (!count?.total) return null;
+  const open = count.open > 0;
+  return (
+    <button
+      onClick={onOpen}
+      title={`${count.total} note${count.total === 1 ? "" : "s"}`
+             + (count.open ? `, ${count.open} still open` : "")
+             + (count.unread ? `, ${count.unread} you have not read` : "")}
+      className={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5
+                  text-[10.5px] font-semibold ring-1 transition-colors
+                  ${open ? "bg-amber-bg ring-amber-ring text-amber hover:bg-amber/15"
+                         : "bg-slate-bg ring-slate-ring text-slate hover:bg-slate/15"}`}>
+      <MessageSquare className="w-3 h-3" />
+      {open ? `${count.open} open` : count.total}
+      {count.unread > 0 && (
+        <span className="w-1.5 h-1.5 rounded-full bg-rose" aria-label="unread" />
+      )}
+    </button>
+  );
+}
+
 export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenChange, onChanged }: {
   addOpen?: boolean; onAddOpenChange?: (v: boolean) => void;
   /** The registration sheet is on screen — editing counts, not just adding. */
@@ -224,7 +269,20 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const [summary, setSummary] = useState<Summary | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
+  /* How many notes each machine carries, and whether any are new to me.
+     The register is the only place notes are written, and until this badge
+     existed a machine with three open modification requests looked exactly
+     like one nobody had ever said anything about -- so the one person using
+     the feature was writing into a row nobody had reason to expand. */
+  const [notes, setNotes] = useState<Record<string,
+    { total: number; open: number; unread: number }>>({});
   const [unmapped, setUnmapped] = useState<Unmapped[]>([]);
+  const [feedHealth, setFeedHealth] = useState<FeedHealth | null>(null);
+  //: Which machine each queued name will be linked to. Seeded from the
+  //: server's suggestion, overridable per row, so a disagreement costs one
+  //: dropdown rather than abandoning the queue.
+  const [linkTo, setLinkTo] = useState<Record<string, number | null>>({});
+  const [linking, setLinking] = useState(false);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -232,6 +290,12 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const [expanded, setExpanded] = useState<number | null>(null);
   const [propulsion, setPropulsion] = useState("");
+  /** Labels the register is narrowed to. Several narrow rather than widen:
+   *  NEW and CRUSHER means the new machines carrying a crusher, which is
+   *  what somebody ticking both actually wants. */
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const [labelsOpen, setLabelsOpen] = useState(false);
+  const catalogue = useTagCatalogue();
   // The register opens on the machines that still work. Everything ever
   // registered is one click away, but a list that leads with four scrapped
   // lorries is a list people stop trusting to show them the fleet.
@@ -315,7 +379,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
 
   const narrowed = Boolean(by.type || by.owner || by.make || by.model
     || by.linked || by.category || by.fuel || by.approval
-    || propulsion || query.trim() || stage !== "IN_SERVICE");
+    || propulsion || tagFilter.length || query.trim() || stage !== "IN_SERVICE");
 
   const evCount = React.useMemo(
     () => assets.filter((a) => a.propulsion === "EV" || a.propulsion === "HYBRID").length,
@@ -331,12 +395,16 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [s, a, u] = await Promise.all([
+      const [s, a, u, h] = await Promise.all([
         api.get("/minehub/summary"),
         api.get("/minehub/assets"),
         api.get("/minehub/unmapped-telematics"),
+        api.get("/minehub/telematics-feed-health"),
       ]);
-      setSummary(s.data); setAssets(a.data ?? []); setUnmapped(u.data ?? []);
+      setSummary(s.data); setAssets(a.data ?? []); setFeedHealth(h.data ?? null);
+      const rows: Unmapped[] = u.data ?? [];
+      setUnmapped(rows);
+      setLinkTo(Object.fromEntries(rows.map((r) => [r.vehicle_desc, r.suggested_asset_id])));
     } catch (e: unknown) {
       const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
       setError(d ?? "Could not reach the platform database.");
@@ -371,10 +439,14 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
       if (by.linked === "NONE" && a.alias_count) return false;
       if (propulsion === "EV" && a.propulsion !== "EV" && a.propulsion !== "HYBRID") return false;
       if (propulsion === "NON_EV" && a.propulsion === "EV") return false;
+      if (tagFilter.length) {
+        const worn = new Set((a.tags ?? []).map((t) => t.code));
+        if (!tagFilter.every((c) => worn.has(c))) return false;
+      }
       if (!q) return true;
       return matchesSearch(q, [a.fleet_code, a.nickname, a.registration_no, a.make, a.model, a.asset_type]);
     });
-  }, [assets, query, propulsion, stage, by]);
+  }, [assets, query, propulsion, tagFilter, stage, by]);
 
   // Ordered after filtering, so the sort applies to what is on screen rather
   // than to a list most of which is not.
@@ -438,6 +510,20 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   // A selection only ever means rows you can see. Filtering the list down and
   // then acting on something scrolled out of existence is the bug this avoids.
   const visible = useMemo(() => sections.flatMap((x) => x.rows), [sections]);
+
+  /* One call for the whole list rather than one per row -- the difference
+     between a badge and a slow page. Keyed by asset_id as a string, because
+     that is what JSON object keys are. */
+  useEffect(() => {
+    const ids = assets.map((a) => a.asset_id);
+    if (!ids.length) { setNotes({}); return; }
+    let dropped = false;
+    void api.get("/comments/meta/counts",
+                 { params: { entity_type: "ASSET", ids: ids.join(",") } })
+      .then((r) => { if (!dropped) setNotes(r.data ?? {}); })
+      .catch(() => { if (!dropped) setNotes({}); });
+    return () => { dropped = true; };
+  }, [assets]);
   const pickedHere = useMemo(
     () => visible.filter((a) => picked.has(a.asset_id)), [visible, picked]);
   const allPicked = visible.length > 0 && pickedHere.length === visible.length;
@@ -549,6 +635,41 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const startRegister = (u?: Unmapped) => {
     setPrefill(u ? { fleet_code: u.vehicle_desc, telematics_code: u.vehicle_desc } : {});
     onAddOpenChange?.(true);
+  };
+
+  /** Point queued telematics names at machines already in the register.
+
+      Linking is the common case and registering is the exception, which is
+      the opposite of how this queue used to read. Every name here already has
+      a machine; creating a second record for it would split that machine's
+      hours and fuel across two rows with nothing to say they are one. */
+  const suggestedNames = useMemo(
+    () => unmapped
+      .filter((u) => u.suggested_asset_id && linkTo[u.vehicle_desc] === u.suggested_asset_id)
+      .map((u) => u.vehicle_desc),
+    [unmapped, linkTo],
+  );
+
+  const linkQueued = async (names: string[]) => {
+    const links = names
+      .map((n) => ({ external_code: n, asset_id: linkTo[n] }))
+      .filter((l): l is { external_code: string; asset_id: number } => !!l.asset_id);
+    if (!links.length) return;
+    setLinking(true);
+    try {
+      const { data } = await api.post("/minehub/telematics/link", { links });
+      const done = data?.linked?.length ?? 0;
+      const skipped = data?.skipped ?? [];
+      setNotice(
+        skipped.length
+          ? `Linked ${done}. ${skipped.length} skipped — ${skipped[0].why}`
+          : `Linked ${done} ${done === 1 ? "machine" : "machines"} to their telematics.`,
+      );
+      await load();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(d ?? "Could not link those names.");
+    } finally { setLinking(false); }
   };
 
   const addAlias = async (assetId: number, system: string, code: string) => {
@@ -769,6 +890,49 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
               value={by.approval} options={menus.approval} onChange={set("approval")} />
           )}
 
+          {/* Labels narrow like any other filter, but they are chips
+              rather than a dropdown: there are few of them, they are
+              coloured, and the colour is how people recognise them on the
+              rows above. A dropdown would hide exactly the thing that makes
+              them readable. */}
+          {catalogue.tags.some((t) => t.is_active && t.machines > 0) && (
+            <>
+              <span className="w-px self-stretch bg-border-light mx-1" />
+              <span className="inline-flex items-center gap-1.5 text-[11px]
+                               font-semibold text-txt-light">
+                <Tag className="w-3.5 h-3.5" /> Labelled
+              </span>
+              {catalogue.tags.filter((t) => t.is_active && t.machines > 0)
+                .map((t) => {
+                  const on = tagFilter.includes(t.code);
+                  return (
+                    <button key={t.code} type="button"
+                      onClick={() => setTagFilter(on
+                        ? tagFilter.filter((c) => c !== t.code)
+                        : [...tagFilter, t.code])}
+                      title={on ? `Stop narrowing to ${t.label}`
+                                : `${t.machines} machine${t.machines === 1 ? "" : "s"}`}
+                      className={on ? "" : "opacity-55 hover:opacity-100"}>
+                      <Chip tone={t.tone} dot={false} className={on ? "ring-2" : ""}>
+                        {t.label}
+                        <span className="ml-1 tabular-nums opacity-70">{t.machines}</span>
+                      </Chip>
+                    </button>
+                  );
+                })}
+            </>
+          )}
+
+          <span className="w-px self-stretch bg-border-light mx-1" />
+          <button type="button" onClick={() => setLabelsOpen(!labelsOpen)}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1
+                        text-[11px] font-semibold transition-colors
+                        ${labelsOpen ? "bg-navy text-white"
+                                     : "text-txt-light hover:text-navy hover:bg-bg-soft"}`}>
+            <Tag className="w-3.5 h-3.5" />
+            {labelsOpen ? "Done" : "Manage labels"}
+          </button>
+
           <span className="w-px self-stretch bg-border-light mx-1" />
 
           {/* Grouping is not a filter — nothing is hidden by it — so it sits
@@ -794,6 +958,17 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             </span>
           )}
         </div>
+
+        {labelsOpen && (
+          <div className="px-5 py-4 border-b border-border-light bg-bg-light">
+            <TagManager tags={catalogue.tags} mayManage={mayManage}
+              onChanged={() => { void catalogue.reload(); void load(); }}
+              onFilter={(code) => {
+                setTagFilter([code]);
+                setLabelsOpen(false);
+              }} />
+          </div>
+        )}
 
         {/* Set in the column headings, shown together here. Five filters you
             can only see by opening five menus is five filters somebody
@@ -956,6 +1131,14 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                           <span>{a.fleet_code}{a.registration_no ? ` · ${a.registration_no}` : ""}</span>
                         </div>
                       </button>
+                      <span className="flex items-center gap-1.5 flex-wrap mt-1">
+                        <NoteBadge count={notes[String(a.asset_id)]}
+                          onOpen={() => setExpanded(
+                            expanded === a.asset_id ? null : a.asset_id)} />
+                        {/* Three, then a count. A machine wearing six labels
+                            must not push the fleet code out of its column. */}
+                        <TagChips tags={a.tags} max={3} />
+                      </span>
                     </Td>
                     <Td>
                       <span className="inline-flex items-center gap-1.5">
@@ -1042,6 +1225,24 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                         )}
                         {mayManage && <AliasAdder onAdd={(s, c) => addAlias(a.asset_id, s, c)} />}
 
+                        {/* What the mine calls it. Here rather than on a
+                            settings screen, because the moment somebody
+                            decides a machine is "the one with the crusher"
+                            is the moment they are looking at it. */}
+                        <div className="mt-4">
+                          <div className="text-[10.5px] font-bold uppercase
+                                          tracking-[.12em] text-txt-light mb-2
+                                          font-condensed">
+                            What the mine calls it
+                          </div>
+                          <TagEditor assetId={a.asset_id}
+                            fleetCode={a.fleet_code || a.asset_ref || "this machine"}
+                            tags={a.tags} catalogue={catalogue.tags}
+                            mayManage={mayManage}
+                            onChanged={() => void load()}
+                            onCatalogueChanged={() => void catalogue.reload()} />
+                        </div>
+
                         {/* Notes live where the machine is, not on a screen
                             somebody has to remember to open. */}
                         <div className="mt-4">
@@ -1060,40 +1261,140 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
         </div>
         )}
       </Card>
-      {/* The queue: telematics with nothing to attribute it to */}
+      {/* The queue: telematics names with nothing to attribute them to.
+
+          This is a LINKING queue. It used to be headed "machines transmitting
+          but unregistered" with a Register button on every row, which was two
+          mistakes in one line: the machines are nearly all in the register
+          already, and registering from here would have created a second record
+          for each -- 43 duplicates on a fleet of 97, every tipper's hours and
+          fuel split across two rows that nothing joins back together.
+
+          So each row now names the machine it means and why, and the action is
+          to link. Registering stays available for a name that really is new. */}
       {unmapped.length > 0 && (
         <div ref={queue}>
         <Card tone="amber">
-          <CardHeader title={`${unmapped.length} machines transmitting but unregistered`}
+          <CardHeader
+            title={`${unmapped.length} telematics ${unmapped.length === 1 ? "name" : "names"} not linked to a machine`}
             icon={Radio} tone="amber"
-            subtitle="These send telematics the platform cannot attribute to anything. Registering one links its history in the same action."
-            actions={unmapped.length > 8 && (
-              <Button size="sm" variant="secondary" onClick={() => setAllUnmapped((v) => !v)}>
-                {allUnmapped ? "Show fewer" : `Show all ${unmapped.length}`}
-              </Button>
-            )} />
+            subtitle="Their running hours, fuel and utilisation cannot reach any machine until they are linked. Linking points the feed at a machine the register already holds — it does not create a second record."
+            actions={
+              <div className="flex items-center gap-2">
+                {suggestedNames.length > 0 && mayManage && (
+                  <Button size="sm" variant="primary" disabled={linking}
+                    onClick={() => void linkQueued(suggestedNames)}>
+                    {linking ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                             : <Link2 className="w-3.5 h-3.5" />}
+                    Link all {suggestedNames.length} suggested
+                  </Button>
+                )}
+                {unmapped.length > 8 && (
+                  <Button size="sm" variant="secondary" onClick={() => setAllUnmapped((v) => !v)}>
+                    {allUnmapped ? "Show fewer" : `Show all ${unmapped.length}`}
+                  </Button>
+                )}
+              </div>
+            } />
+
+          {/* Whether anything is still arriving is a fact about the feed, not
+              about this list, and it changes what the list means: a name that
+              stopped sending a month ago is not a machine waiting to be linked,
+              it is a feed somebody needs to go and look at. */}
+          {feedHealth?.days_silent != null && feedHealth.days_silent > 2 && (
+            <div className="px-5 py-3 border-b border-border-light bg-rose/[0.06]
+                            flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px]">
+              <CircleSlash className="w-4 h-4 text-rose shrink-0" />
+              <span className="font-semibold text-rose-dark">
+                Nothing has arrived from the telematics feed for {feedHealth.days_silent} days.
+              </span>
+              <span className="text-txt-muted">
+                Last record {String(feedHealth.feeds[0]?.last_seen ?? "").slice(0, 16).replace("T", " ")}.
+                Linking still works, but no new hours will follow until the feed runs again.
+              </span>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[560px]">
+            <table className="w-full min-w-[720px]">
               <thead>
                 <tr><Th>Telematics name</Th><Th>Feed</Th><Th className="text-right">Records</Th>
-                    <Th>Last seen</Th><Th className="text-right">Action</Th></tr>
+                    <Th>Last record</Th><Th>Link to machine</Th><Th className="text-right">Action</Th></tr>
               </thead>
               <tbody>
-                {(allUnmapped ? unmapped : unmapped.slice(0, 8)).map((u) => (
-                  <tr key={`${u.feed}-${u.vehicle_desc}`} className="hover:bg-bg-light transition-colors">
+                {(allUnmapped ? unmapped : unmapped.slice(0, 8)).map((u) => {
+                  const chosen = linkTo[u.vehicle_desc] ?? null;
+                  return (
+                  <tr key={`${u.feed}-${u.vehicle_desc}`} className="hover:bg-bg-light transition-colors align-top">
                     <Td className="font-mono text-[12px] text-navy font-semibold">{u.vehicle_desc}</Td>
                     <Td><Chip tone={u.feed === "MAN" ? "sky" : "violet"} dot={false}>{u.feed}</Chip></Td>
                     <Td className="text-right tabular-nums">{u.rows_.toLocaleString()}</Td>
-                    <Td className="text-txt-muted">{String(u.last_seen ?? "").slice(0, 16).replace("T", " ")}</Td>
-                    <Td className="text-right">
+                    <Td className="text-txt-muted whitespace-nowrap">
+                      {String(u.last_seen ?? "").slice(0, 10)}
+                    </Td>
+                    <Td>
+                      {mayManage ? (
+                        <>
+                          <select
+                            value={chosen ?? ""}
+                            onChange={(e) => setLinkTo((m) => ({
+                              ...m,
+                              [u.vehicle_desc]: e.target.value ? Number(e.target.value) : null,
+                            }))}
+                            className="w-full max-w-[260px] px-2 py-1.5 text-[12.5px] rounded-md
+                                       border border-border bg-white text-navy
+                                       focus:outline-none focus:ring-2 focus:ring-gold/40">
+                            <option value="">— choose a machine —</option>
+                            {assets.map((a) => (
+                              <option key={a.asset_id} value={a.asset_id}>
+                                {a.fleet_code}
+                                {a.nickname && a.nickname !== a.fleet_code ? ` · ${a.nickname}` : ""}
+                                {/* A retired machine is still the right answer for
+                                    history, but whoever picks it should know. */}
+                                {a.status && a.status !== "ACTIVE" ? ` (${a.status.toLowerCase().replace("_", " ")})` : ""}
+                              </option>
+                            ))}
+                          </select>
+                          {/* The reason, not just the answer. A suggestion
+                              nobody can check is worse than none. */}
+                          <div className="mt-1 text-[11.5px] leading-snug">
+                            {u.suggested_reason && chosen === u.suggested_asset_id ? (
+                              <span className="text-emerald-dark">{u.suggested_reason}</span>
+                            ) : u.suggested_reason ? (
+                              <span className="text-txt-muted">
+                                suggested {u.suggested_fleet_code} — {u.suggested_reason}
+                              </span>
+                            ) : (
+                              <span className="text-amber-dark">
+                                No clear match — more than one machine could be meant.
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-[12.5px] text-txt-muted">
+                          {u.suggested_fleet_code ?? "—"}
+                        </span>
+                      )}
+                    </Td>
+                    <Td className="text-right whitespace-nowrap">
                       {mayManage && (
-                        <Button size="sm" variant="primary" onClick={() => startRegister(u)}>
-                          <Plus className="w-3.5 h-3.5" /> Register
-                        </Button>
+                        <div className="inline-flex flex-col items-end gap-1">
+                          <Button size="sm" variant="primary" disabled={!chosen || linking}
+                            onClick={() => void linkQueued([u.vehicle_desc])}>
+                            <Link2 className="w-3.5 h-3.5" /> Link
+                          </Button>
+                          <button type="button" onClick={() => startRegister(u)}
+                            className="text-[11.5px] text-txt-muted hover:text-navy underline
+                                       underline-offset-2 transition-colors">
+                            register as new
+                          </button>
+                        </div>
                       )}
                     </Td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1101,7 +1402,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             <button type="button" onClick={() => setAllUnmapped(true)}
               className="w-full px-5 py-3 text-[12.5px] font-semibold text-gold-dark
                          border-t border-border-light hover:bg-gold/[0.05] transition-colors">
-              {unmapped.length - 8} more waiting to be registered
+              {unmapped.length - 8} more waiting to be linked
             </button>
           )}
         </Card>

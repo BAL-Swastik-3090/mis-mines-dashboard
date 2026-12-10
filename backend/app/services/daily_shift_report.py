@@ -217,6 +217,8 @@ def form(pg: Session, d: date, code: str) -> dict:
         "entered": bool(rep or unit_rows),
         "report": {"shift_incharge": rep[0]["shift_incharge"] if rep else None,
                    "remarks": rep[0]["remarks"] if rep else None},
+        # The sheet's REMARKS:- line, the same under every shift (migration 162).
+        "fixed_remark": fixed_remark(pg),
         "last_edited_by": last[0]["entry_id"] if last else None,
         "last_edited_at": last[0]["entry_date"].isoformat() if last else None,
         "units": units(pg, d, code),
@@ -664,4 +666,35 @@ def update_location(pg: Session, lid: int, body: dict, actor: str) -> dict:
                          WHERE location_id = :i"""), {**diff, "e": actor, "i": lid})
     for k, v in diff.items():
         _log(pg, None, None, None, f"LOCATION:{k}", "UPDATE", f"{cur[0]['name']}: {cur[0].get(k)}", v, actor)
+    return {"action": "saved"}
+
+
+# ── the sheet's fixed remark (migration 162, dsr.manage) ────────────────────
+def fixed_remark(pg: Session) -> str | None:
+    if not pg.execute(text("SELECT to_regclass('minehub.dsr_setting') IS NOT NULL")).scalar_one():
+        return None
+    return pg.execute(text("SELECT value FROM minehub.dsr_setting WHERE setting_key = 'fixed_remark'")).scalar()
+
+
+def set_fixed_remark(pg: Session, body: dict, actor: str) -> dict:
+    if not pg.execute(text("SELECT to_regclass('minehub.dsr_setting') IS NOT NULL")).scalar_one():
+        raise DsrError(["The fixed remark is not set up yet (migration 162 has not been applied)."])
+    v = _clean(body.get("value"))
+    problems = []
+    if not v:
+        problems.append("The remark cannot be empty.")
+    elif len(v) > 4000:
+        problems.append("The remark is longer than 4,000 characters.")
+    if not actor:
+        problems.append("The change has no signed-in author.")
+    if problems:
+        raise DsrError(problems)
+    was = fixed_remark(pg)
+    if was == v:
+        return {"action": "unchanged"}
+    pg.execute(text("""INSERT INTO minehub.dsr_setting (setting_key, value, entry_id, updated_by)
+                       VALUES ('fixed_remark', :v, :e, :e)
+                       ON CONFLICT (setting_key) DO UPDATE SET value = :v, updated_at = now(), updated_by = :e"""),
+               {"v": v, "e": actor})
+    _log(pg, None, None, None, "FIXED_REMARK", "UPDATE" if was is not None else "INSERT", was, v, actor)
     return {"action": "saved"}

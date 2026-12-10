@@ -18,8 +18,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  MessageSquare, Loader2, Send, Pin, Check, CornerDownRight, Pencil,
-  Trash2, X, AtSign,
+  AtSign, Check, CornerDownRight, Loader2, MessageSquare, Pencil, Pin, Send, Trash2, Truck, X,
 } from "lucide-react";
 import api from "@/lib/api";
 import { Avatar, Button, Chip } from "@/components/minehub/ui";
@@ -31,6 +30,7 @@ export type EntityKind =
 export interface Note {
   comment_id: number; parent_id: number | null; body: string;
   mentions: string[]; mention_names: Record<string, string>;
+  asset_mentions?: number[]; asset_mention_names?: Record<string, string>;
   is_resolved: boolean; resolved_by: string | null; resolved_by_name: string | null;
   resolved_at: string | null; is_pinned: boolean;
   author_emp_id: string; author_name: string;
@@ -38,7 +38,19 @@ export interface Note {
   replies?: Note[];
 }
 
-interface Person { emp_id: string; name: string }
+interface Person {
+  emp_id: string; name: string;
+  /** What tells two people with the same surname apart. There are several
+   *  Sahoos, Beheras and Dases on the access list, and a picker that shows
+   *  four identical rows makes the writer guess. */
+  department?: string | null; designation?: string | null;
+}
+
+/** A machine, as the picker offers it. */
+interface Thing { id: number; label: string }
+
+/** What the caret is in the middle of: @somebody, or /something. */
+type Picking = "person" | "machine" | null;
 
 /** When it was said, the way somebody would say it. */
 export function said(iso: string): string {
@@ -53,20 +65,42 @@ export function said(iso: string): string {
     { day: "2-digit", month: "short", year: "numeric" });
 }
 
-/** Draw @3090 as the person's name, not the number. */
-export function Body({ text, names }: { text: string; names: Record<string, string> }) {
-  const parts = text.split(/(@[A-Za-z0-9_.-]{2,32})/g);
+/** Draw @3090 as the person's name, and /EX-1 as the machine.
+ *
+ * A machine token only becomes a link when the note actually resolved it to
+ * a machine when it was written. That is what keeps 08/12/2026 and "3/4
+ * shift" as the ordinary text they are: the register holds nothing called
+ * 2026, so nothing was stored, so nothing is drawn.
+ */
+export function Body({ text, names, machines }: {
+  text: string;
+  names: Record<string, string>;
+  machines?: Record<string, string>;
+}) {
+  const linked = new Set(Object.values(machines ?? {}).map((c) => c.toUpperCase()));
+  const parts = text.split(/(@[A-Za-z0-9_.-]{2,32}|\/[A-Za-z0-9][A-Za-z0-9_-]{1,23})/g);
   return (
     <p className="text-[13px] text-txt-primary whitespace-pre-wrap break-words leading-relaxed">
       {parts.map((part, i) => {
-        if (!part.startsWith("@")) return <span key={i}>{part}</span>;
-        const id = part.slice(1);
-        return (
-          <span key={i} className="inline-flex items-center rounded bg-sky-bg px-1
-                                   text-sky font-semibold" title={id}>
-            @{names[id] ?? id}
-          </span>
-        );
+        if (part.startsWith("@")) {
+          const id = part.slice(1);
+          return (
+            <span key={i} className="inline-flex items-center rounded bg-sky-bg px-1
+                                     text-sky font-semibold" title={id}>
+              @{names[id] ?? id}
+            </span>
+          );
+        }
+        if (part.startsWith("/") && linked.has(part.slice(1).toUpperCase())) {
+          return (
+            <span key={i} className="inline-flex items-center gap-0.5 rounded
+                                     bg-violet-bg px-1 text-violet font-semibold"
+                  title="A machine on the register">
+              <Truck className="w-3 h-3" />{part.slice(1)}
+            </span>
+          );
+        }
+        return <span key={i}>{part}</span>;
       })}
     </p>
   );
@@ -93,7 +127,8 @@ export default function CommentThread({
   const [editing, setEditing] = useState<Note | null>(null);
 
   const [people, setPeople] = useState<Person[]>([]);
-  const [picking, setPicking] = useState(false);
+  const [things, setThings] = useState<Thing[]>([]);
+  const [picking, setPicking] = useState<Picking>(null);
   const [pickQuery, setPickQuery] = useState("");
   const box = useRef<HTMLTextAreaElement>(null);
 
@@ -113,40 +148,64 @@ export default function CommentThread({
 
   useEffect(() => { void load(); }, [load]);
 
-  // The mention list is fetched once, when somebody first types @, rather than
-  // on every mount — most visits to a thread never mention anybody.
+  // Each list is fetched once, when somebody first reaches for it, rather
+  // than on every mount — most visits to a thread never mention anything.
   useEffect(() => {
-    if (!picking || people.length) return;
+    if (picking !== "person" || people.length) return;
     void api.get("/comments/meta/people")
       .then((r) => setPeople(r.data ?? []))
       .catch(() => setPeople([]));
   }, [picking, people.length]);
 
+  useEffect(() => {
+    if (picking !== "machine" || things.length) return;
+    void api.get("/comments/meta/things", { params: { entity_type: "ASSET" } })
+      .then((r) => setThings(r.data ?? []))
+      .catch(() => setThings([]));
+  }, [picking, things.length]);
+
   const matches = useMemo(() => {
     const term = pickQuery.toLowerCase();
+    if (picking === "machine") {
+      return things.filter((t) => !term || t.label.toLowerCase().includes(term))
+        .slice(0, 6);
+    }
     return people.filter((p) => !term
-      || p.name.toLowerCase().includes(term) || p.emp_id.includes(term)).slice(0, 6);
-  }, [people, pickQuery]);
+      || p.name.toLowerCase().includes(term)
+      || p.emp_id.includes(term)
+      || (p.department ?? "").toLowerCase().includes(term)
+      || (p.designation ?? "").toLowerCase().includes(term)).slice(0, 6);
+  }, [picking, people, things, pickQuery]);
 
-  /** Watch the caret for an @ that has not been completed yet. */
+  /** Watch the caret for an @ or a / that has not been completed yet.
+   *
+   * The slash only counts at the start of a word. Without that, every date
+   * somebody types — 08/12/2026 — opens a machine picker twice, which is the
+   * kind of thing that makes people stop typing dates.
+   */
   const onType = (value: string) => {
     setDraft(value);
     const upto = value.slice(0, box.current?.selectionStart ?? value.length);
-    const open = /@([A-Za-z0-9_.-]*)$/.exec(upto);
-    setPicking(Boolean(open));
-    setPickQuery(open?.[1] ?? "");
+    const person = /@([A-Za-z0-9_.-]*)$/.exec(upto);
+    const machine = /(?:^|\s)\/([A-Za-z0-9_-]*)$/.exec(upto);
+    setPicking(person ? "person" : machine ? "machine" : null);
+    setPickQuery(person?.[1] ?? machine?.[1] ?? "");
   };
 
-  const insert = (person: Person) => {
+  /** Put the chosen thing in, replacing the half-typed token. */
+  const insert = (what: Person | Thing) => {
     const el = box.current;
     const at = el?.selectionStart ?? draft.length;
-    const before = draft.slice(0, at).replace(/@([A-Za-z0-9_.-]*)$/, "");
-    const next = `${before}@${person.emp_id} ${draft.slice(at)}`;
-    setDraft(next);
-    setPicking(false);
+    const isPerson = "emp_id" in what;
+    const token = isPerson ? `@${what.emp_id}` : `/${what.label}`;
+    const before = isPerson
+      ? draft.slice(0, at).replace(/@([A-Za-z0-9_.-]*)$/, "")
+      : draft.slice(0, at).replace(/\/([A-Za-z0-9_-]*)$/, "");
+    setDraft(`${before}${token} ${draft.slice(at)}`);
+    setPicking(null);
     requestAnimationFrame(() => {
       el?.focus();
-      const caret = before.length + person.emp_id.length + 2;
+      const caret = before.length + token.length + 1;
       el?.setSelectionRange(caret, caret);
     });
   };
@@ -208,7 +267,8 @@ export default function CommentThread({
           </div>
 
           <div className={note.is_resolved ? "opacity-60" : ""}>
-            <Body text={note.body} names={note.mention_names ?? {}} />
+            <Body text={note.body} names={note.mention_names ?? {}}
+                    machines={note.asset_mention_names ?? {}} />
           </div>
 
           {rights.write && (
@@ -311,14 +371,14 @@ export default function CommentThread({
             <textarea ref={box} rows={compact ? 2 : 2} value={draft}
               onChange={(e) => onType(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape") { setPicking(false); }
+                if (e.key === "Escape") { setPicking(null); }
                 // Enter sends, Shift+Enter breaks the line — the way every
                 // message box people already use behaves.
                 if (e.key === "Enter" && !e.shiftKey && !picking) {
                   e.preventDefault(); void send();
                 }
               }}
-              placeholder="Write a note… type @ to tell somebody"
+              placeholder="Write a note… @ tells somebody, / points at a machine"
               className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-[13px]
                          text-txt-primary placeholder:text-txt-light resize-y
                          focus:outline-none focus:ring-2 focus:ring-gold/30
@@ -332,25 +392,44 @@ export default function CommentThread({
           </div>
 
           {picking && matches.length > 0 && (
-            <div className="absolute bottom-full left-4 mb-1 w-64 rounded-lg border
+            <div className="absolute bottom-full left-4 mb-1 w-72 rounded-lg border
                             border-slate-200 bg-white shadow-lg overflow-hidden z-20">
               <p className="px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-wide
                             text-txt-light bg-slate-50 flex items-center gap-1">
-                <AtSign className="w-3 h-3" /> Tell somebody
+                {picking === "machine"
+                  ? <><Truck className="w-3 h-3" /> Point at a machine</>
+                  : <><AtSign className="w-3 h-3" /> Tell somebody</>}
               </p>
-              {matches.map((p) => (
-                <button key={p.emp_id} onClick={() => insert(p)}
+              {matches.map((m) => ("emp_id" in m ? (
+                <button key={m.emp_id} onClick={() => insert(m)}
                   className="w-full px-3 py-1.5 flex items-center gap-2 text-left
                              hover:bg-gold/[0.07]">
-                  <Avatar name={p.name} size="sm" />
-                  <span className="min-w-0">
+                  <Avatar name={m.name} size="sm" />
+                  <span className="min-w-0 flex-1">
                     <span className="block text-[12.5px] font-semibold text-navy truncate">
-                      {p.name}
+                      {m.name}
                     </span>
-                    <span className="block text-[10.5px] text-txt-light">{p.emp_id}</span>
+                    {/* Who they are, not just which number they are. A name on
+                        its own does not tell one Sahoo from another. */}
+                    <span className="block text-[10.5px] text-txt-light truncate">
+                      {[m.designation, m.department].filter(Boolean).join(" · ")
+                        || m.emp_id}
+                    </span>
                   </span>
                 </button>
-              ))}
+              ) : (
+                <button key={m.id} onClick={() => insert(m)}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 text-left
+                             hover:bg-gold/[0.07]">
+                  <span className="w-6 h-6 shrink-0 rounded-md bg-violet-bg
+                                   flex items-center justify-center">
+                    <Truck className="w-3.5 h-3.5 text-violet" />
+                  </span>
+                  <span className="block text-[12.5px] font-semibold text-navy truncate">
+                    {m.label}
+                  </span>
+                </button>
+              )))}
             </div>
           )}
         </div>

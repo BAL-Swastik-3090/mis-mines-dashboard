@@ -28,6 +28,14 @@ import { type AppPage } from "@/contexts/useAppPage";
 const DATELESS_PAGES = new Set<AppPage>([
   "hoto-board", "hoto-defects", "hoto-checklists", "hoto-devices",
   "hoto-stickers", "hoto-app",
+  // EQUIPMENT 360 FOR THE SAME REASON AS THE ENTRY FORMS. The registry, the
+  // notes, the alerts and the class sheet are all "as things stand"; the
+  // pre-deployment sheet carries its own date box because the day being
+  // declared is that sheet's own field. So the range in the header drove
+  // nothing on this page while sitting directly above a date that did — two
+  // dates on one screen, one of them inert, which is how people learn to
+  // distrust the filter everywhere else.
+  "minehub",
   ...ENTRY_PAGES,
 ]);
 

@@ -37,7 +37,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db
-from app.services import people
+from app.services import note_alerts, people
 
 router = APIRouter(prefix="/api/comments", tags=["Notes"])
 
@@ -64,6 +64,47 @@ ENTITIES = {
 # @3101 in the body is a mention. Employee ids rather than names, because a name
 # is not an identity and "tell Sahoo" has never reached anybody.
 MENTION = re.compile(r"@([A-Za-z0-9_.-]{2,32})")
+
+# "/EX-1" points at a machine. A slash before a word is far too common in
+# ordinary writing — 08/12/2026, and/or, 3/4 shift — to treat as a link on
+# sight, so a token only becomes one when the register actually holds a
+# machine by that name. No machine is called 2026, so no date ever links.
+ASSET_TOKEN = re.compile(r"/([A-Za-z0-9][A-Za-z0-9_-]{1,23})")
+
+
+def _assets_in(db: Session, said: str) -> list[int]:
+    """Which machines a note points at, resolved as it is written.
+
+    The body keeps the code the writer typed, because that is what reads
+    back in a year. This keeps what it meant, which survives the renames
+    the register has already done.
+    """
+    codes = sorted({c.upper() for c in ASSET_TOKEN.findall(said)})
+    if not codes:
+        return []
+    try:
+        return sorted(set(db.execute(text("""
+            SELECT asset_id FROM asset
+             WHERE upper(fleet_code) = ANY(:c) OR upper(asset_ref) = ANY(:c)
+        """), {"c": codes}).scalars().all()))
+    except Exception:                                        # noqa: BLE001
+        return []                       # a link is not worth failing a note
+
+
+def _machine_names(db: Session, rows: list[dict]) -> None:
+    """Put fleet codes on the machine ids, so a note renders as a sentence."""
+    ids = sorted({a for r in rows for a in (r.get("asset_mentions") or [])})
+    if not ids:
+        for r in rows:
+            r["asset_mention_names"] = {}
+        return
+    found = {m["asset_id"]: m["code"] for m in db.execute(text("""
+        SELECT asset_id, COALESCE(fleet_code, asset_ref, 'machine') AS code
+          FROM asset WHERE asset_id = ANY(:ids)
+    """), {"ids": ids}).mappings()}
+    for r in rows:
+        r["asset_mention_names"] = {
+            str(a): found.get(a, "a machine") for a in (r.get("asset_mentions") or [])}
 
 
 def _actor(request: Request) -> str:
@@ -98,6 +139,7 @@ def _decorate(rows: list[dict], db: Session) -> list[dict]:
         r["author_name"] = names.get(r["author_emp_id"]) or r["author_emp_id"]
         r["resolved_by_name"] = names.get(r.get("resolved_by") or "")
         r["mention_names"] = {m: names.get(m) or m for m in (r.get("mentions") or [])}
+    _machine_names(db, rows)
     return rows
 
 
@@ -114,8 +156,9 @@ def thread(entity_type: str, entity_id: int, request: Request,
     """
     kind = _kind(entity_type)
     rows = [dict(r) for r in db.execute(text(f"""
-        SELECT comment_id, parent_id, body, mentions, is_resolved, resolved_by,
-               resolved_at, is_pinned, author_emp_id, created_at, edited_at
+        SELECT comment_id, parent_id, body, mentions, asset_mentions,
+               is_resolved, resolved_by, resolved_at, is_pinned,
+               author_emp_id, created_at, edited_at
         FROM comment
         WHERE entity_type = :t AND entity_id = :id AND deleted_at IS NULL
           {"" if include_resolved else "AND is_resolved = FALSE"}
@@ -183,14 +226,17 @@ def add(entity_type: str, entity_id: int, request: Request, body: dict = Body(..
     mentions = sorted({*MENTION.findall(said),
                        *[str(m) for m in (body.get("mentions") or [])]})
 
+    machines = _assets_in(db, said)
+
     row = db.execute(text("""
         INSERT INTO comment (entity_type, entity_id, parent_id, body, mentions,
-                             author_emp_id)
-        VALUES (:t, :e, :p, :b, :m, :by)
-        RETURNING comment_id, parent_id, body, mentions, is_resolved, resolved_by,
-                  resolved_at, is_pinned, author_emp_id, created_at, edited_at
+                             asset_mentions, author_emp_id)
+        VALUES (:t, :e, :p, :b, :m, :am, :by)
+        RETURNING comment_id, parent_id, body, mentions, asset_mentions,
+                  is_resolved, resolved_by, resolved_at, is_pinned,
+                  author_emp_id, created_at, edited_at
     """), {"t": kind, "e": entity_id, "p": parent_id, "b": said,
-           "m": mentions, "by": _actor(request)}).mappings().first()
+           "m": mentions, "am": machines, "by": _actor(request)}).mappings().first()
 
     db.execute(text("""
         INSERT INTO event (event_type, occurred_at, recorded_at, source, payload, recorded_by)
@@ -198,6 +244,18 @@ def add(entity_type: str, entity_id: int, request: Request, body: dict = Body(..
     """), {"pl": json.dumps({"entity_type": kind, "entity_id": entity_id,
                              "comment_id": row["comment_id"],
                              "mentions": mentions}), "by": _actor(request)})
+
+    # Into the bell. Until this existed, three equipment modification requests
+    # sat open for thirty-seven days without anybody being told they were
+    # there — the platform has no email and no push, so a note nobody happened
+    # to open the tab for reached nobody at all.
+    me = _actor(request)
+    names = people.names_for(db, [me])
+    note_alerts.announce(
+        db, comment_id=row["comment_id"], author=me,
+        author_name=names.get(me) or me,
+        thing=_one_label(db, kind, entity_id), body=said,
+        mentions=mentions, is_reply=bool(parent_id), top_id=parent_id)
     db.commit()
     return _decorate([dict(row)], db)[0]
 
@@ -220,12 +278,14 @@ def edit(comment_id: int, request: Request, body: dict = Body(...),
         raise HTTPException(403, "You can only edit your own notes.")
 
     row = db.execute(text("""
-        UPDATE comment SET body = :b, mentions = :m, edited_at = now()
+        UPDATE comment SET body = :b, mentions = :m, asset_mentions = :am,
+                           edited_at = now()
         WHERE comment_id = :id
-        RETURNING comment_id, parent_id, body, mentions, is_resolved, resolved_by,
-                  resolved_at, is_pinned, author_emp_id, created_at, edited_at
+        RETURNING comment_id, parent_id, body, mentions, asset_mentions,
+                  is_resolved, resolved_by, resolved_at, is_pinned,
+                  author_emp_id, created_at, edited_at
     """), {"b": said, "m": sorted(set(MENTION.findall(said))),
-           "id": comment_id}).mappings().first()
+           "am": _assets_in(db, said), "id": comment_id}).mappings().first()
     db.commit()
     return _decorate([dict(row)], db)[0]
 
@@ -251,6 +311,7 @@ def remove(comment_id: int, request: Request,
     db.execute(text("""
         UPDATE comment SET deleted_at = now(), deleted_by = :by WHERE comment_id = :id
     """), {"by": _actor(request), "id": comment_id})
+    note_alerts.silence(db, comment_ids=note_alerts.thread_ids(db, comment_id=comment_id))
     db.commit()
     return {"ok": True}
 
@@ -273,6 +334,29 @@ def resolve(comment_id: int, request: Request, body: dict = Body(default={}),
     """), {"want": wanted, "by": _actor(request), "id": comment_id}).mappings().first()
     if not row:
         raise HTTPException(404, "That note is no longer there.")
+
+    if row["is_resolved"]:
+        # Resolving the top of a thread closes its replies too: the question
+        # was answered, so the replies asking it are not still waiting.
+        note_alerts.silence(
+            db, comment_ids=note_alerts.thread_ids(db, comment_id=comment_id))
+    else:
+        # Reopened. The old episode was read and cleared in good faith; a note
+        # that comes back is news again, so it gets an episode of its own.
+        note = db.execute(text("""
+            SELECT entity_type, entity_id, body, mentions, parent_id
+              FROM comment WHERE comment_id = :id
+        """), {"id": comment_id}).mappings().first()
+        if note:
+            me = _actor(request)
+            names = people.names_for(db, [me])
+            note_alerts.announce(
+                db, comment_id=comment_id, author=me,
+                author_name=names.get(me) or me,
+                thing=_one_label(db, note["entity_type"], note["entity_id"]),
+                body=note["body"], mentions=list(note["mentions"] or []),
+                is_reply=bool(note["parent_id"]), top_id=note["parent_id"],
+                reopened=True)
     db.commit()
     return dict(row)
 
@@ -298,6 +382,16 @@ def pin(comment_id: int, request: Request, body: dict = Body(default={}),
 
 
 # ── across everything ────────────────────────────────────────────────────────
+def _one_label(db: Session, kind: str, entity_id: int) -> str:
+    """What to call the thing a note is on, in a sentence.
+
+    A bell that says "a note was written" and makes the reader go and find
+    out on what is a bell that gets switched off.
+    """
+    rows = _label(db, [{"entity_type": kind, "entity_id": entity_id}])
+    return rows[0].get("entity_label") or "something"
+
+
 def _label(db: Session, rows: list[dict]) -> list[dict]:
     """Say what each note is attached to, in one query per kind of thing.
 
@@ -331,27 +425,42 @@ def feed(request: Request,
          entity_type: str | None = Query(None),
          mine: bool = Query(False),
          unresolved: bool = Query(False),
-         days: int = Query(30, ge=1, le=365),
+         days: int = Query(30, ge=1, le=3650),
          limit: int = Query(100, ge=1, le=300),
          db: Session = Depends(get_minehub_db)) -> dict:
-    """Everything said lately, across the whole platform.
+    """Everything said lately, plus everything still waiting.
 
-    This is the screen people actually open: not "notes on machine EX-04" but
-    "what has anybody said this week". Filters narrow it to one kind of thing,
-    to notes addressed to you, or to the ones still open.
+    ── AN OPEN NOTE NEVER FALLS OUT OF THIS LIST ───────────────────────────
+    It used to. The window was thirty days and it was applied to every row,
+    so on 9 December 2026 this endpoint returned nothing at all: the only
+    three notes on the platform were written on 2 November, thirty-seven days
+    earlier. The screen said "No notes yet" — to a mine where somebody had
+    written three equipment modification requests and was waiting on them.
+
+    An age filter is right for chatter and wrong for a question nobody has
+    answered. The whole point of marking a note resolved is that resolving is
+    what takes it off the list; letting the calendar do it instead means the
+    oldest unanswered request is the first to disappear, which is precisely
+    backwards.
+
+    So the window selects recent activity, and anything still open comes too,
+    however old. When the list IS the open ones, they are ordered oldest
+    first — what has waited longest is what to deal with, and newest-first
+    buries it under this morning's.
     """
     me = _actor(request)
-    rows = [dict(r) for r in db.execute(text("""
+    rows = [dict(r) for r in db.execute(text(f"""
         SELECT comment_id, entity_type, entity_id, parent_id, body, mentions,
-               is_resolved, resolved_by, resolved_at, is_pinned,
+               asset_mentions, is_resolved, resolved_by, resolved_at, is_pinned,
                author_emp_id, created_at, edited_at
         FROM comment
         WHERE deleted_at IS NULL
-          AND created_at >= now() - make_interval(days => :days)
+          AND (created_at >= now() - make_interval(days => :days)
+               OR (is_resolved = FALSE AND parent_id IS NULL))
           AND (CAST(:kind AS text) IS NULL OR entity_type = CAST(:kind AS text))
           AND (NOT :mine OR :me = ANY(mentions) OR author_emp_id = :me)
           AND (NOT :unresolved OR (is_resolved = FALSE AND parent_id IS NULL))
-        ORDER BY created_at DESC
+        ORDER BY created_at {"ASC" if unresolved else "DESC"}
         LIMIT :limit
     """), {"days": days, "kind": entity_type.upper() if entity_type else None,
            "mine": mine, "unresolved": unresolved, "me": me,
@@ -360,13 +469,21 @@ def feed(request: Request,
     _decorate(rows, db)
     _label(db, rows)
 
+    # TWO OF THESE THREE ARE STATES, NOT EVENTS, so only one of them is
+    # windowed. "Still open" counted inside thirty days read 0 while three
+    # notes sat open, which is the tile contradicting the list below it.
+    # Being open has no date, and neither does somebody waiting on you.
     counts = db.execute(text("""
         SELECT
-          count(*) FILTER (WHERE :me = ANY(mentions))                     AS mentioning_me,
+          count(*) FILTER (WHERE :me = ANY(mentions)
+                             AND is_resolved = FALSE)                     AS mentioning_me,
           count(*) FILTER (WHERE is_resolved = FALSE AND parent_id IS NULL) AS open,
-          count(*)                                                        AS total
+          count(*) FILTER (WHERE created_at
+                                 >= now() - make_interval(days => :days))  AS total,
+          max(CURRENT_DATE - created_at::date) FILTER (
+              WHERE is_resolved = FALSE AND parent_id IS NULL)             AS oldest_open_days
         FROM comment
-        WHERE deleted_at IS NULL AND created_at >= now() - make_interval(days => :days)
+        WHERE deleted_at IS NULL
     """), {"me": me, "days": days}).mappings().first()
 
     return {"comments": rows, "days": days, "me": me,
@@ -413,15 +530,58 @@ def mentionable(request: Request, q: str = Query(""),
 
     Mentioning somebody who cannot open the page would be a message into a void,
     so the list is exactly the people who could act on it.
+
+    ── WHY THE DEPARTMENT COMES TOO ────────────────────────────────────────
+    A name on its own does not identify anybody at this company. There are
+    several Sahoos, several Beheras and several Dases on the access list, and
+    a picker offering four identical-looking rows makes the writer guess —
+    which is how a request for the workshop reaches somebody in stores and
+    waits there. Department and designation are what tell them apart, and
+    they are also what a reader needs to judge whether the right person was
+    asked.
     """
     emp_ids = [r[0] for r in db.execute(text("""
         SELECT DISTINCT emp_id FROM user_access
         WHERE valid_to IS NULL OR valid_to >= CURRENT_DATE
     """)).all()]
     names = people.names_for(db, emp_ids)
+    detail = people.details_for(db, emp_ids)
     term = q.strip().lower()
-    out = [{"emp_id": e, "name": names.get(e) or e} for e in emp_ids]
+    out = [{"emp_id": e, "name": names.get(e) or e,
+            **detail.get(e, {"department": None, "designation": None})}
+           for e in emp_ids]
     if term:
         out = [p for p in out
-               if term in p["emp_id"].lower() or term in p["name"].lower()]
+               if term in p["emp_id"].lower() or term in p["name"].lower()
+               or term in (p.get("department") or "").lower()
+               or term in (p.get("designation") or "").lower()]
     return sorted(out, key=lambda p: p["name"])[:50]
+
+
+@router.get("/meta/things")
+def things(entity_type: str = Query(...),
+           limit: int = Query(300, ge=1, le=500),
+           db: Session = Depends(get_minehub_db)) -> list[dict]:
+    """What a note can be written about, for the picker on the feed.
+
+    Until this existed, writing a note meant finding the machine in the
+    register first, expanding its row, and scrolling past the identity
+    aliases to reach the box. That is why every note on this platform was
+    written by somebody who was already in the register for another reason:
+    the thought "the bucket on that excavator should be a crusher" does not
+    arrive while you are editing a chassis number.
+
+    Reading is not gated here for the same reason the thread is not: a
+    register people can read but cannot see the notes on is one where the
+    notes go back to WhatsApp.
+    """
+    kind = _kind(entity_type)
+    source, key, name = ENTITIES[kind]
+    try:
+        rows = db.execute(text(
+            f"SELECT {key} AS id, {name} AS label FROM {source} "
+            f"ORDER BY 2 LIMIT :limit"), {"limit": limit}).mappings().all()
+    except Exception:                                 # noqa: BLE001
+        db.rollback()                                 # a picker is not worth a 500
+        return []
+    return [{"id": r["id"], "label": r["label"]} for r in rows]

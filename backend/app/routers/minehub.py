@@ -23,12 +23,14 @@ from uuid import uuid4
 
 from fastapi import (APIRouter, Body, Depends, File, HTTPException, Query,
                      Request, UploadFile)
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db, test_connection
-from app.services import people
+from app.services import people, predeployment
+from app.services import compliance_digest as compliance_digest_svc
+from app.services.telematics_match import Candidate, suggest
 
 router = APIRouter(prefix="/api/minehub", tags=["MineHub"])
 
@@ -252,6 +254,7 @@ def update_asset_type(asset_type_id: int, request: Request, body: dict = Body(..
 def list_assets(q: str = Query(""), status: str = Query(""),
                 asset_type_id: int | None = Query(None),
                 propulsion: str = Query(""),
+                tag: str = Query(""),
                 db: Session = Depends(get_minehub_db)) -> list[dict]:
     where, params = ["1=1"], {}
     if q.strip():
@@ -275,6 +278,21 @@ def list_assets(q: str = Query(""), status: str = Query(""),
         else:
             where.append("a.propulsion = :prop")
             params["prop"] = propulsion.upper()
+    if tag.strip():
+        # Several labels narrow rather than widen: somebody asking for NEW and
+        # CRUSHER wants the new machines that carry a crusher, not every new
+        # machine plus every crusher. Widening is what a filter that returns
+        # more rows than you started with feels like, and nobody means it.
+        codes = sorted({t.strip().upper() for t in tag.split(",") if t.strip()})
+        if codes:
+            where.append("""a.asset_id IN (
+                SELECT l.asset_id FROM asset_tag_link l
+                  JOIN asset_tag g ON g.asset_tag_id = l.asset_tag_id
+                 WHERE g.code = ANY(:tagcodes)
+                 GROUP BY l.asset_id
+                HAVING count(DISTINCT g.code) = :tagn)""")
+            params["tagcodes"] = codes
+            params["tagn"] = len(codes)
 
     rows = db.execute(text(f"""
         SELECT a.asset_id, a.asset_ref, a.fleet_code, a.registration_no, a.make, a.model,
@@ -296,7 +314,8 @@ def list_assets(q: str = Query(""), status: str = Query(""),
                t.asset_type_id, t.name AS asset_type, t.category,
                o.display_name AS owner,
                COALESCE(ident.alias_count, 0) AS alias_count,
-               ident.alias_systems
+               ident.alias_systems,
+               COALESCE(tg.tags, '[]'::json) AS tags
         FROM asset a
         -- LEFT, because a draft is allowed to have no equipment type yet. An
         -- inner join dropped exactly the rows someone still has to finish, so
@@ -314,6 +333,21 @@ def list_assets(q: str = Query(""), status: str = Query(""),
                    string_agg(system, ',' ORDER BY system) AS alias_systems
             FROM asset_identity GROUP BY asset_id
         ) ident ON ident.asset_id = a.asset_id
+        -- Aggregated here for the same reason the aliases are: one grouped
+        -- join for the page, not a query per row. Retired labels come too —
+        -- a machine does not stop carrying a label because the mine stopped
+        -- offering it to new ones, and silently dropping it would be the
+        -- register quietly editing history.
+        LEFT JOIN (
+            SELECT l.asset_id,
+                   json_agg(json_build_object(
+                       'code', g.code, 'label', g.label, 'tone', g.tone,
+                       'is_active', g.is_active)
+                       ORDER BY g.label) AS tags
+              FROM asset_tag_link l
+              JOIN asset_tag g ON g.asset_tag_id = l.asset_tag_id
+             GROUP BY l.asset_id
+        ) tg ON tg.asset_id = a.asset_id
         WHERE {' AND '.join(where)}
         ORDER BY a.fleet_code
     """), params).mappings().all()
@@ -503,6 +537,117 @@ def get_asset(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
     return out
 
 
+@router.get("/assets/{asset_id}/history")
+def asset_history(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
+    """One machine's whole story, in the order it happened.
+
+    WHY THIS EXISTS. Every screen that lists machines eventually produces the
+    same question — what has actually been going on with this one? — and until
+    now the only way to answer it was to open four screens and line them up by
+    eye: the register for what the machine is, the fleet board for what it is
+    doing, HOTO for what the fitter found, the papers for whether it may
+    legally leave the yard. Nobody does that mid-shift, so nobody asks.
+
+    It takes an asset_id and nothing else, deliberately. It is not the
+    pre-deployment sheet's endpoint even though that screen opened it first:
+    the register, the fleet board and the handover list all show machines, and
+    all of them should be able to open the same drawer over one.
+
+    NOTHING HERE IS MERGED INTO A STATUS. Every availability row carries the
+    source that wrote it, because the whole reason the sheet and the handover
+    are kept apart is that you can see both and see where they part company. A
+    single resolved "status" column would throw away the only thing in the list
+    worth reading.
+    """
+    asset = db.execute(text("""
+        SELECT a.asset_id, a.fleet_code, a.asset_ref, a.registration_no,
+               a.nickname, a.make, a.model, a.year_of_make,
+               a.capacity, a.capacity_uom, a.ownership, a.status,
+               a.current_reading, a.reading_uom, a.reading_as_on,
+               a.commissioned_on, a.sap_equipment_no, a.contract_no,
+               a.po_valid_to, a.hire_rate, a.hire_rate_uom, a.remarks,
+               t.name AS type_name, t.category,
+               o.display_name  AS owner,
+               s.display_name  AS supplier,
+               l.name AS home_location, pl.name AS plant, ou.name AS department
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+          LEFT JOIN party o      ON o.party_id = a.owner_party_id
+          LEFT JOIN party s      ON s.party_id = a.supplier_party_id
+          LEFT JOIN location l   ON l.location_id = a.home_location_id
+          LEFT JOIN plant pl     ON pl.plant_id = a.plant_id
+          LEFT JOIN org_unit ou  ON ou.org_unit_id = a.org_unit_id
+         WHERE a.asset_id = :id
+    """), {"id": asset_id}).mappings().first()
+    if not asset:
+        raise HTTPException(404, "Machine not found.")
+
+    # Every episode, open and closed, newest first — and `days` counts to now
+    # for one still open, which is the number that says a breakdown has been
+    # sitting there for five weeks.
+    availability = [dict(r) for r in db.execute(text("""
+        SELECT e.availability_event_id, e.state, e.down_kind, e.reason,
+               e.remarks, e.source, e.started_at, e.ended_at, e.declared_for,
+               e.recorded_by, e.released_by,
+               (COALESCE(e.ended_at, now())::date - e.started_at::date) AS days
+          FROM availability_event e
+         WHERE e.asset_id = :id
+         ORDER BY e.started_at DESC
+         LIMIT 100
+    """), {"id": asset_id}).mappings().all()]
+
+    # Still-live defects first; after that, most recently raised. A closed
+    # defect from March is history, an open critical one is today's problem.
+    defects = [dict(r) for r in db.execute(text("""
+        SELECT d.defect_id, d.defect_ref, d.severity, d.description, d.state,
+               d.blocks_operation, d.item_label, d.raised_by, d.raised_at,
+               d.acknowledged_at, d.rectified_at, d.rectification_note,
+               d.verified_at, d.closed_at, d.target_date,
+               (d.state IN ('RAISED', 'ACKNOWLEDGED', 'RECTIFIED')) AS open
+          FROM hoto_defect d
+         WHERE d.asset_id = :id
+         ORDER BY (d.state IN ('RAISED', 'ACKNOWLEDGED', 'RECTIFIED')) DESC,
+                  d.raised_at DESC
+         LIMIT 50
+    """), {"id": asset_id}).mappings().all()]
+
+    handovers = [dict(r) for r in db.execute(text("""
+        SELECT h.session_id, h.session_ref, h.session_type, h.status,
+               h.shift_code, h.production_day, h.captured_at,
+               h.meter_reading, h.meter_uom, h.fuel_level,
+               h.operator_emp_id, p.display_name AS operator,
+               h.blocked_reason, h.reject_reason, h.remarks
+          FROM hoto_session h
+          LEFT JOIN operator op ON op.operator_id = h.operator_id
+          LEFT JOIN party p     ON p.party_id = op.party_id
+         WHERE h.asset_id = :id
+         ORDER BY h.captured_at DESC
+         LIMIT 30
+    """), {"id": asset_id}).mappings().all()]
+
+    papers = [dict(r) for r in db.execute(text("""
+        SELECT c.asset_compliance_id, c.document_type, c.document_no,
+               c.provider, c.valid_from, c.valid_upto, c.status,
+               (c.valid_upto - CURRENT_DATE) AS days_left
+          FROM asset_compliance c
+         WHERE c.asset_id = :id AND c.superseded_at IS NULL
+         ORDER BY c.valid_upto NULLS LAST
+    """), {"id": asset_id}).mappings().all()]
+
+    activity = [dict(r) for r in db.execute(text("""
+        SELECT e.event_id, e.event_type, e.occurred_at, e.recorded_by,
+               e.source, e.payload
+          FROM event e
+         WHERE e.asset_id = :id
+         ORDER BY e.occurred_at DESC
+         LIMIT 50
+    """), {"id": asset_id}).mappings().all()]
+
+    return {"asset": dict(asset), "availability": availability,
+            "defects": defects, "handovers": handovers,
+            "papers": papers, "activity": activity}
+
+
 @router.get("/alerts")
 def alerts(db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Documents expiring and services falling due, worst first.
@@ -510,12 +655,323 @@ def alerts(db: Session = Depends(get_minehub_db)) -> list[dict]:
     An expired fitness certificate on a running machine is a statutory exposure,
     so this is a first-class endpoint rather than something you find by opening
     each machine in turn.
+
+    WORST IS NOT THE SAME AS OLDEST. The old order was expired-first then by
+    days_left, which put a 2019 certificate on a machine nobody is driving above
+    one that ran out last week on a tipper that is plying today. A list ordered
+    by how long ago something lapsed is a list ordered by how little it now
+    matters, so blocks_operation leads, then whether the lapse happened on our
+    watch, and only then the date.
     """
     rows = db.execute(text(
         "SELECT * FROM asset_alert WHERE severity <> 'OK' "
-        "ORDER BY (severity = 'EXPIRED') DESC, days_left"
+        "ORDER BY blocks_operation DESC, (origin = 'CURRENT') DESC, "
+        "         (severity = 'EXPIRED') DESC, days_left"
     )).mappings().all()
     return [dict(r) for r in rows]
+
+
+@router.get("/compliance-overview")
+def compliance_overview(db: Session = Depends(get_minehub_db)) -> dict:
+    """Is the fleet legal to run today, and what is missing entirely.
+
+    TWO QUESTIONS THE ALERT LIST CANNOT ANSWER.
+
+    The first is the only one a manager actually asks: how many machines can go
+    out tomorrow. A count of documents does not answer it -- one machine with
+    four expired papers is one machine stopped, not four.
+
+    The second is the dangerous one. A machine with no fitness certificate ON
+    RECORD raises no alert, because there is no row to expire, so silence reads
+    as compliance. asset_paper_gap derives what each kind of machine ought to
+    carry from what two thirds of its own kind already hold, which is why it
+    reports fourteen tippers with no PUC and does not report a single excavator
+    for having no road tax.
+    """
+    fleet = db.execute(text("""
+        SELECT count(*) FILTER (WHERE NOT retired)                AS fleet,
+               count(*) FILTER (WHERE in_operation)               AS in_operation,
+               count(*) FILTER (WHERE retired)                    AS retired,
+               count(*) FILTER (
+                   WHERE in_operation AND asset_id IN (
+                       SELECT asset_id FROM asset_alert
+                        WHERE blocks_operation))                  AS blocked
+          FROM asset_paper_status
+    """)).mappings().one()
+
+    gaps = db.execute(text("""
+        SELECT asset_id, fleet_code, nickname, asset_type, document_type,
+               machine_stage, in_operation, peers_holding_pct
+          FROM asset_paper_gap
+         ORDER BY in_operation DESC, asset_type, fleet_code, document_type
+    """)).mappings().all()
+
+    # Shown beside the derived expectation so the mine can settle it: three
+    # insured excavators out of fourteen is either eleven uninsured machines or
+    # eleven unrecorded policies, and a view should put that question to them
+    # rather than quietly answer it either way.
+    unsettled = db.execute(text("""
+        SELECT t.name AS asset_type, n.document_type, n.machines,
+               n.machines_holding, n.pct_holding
+          FROM asset_paper_norm n
+          JOIN asset_type t ON t.asset_type_id = n.asset_type_id
+         WHERE NOT n.expected AND n.machines_holding > 0
+         ORDER BY n.pct_holding DESC
+    """)).mappings().all()
+
+    return {
+        "fleet": dict(fleet),
+        "clear": int(fleet["in_operation"] or 0) - int(fleet["blocked"] or 0),
+        "gaps": [dict(g) for g in gaps],
+        "unsettled": [dict(u) for u in unsettled],
+    }
+
+
+# ------------------------------------------------------------- the class sheet
+#: Document types that are initials, not words. Without this, every message
+#: about a PUC reads "a puc", which looks like the system does not know what
+#: it is talking about.
+_PAPER_INITIALS = frozenset({"PUC", "NOC"})
+
+
+def _paper_label(document_type: str) -> str:
+    return " ".join(w if w in _PAPER_INITIALS else w.lower()
+                    for w in document_type.split("_"))
+
+
+@router.get("/class-papers")
+def class_papers(db: Session = Depends(get_minehub_db)) -> dict:
+    """What each class of machine is expected to carry, and who decided.
+
+    THE SHEET EXISTS TO SETTLE WHAT A COUNT CANNOT.
+
+    Every cell here already has an answer. 151 derives one from what two
+    thirds of the class already hold, and that answer does real work: it is
+    why fourteen tippers with no PUC are on the gap list and why no excavator
+    is there for having no road tax.
+
+    But a count cannot tell eleven uninsured excavators from eleven
+    unrecorded policies — three in fourteen is below the threshold either
+    way. So every cell is shown next to its source: DECLARED where the mine
+    has said so, DERIVED where the number is still answering on its behalf.
+    Declaring a cell is how a question comes off the derivation for good.
+
+    THE GRID IS THE WHOLE CATALOGUE, not the five document types anybody
+    currently holds. A paper nobody has filed yet is exactly the one worth
+    declaring: declare it and every machine of that class shows as a gap the
+    same day, instead of the first one surfacing whenever somebody happens to
+    file one.
+
+    Classes with no machines are returned too, with machines = 0. A
+    declaration made before the first bus arrives is the one that is waiting
+    when it does.
+    """
+    classes = db.execute(text("""
+        SELECT t.asset_type_id, t.name, t.category,
+               count(a.asset_id) FILTER (WHERE NOT s.retired)      AS machines,
+               count(a.asset_id) FILTER (WHERE NOT s.retired
+                                           AND s.in_operation)     AS in_operation
+          FROM asset_type t
+          LEFT JOIN asset a ON a.asset_type_id = t.asset_type_id
+          LEFT JOIN asset_paper_status s ON s.asset_id = a.asset_id
+         WHERE t.status = 'ACTIVE'
+         GROUP BY t.asset_type_id, t.name, t.category
+         ORDER BY machines DESC, t.name
+    """)).mappings().all()
+
+    norm = db.execute(text("""
+        SELECT asset_type_id, document_type, machines, machines_holding, pct_holding
+          FROM asset_paper_norm
+    """)).mappings().all()
+
+    # Read straight from the table rather than taking the view's word for it.
+    # asset_paper_norm is driven by machines that exist, so a declaration
+    # against a class with none would be invisible here — and that is exactly
+    # the declaration somebody made deliberately, in advance.
+    declarations = db.execute(text("""
+        SELECT asset_type_id, document_type, requirement, reminder_days, note,
+               updated_at, created_by
+          FROM asset_type_document
+    """)).mappings().all()
+
+    gaps = db.execute(text("""
+        SELECT asset_type_id, document_type, count(*) AS gaps,
+               count(*) FILTER (WHERE in_operation) AS gaps_in_operation
+          FROM asset_paper_gap
+         GROUP BY asset_type_id, document_type
+    """)).mappings().all()
+
+    by_count = {(r["asset_type_id"], r["document_type"]): r for r in norm}
+    by_decl = {(r["asset_type_id"], r["document_type"]): r for r in declarations}
+    by_gap = {(r["asset_type_id"], r["document_type"]): r for r in gaps}
+
+    # The catalogue first, in the order the document form offers it, then
+    # anything that got filed or declared outside it — rather than dropping a
+    # column because it is not on a list in the source.
+    extra = ({r["document_type"] for r in norm} | {r["document_type"] for r in declarations})
+    columns = list(DOCUMENT_TYPES) + sorted(extra - set(DOCUMENT_TYPES))
+
+    out: list[dict] = []
+    declared = 0
+    for c in classes:
+        cells = {}
+        for dt in columns:
+            key = (c["asset_type_id"], dt)
+            n, d, g = by_count.get(key), by_decl.get(key), by_gap.get(key)
+            total = int(n["machines"]) if n else int(c["machines"] or 0)
+            holding = int(n["machines_holding"]) if n else 0
+            # The derivation on its own, kept apart from the answer in force.
+            # Once a cell is declared the view's `expected` no longer reports
+            # what the fleet shows, and the sheet has to be able to say "you
+            # are overriding what your own machines do".
+            derived = total > 0 and holding * 3 >= total * 2
+            if d:
+                declared += 1
+            cells[dt] = {
+                "expected": (d["requirement"] == "REQUIRED") if d else derived,
+                "requirement": d["requirement"] if d else None,
+                "source": "DECLARED" if d else "DERIVED",
+                "derived_expected": derived,
+                "machines_holding": holding,
+                "pct_holding": int(n["pct_holding"]) if n and n["pct_holding"] is not None else 0,
+                "gaps": int(g["gaps"]) if g else 0,
+                "gaps_in_operation": int(g["gaps_in_operation"]) if g else 0,
+                "reminder_days": d["reminder_days"] if d else None,
+                "note": d["note"] if d else None,
+                "declared_by": d["created_by"] if d else None,
+                "declared_at": d["updated_at"] if d else None,
+            }
+        out.append({**dict(c), "cells": cells})
+
+    live = [c for c in out if (c["machines"] or 0) > 0]
+    return {
+        "document_types": columns,
+        "classes": out,
+        "progress": {
+            "cells": len(live) * len(columns),
+            "declared": declared,
+            "classes_with_machines": len(live),
+            "classes": len(out),
+        },
+    }
+
+
+@router.put("/class-papers/{asset_type_id}/{document_type}")
+def declare_class_paper(asset_type_id: int, document_type: str, request: Request,
+                        body: dict = Body(default={}),
+                        db: Session = Depends(get_minehub_db)) -> dict:
+    """Settle one cell of the sheet, or hand it back to the derivation.
+
+    REQUIRED and NOT_REQUIRED are the mine's word and override the count.
+    A null requirement DELETES the declaration, which is not the same as
+    NOT_REQUIRED: it puts the cell back under the two-thirds rule, so the
+    answer goes on tracking the fleet instead of being frozen at today's.
+
+    A NOT_REQUIRED that contradicts the fleet needs a reason. Declaring that
+    tippers do not need a PUC while thirty-nine of fifty-three carry one is a
+    claim about the law, not about the data, and in a year nobody will be
+    able to tell it from a misclick. Confirming what the machines already
+    show needs no reason — the friction belongs only where the surprise is.
+
+    The reply says how many machines moved on or off the gap list, because
+    that is the actual consequence and it is not obvious from the cell.
+    """
+    _require_manage(request, "set which papers a class of machine carries")
+
+    document_type = (document_type or "").strip().upper()
+    if document_type not in DOCUMENT_TYPES:
+        raise HTTPException(400, "A class cannot be made to carry a document the "
+                                 "register has no place to file. Expected one of "
+                                 f"{DOCUMENT_TYPES}.")
+
+    cls = db.execute(text("SELECT asset_type_id, name FROM asset_type "
+                          "WHERE asset_type_id = :id AND status = 'ACTIVE'"),
+                     {"id": asset_type_id}).mappings().first()
+    if not cls:
+        raise HTTPException(404, "No such class of machine.")
+
+    requirement = (body.get("requirement") or "").strip().upper() or None
+    if requirement not in (None, "REQUIRED", "NOT_REQUIRED"):
+        raise HTTPException(400, "requirement must be REQUIRED, NOT_REQUIRED or null.")
+
+    note = (body.get("note") or "").strip() or None
+    reminder_days = body.get("reminder_days")
+    if reminder_days in ("", None):
+        reminder_days = None
+    else:
+        try:
+            reminder_days = int(reminder_days)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "The warning window must be a whole number of days.")
+        if not 1 <= reminder_days <= 365:
+            raise HTTPException(400, "The warning window must be between 1 and 365 days.")
+
+    counts = db.execute(text("""
+        SELECT machines, machines_holding FROM asset_paper_norm
+         WHERE asset_type_id = :id AND document_type = :dt
+    """), {"id": asset_type_id, "dt": document_type}).mappings().first()
+    total = int(counts["machines"]) if counts else 0
+    holding = int(counts["machines_holding"]) if counts else 0
+    paper = _paper_label(document_type)
+
+    if requirement == "NOT_REQUIRED" and total and holding * 3 >= total * 2 and not note:
+        raise HTTPException(400,
+            f"{holding} of {total} carry a {paper} already. Say why the class "
+            "does not need one — next year nobody will be able to tell this "
+            "from a misclick.")
+
+    GAPS = ("SELECT count(*) FROM asset_paper_gap "
+            "WHERE asset_type_id = :id AND document_type = :dt")
+    args = {"id": asset_type_id, "dt": document_type}
+    before = db.execute(text(GAPS), args).scalar() or 0
+
+    if requirement is None:
+        db.execute(text("DELETE FROM asset_type_document "
+                        "WHERE asset_type_id = :id AND document_type = :dt"), args)
+    else:
+        db.execute(text("""
+            INSERT INTO asset_type_document (asset_type_id, document_type,
+                                             requirement, reminder_days, note, created_by)
+            VALUES (:id, :dt, :req, :days, :note, :by)
+            ON CONFLICT (asset_type_id, document_type) DO UPDATE
+               SET requirement   = EXCLUDED.requirement,
+                   reminder_days = EXCLUDED.reminder_days,
+                   note          = EXCLUDED.note,
+                   updated_at    = now()
+        """), {**args, "req": requirement, "days": reminder_days,
+               "note": note, "by": _actor(request)})
+
+    # The views read the table, so this sees the write it has not committed
+    # yet — which is the point: the number goes back with the answer rather
+    # than on the next page load.
+    after = db.execute(text(GAPS), args).scalar() or 0
+    moved = after - before
+
+    _activity(db, request, "CLASS_PAPER_DECLARED", payload={
+        "asset_type_id": asset_type_id, "asset_type": cls["name"],
+        "document_type": document_type, "requirement": requirement,
+        "reminder_days": reminder_days, "note": note,
+        "gaps_before": int(before), "gaps_after": int(after),
+    })
+    db.commit()
+
+    if moved > 0:
+        message = (f"Recorded. {moved} {cls['name']} "
+                   f"{'machines' if moved != 1 else 'machine'} with no {paper} "
+                   "on record now show as gaps.")
+    elif moved < 0:
+        message = (f"Recorded. {-moved} {paper} "
+                   f"{'gaps are' if moved != -1 else 'gap is'} no longer counted "
+                   f"against {cls['name']}.")
+    elif requirement is None:
+        message = "Back to the two-thirds rule. The gap list is unchanged."
+    else:
+        message = "Recorded. The gap list is unchanged."
+
+    return {"ok": True, "asset_type_id": asset_type_id,
+            "document_type": document_type, "requirement": requirement,
+            "gaps_before": int(before), "gaps_after": int(after),
+            "message": message}
 
 
 @router.put("/assets/{asset_id}")
@@ -1259,13 +1715,256 @@ def remove_identity(asset_identity_id: int, request: Request,
     return {"ok": True}
 
 
+# ----------------------------------------------------- the weekly digest
+@router.get("/compliance-digest")
+def compliance_digest(db: Session = Depends(get_minehub_db)) -> dict:
+    """This week's paper position, as the bell would put it.
+
+    Readable on demand so the wording can be seen without waiting for a
+    Monday, and so a reader who wants the summary rather than the list has
+    somewhere to get it.
+    """
+    d = compliance_digest_svc.build(db)
+    return {
+        "week_of": d.week_of.isoformat(),
+        "severity": d.severity,
+        "title": d.title(),
+        "detail": d.detail(),
+        "blocked_machines": d.blocked_machines,
+        "blocked_papers": d.blocked_papers,
+        "expiring_machines": d.expiring_machines,
+        "lapsed_this_week": d.lapsed_this_week,
+        "renewed_this_week": d.renewed_this_week,
+        "in_hand": d.in_hand,
+        "stalled": d.stalled,
+        "fleet_in_operation": d.fleet_in_operation,
+        "worst": d.worst,
+    }
+
+
+@router.post("/compliance-digest/send")
+def send_compliance_digest(request: Request,
+                           db: Session = Depends(get_minehub_db)) -> dict:
+    """Raise this week's digest into the bell now, rather than on Monday.
+
+    The scheduler calls the same two functions. This exists so the first one
+    does not have to wait for a Monday to be seen, and so a week that moved
+    a lot can be pushed out again without a deployment.
+    """
+    d = compliance_digest_svc.build(db)
+    key = compliance_digest_svc.raise_episode(db, d)
+    _activity(db, request, "COMPLIANCE_DIGEST_SENT",
+              payload={"alert_key": key, "title": d.title()})
+    db.commit()
+    return {"ok": True, "raised": key is not None, "alert_key": key,
+            "title": d.title(), "detail": d.detail()}
+
+
+# ------------------------------------------------- acting from the alert row
+#: What the alert row offers. Each one is a thing somebody actually does
+#: about an expiring paper, named the way they would say it.
+COMPLIANCE_ACTIONS = (
+    "RENEWAL_APPLIED",    # sent off to the authority
+    "RENEWAL_PAID",       # money has gone out
+    "RENEWAL_RECEIVED",   # the paper is back, not yet filed
+    "RENEWAL_DROPPED",    # it was not actually in hand after all
+    "NOT_APPLICABLE",     # this machine does not carry this document
+    "REINSTATE",          # it does after all -- undo the above
+    "ASSIGN",             # somebody owns chasing it
+    "UNASSIGN",
+)
+
+#: The stage each renewal action moves the case to. RENEWAL_DROPPED clears it.
+_RENEWAL_STAGE = {
+    "RENEWAL_APPLIED": "APPLIED",
+    "RENEWAL_PAID": "PAID",
+    "RENEWAL_RECEIVED": "RECEIVED",
+    "RENEWAL_DROPPED": None,
+}
+
+
+@router.post("/compliance/{asset_compliance_id}/action")
+def compliance_action(asset_compliance_id: int, request: Request,
+                      body: dict = Body(...),
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """Do something about an alert without leaving the list.
+
+    Everything here was already possible by opening the machine, finding the
+    document among its others and editing a field. Nobody did, because the
+    alert list is where you find out and the register is where you act, and
+    the trip between them is long enough that a 30-second job becomes a
+    tomorrow job.
+
+    FILING A RENEWAL IS NOT HERE. That needs the new number and the new
+    dates, which is the document form's job -- and it supersedes this row
+    rather than editing it, so it would be the one action on this endpoint
+    that destroys the thing the others describe. What is here is the middle
+    of a renewal, which had nowhere to live at all.
+
+    Every change is written to asset_compliance_revision alongside the ones
+    the form makes. That is the whole reason these are columns rather than a
+    case table of their own: the audit trail already existed.
+    """
+    action = (body.get("action") or "").strip().upper()
+    if action not in COMPLIANCE_ACTIONS:
+        raise HTTPException(400, f"Unknown action. Expected one of {COMPLIANCE_ACTIONS}.")
+
+    row = db.execute(text("""
+        SELECT c.*, a.fleet_code
+          FROM asset_compliance c JOIN asset a ON a.asset_id = c.asset_id
+         WHERE c.asset_compliance_id = :id
+    """), {"id": asset_compliance_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such document.")
+    if row["superseded_at"] is not None:
+        raise HTTPException(409,
+            "That document has already been renewed; act on the current one.")
+
+    note = (body.get("note") or "").strip() or None
+    sets: dict[str, object] = {}
+
+    if action in _RENEWAL_STAGE:
+        if row["status"] != "ACTIVE":
+            raise HTTPException(409,
+                "This document is marked not applicable. Reinstate it before "
+                "recording a renewal against it.")
+        stage = _RENEWAL_STAGE[action]
+        sets["renewal_stage"] = stage
+        if stage is None:
+            sets["renewal_started_on"] = None
+            sets["renewal_ref"] = None
+        else:
+            # The clock starts when the renewal was first applied for, not
+            # each time it moves on. Overwriting it at PAID would make every
+            # case look a day old however long it has really been sitting.
+            if row["renewal_started_on"] is None:
+                sets["renewal_started_on"] = date.today()
+            ref = (body.get("renewal_ref") or "").strip()
+            if ref:
+                sets["renewal_ref"] = ref
+
+    elif action == "NOT_APPLICABLE":
+        reason = (body.get("reason") or "").strip()
+        if not reason:
+            raise HTTPException(400,
+                "Say why this machine does not need this document. A row that "
+                "leaves the list without a reason is one somebody has to "
+                "rediscover.")
+        sets["status"] = "NOT_APPLICABLE"
+        sets["excused_reason"] = reason
+        # A paper you do not need is not a paper you are chasing.
+        sets["renewal_stage"] = None
+        sets["renewal_started_on"] = None
+        sets["renewal_ref"] = None
+
+    elif action == "REINSTATE":
+        if row["status"] == "ACTIVE":
+            raise HTTPException(409, "That document is already on the list.")
+        sets["status"] = "ACTIVE"
+        sets["excused_reason"] = None
+
+    elif action == "ASSIGN":
+        who = (str(body.get("assigned_to") or "")).strip()
+        if not who:
+            raise HTTPException(400, "Who is it assigned to?")
+        sets["assigned_to"] = who
+
+    elif action == "UNASSIGN":
+        sets["assigned_to"] = None
+
+    # Nothing to do is not an error, and saying so beats writing an audit row
+    # that records no change.
+    diff = {k: {"from": _jsonable(row.get(k)), "to": _jsonable(v)}
+            for k, v in sets.items() if not _same(row.get(k), v)}
+    if not diff:
+        return {"ok": True, "changed": False, "message": "Already that way."}
+
+    assignments = ", ".join(f"{k} = :{k}" for k in sets)
+    db.execute(text(
+        f"UPDATE asset_compliance SET {assignments}, updated_at = now() "
+        f"WHERE asset_compliance_id = :id"), {**sets, "id": asset_compliance_id})
+
+    db.execute(text("""
+        INSERT INTO asset_compliance_revision
+            (asset_compliance_id, asset_id, changes, reason, changed_by)
+        VALUES (:c, :a, CAST(:ch AS jsonb), :why, :by)
+    """), {"c": asset_compliance_id, "a": row["asset_id"],
+           "ch": json.dumps(diff, default=_jsonable),
+           "why": note or action.replace("_", " ").lower(),
+           "by": _actor(request)})
+
+    _activity(db, request, f"COMPLIANCE_{action}", asset_id=row["asset_id"],
+              payload={"document_type": row["document_type"],
+                       "fleet_code": row["fleet_code"],
+                       "asset_compliance_id": asset_compliance_id,
+                       "note": note})
+    db.commit()
+    return {"ok": True, "changed": True,
+            "message": _action_message(action, row["fleet_code"], row["document_type"])}
+
+
+def _action_message(action: str, fleet_code: str, document_type: str) -> str:
+    """What to tell somebody who just pressed the button.
+
+    Named for what happened to the machine, not to the row -- "MAN-11 PUC"
+    is what they were looking at; asset_compliance_id is not.
+    """
+    what = f"{fleet_code} {document_type.replace('_', ' ').title()}"
+    return {
+        "RENEWAL_APPLIED": f"{what}: renewal applied.",
+        "RENEWAL_PAID": f"{what}: payment recorded.",
+        "RENEWAL_RECEIVED": f"{what}: paper received. File it to close the renewal.",
+        "RENEWAL_DROPPED": f"{what}: renewal cleared.",
+        "NOT_APPLICABLE": f"{what} is no longer on the list.",
+        "REINSTATE": f"{what} is back on the list.",
+        "ASSIGN": f"{what} assigned.",
+        "UNASSIGN": f"{what} unassigned.",
+    }.get(action, "Done.")
+
+
 # ------------------------------------------------------- unmapped telematics
+def _link_candidates(db: Session) -> list[Candidate]:
+    """Machines a telematics name could still be pointed at.
+
+    A machine that already carries a TELEMATICS identity is left out: one feed
+    name per machine, and once MAN-11 is spoken for it should stop being
+    offered for anything else.
+
+    RETIRED MACHINES STAY IN. The first version of this filtered them out, on
+    the reasoning that you should not point a live feed at a scrapped machine.
+    That is backwards. What is queued here is history -- EX-6 ran until it was
+    cannibalised, and those hours are EX-6's whether or not it will run again.
+    Dropping retired machines left its feed with nothing to attach to and no
+    way for a person to attach it by hand either.
+    """
+    return [Candidate(
+        asset_id=r["asset_id"], fleet_code=r["fleet_code"],
+        nickname=r["nickname"] or "", registration_no=r["registration_no"] or "",
+        model=r["model"] or "", asset_type=r["asset_type"] or "",
+    ) for r in db.execute(text("""
+        SELECT a.asset_id, a.fleet_code, a.nickname, a.registration_no, a.model,
+               t.name AS asset_type
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+         WHERE NOT EXISTS (SELECT 1 FROM asset_identity i
+                            WHERE i.asset_id = a.asset_id AND i.system = 'TELEMATICS')
+    """)).mappings().all()]
+
+
 @router.get("/unmapped-telematics")
 def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
-    """Machines transmitting telematics that no registered asset claims.
+    """Telematics names the platform cannot attribute to any machine.
 
-    This is the working list for the registry: every row here is a real machine
-    whose data the platform cannot currently attribute to anything.
+    THIS IS A LINKING QUEUE, NOT A REGISTRATION QUEUE. Nearly every name here
+    belongs to a machine the register already holds under a different spelling:
+    the feed says MAN11, the register says MAN-11. Registering them would hand
+    the mine a second record for a tipper it already owns and split that
+    tipper's history across both -- so each row carries the machine it most
+    likely means, and the action is to link it.
+
+    The suggestion comes with its reason because a suggestion nobody can check
+    is worse than none. Where the name could mean more than one machine there
+    is no suggestion and a person decides.
     """
     rows = db.execute(text("""
         WITH seen AS (
@@ -1276,14 +1975,105 @@ def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
             SELECT vehicle_desc, 'EQUIPMENT', count(*), max(trip_date)
             FROM technoton_rest_equipment_utilization GROUP BY vehicle_desc
         )
-        SELECT s.vehicle_desc, s.feed, s.rows_, s.last_seen
+        SELECT s.vehicle_desc, s.feed, s.rows_, s.last_seen,
+               (CURRENT_DATE - s.last_seen::date) AS days_silent
         FROM seen s
         WHERE NOT EXISTS (
             SELECT 1 FROM asset_identity i
             WHERE i.system = 'TELEMATICS' AND i.external_code = s.vehicle_desc)
         ORDER BY s.feed, s.vehicle_desc
     """)).mappings().all()
-    return [dict(r) for r in rows]
+
+    candidates = _link_candidates(db)
+    out = []
+    for r in rows:
+        d = dict(r)
+        s = suggest(d["vehicle_desc"], candidates)
+        d["suggested_asset_id"] = s.asset_id if s else None
+        d["suggested_fleet_code"] = s.fleet_code if s else None
+        d["suggested_nickname"] = s.nickname if s else None
+        d["suggested_reason"] = s.reason if s else None
+        out.append(d)
+    return out
+
+
+@router.get("/telematics-feed-health")
+def telematics_feed_health(db: Session = Depends(get_minehub_db)) -> dict:
+    """When each feed last delivered anything.
+
+    The unmapped list used to be headed "machines transmitting", which was
+    true when it was written. Whether it is still true is a question only the
+    feed can answer, so it is asked rather than assumed.
+    """
+    rows = db.execute(text("""
+        SELECT 'MAN' AS feed, count(*) AS rows_, count(DISTINCT vehicle_desc) AS names,
+               max(trip_date) AS last_seen,
+               (CURRENT_DATE - max(trip_date)::date) AS days_silent
+          FROM technoton_man_utilization
+        UNION ALL
+        SELECT 'EQUIPMENT', count(*), count(DISTINCT vehicle_desc), max(trip_date),
+               (CURRENT_DATE - max(trip_date)::date)
+          FROM technoton_rest_equipment_utilization
+    """)).mappings().all()
+    feeds = [dict(r) for r in rows]
+    silent = [f["days_silent"] for f in feeds if f["days_silent"] is not None]
+    return {"feeds": feeds, "days_silent": min(silent) if silent else None}
+
+
+@router.post("/telematics/link")
+def link_telematics(request: Request, body: dict = Body(...),
+                    db: Session = Depends(get_minehub_db)) -> dict:
+    """Point telematics names at machines already in the register.
+
+    Takes a batch because the sensible way to clear this queue is to confirm
+    the obvious ones together. One bad row does not abort the rest -- it comes
+    back named in `skipped`, so a partial success is visible rather than
+    silently total or silently nothing.
+    """
+    links = body.get("links") or []
+    if not isinstance(links, list) or not links:
+        raise HTTPException(400, "Nothing to link.")
+    if len(links) > 200:
+        raise HTTPException(400, "Too many at once; link 200 or fewer.")
+
+    actor = _actor(request)
+    linked: list[dict] = []
+    skipped: list[dict] = []
+
+    for item in links:
+        code = (str(item.get("external_code") or "")).strip()
+        asset_id = item.get("asset_id")
+        if not code or not asset_id:
+            skipped.append({"external_code": code, "why": "Needs both a name and a machine."})
+            continue
+
+        target = db.execute(text(
+            "SELECT fleet_code FROM asset WHERE asset_id = :a"
+        ), {"a": asset_id}).first()
+        if not target:
+            skipped.append({"external_code": code, "why": "That machine is not in the register."})
+            continue
+
+        clash = db.execute(text("""
+            SELECT a.fleet_code FROM asset_identity i JOIN asset a ON a.asset_id = i.asset_id
+            WHERE i.system = 'TELEMATICS' AND i.external_code = :c
+        """), {"c": code}).first()
+        if clash:
+            skipped.append({"external_code": code,
+                            "why": f"Already linked to {clash[0]}."})
+            continue
+
+        db.execute(text("""
+            INSERT INTO asset_identity (asset_id, system, external_code, created_by)
+            VALUES (:a, 'TELEMATICS', :c, :by)
+        """), {"a": asset_id, "c": code, "by": actor})
+        _activity(db, request, "ASSET_IDENTITY_LINKED", asset_id=asset_id,
+                  payload={"system": "TELEMATICS", "external_code": code,
+                           "via": "telematics queue"})
+        linked.append({"external_code": code, "fleet_code": target[0]})
+
+    db.commit()
+    return {"ok": True, "linked": linked, "skipped": skipped}
 
 
 # -------------------------------------------------------------- contractors
@@ -1583,3 +2373,380 @@ def create_asset_type(request: Request, body: dict = Body(...),
         "cat": (body.get("category") or "OTHER").upper(), "by": _actor(request)}).first()
     db.commit()
     return {"ok": True, "asset_type_id": row[0], "name": row[1], "existed": False}
+
+
+# ── the labels the mine puts on machines ─────────────────────────────────────
+#
+# The daily pre-deployment sheet carries them already, typed into the machine
+# names because there was nowhere else: "SANY 480 (EXCAVATOR) (NEW)", "Excavator
+# Zaxis-220-8 (Crusher)", "Tata Hitachi 490-Geocore". A label inside a name
+# cannot be filtered, cannot be counted, and has to be retyped identically by
+# every person who makes a list — so it never is.
+
+TONES = ("navy", "gold", "violet", "indigo", "teal", "rose",
+         "amber", "sky", "emerald", "slate")
+
+
+@router.get("/tags")
+def list_tags(include_retired: bool = Query(True),
+              db: Session = Depends(get_minehub_db)) -> list[dict]:
+    """The catalogue, with how many machines carry each label.
+
+    The count is what makes the screen honest. A label on nothing is either
+    new or abandoned, and the mine cannot tell which without being told how
+    many machines wear it.
+    """
+    rows = db.execute(text(f"""
+        SELECT g.asset_tag_id, g.code, g.label, g.tone, g.note, g.is_active,
+               g.created_by, g.created_at,
+               count(l.asset_id)                                   AS machines,
+               count(l.asset_id) FILTER (
+                   WHERE a.status = 'IN_OPERATION')                AS in_operation
+          FROM asset_tag g
+          LEFT JOIN asset_tag_link l ON l.asset_tag_id = g.asset_tag_id
+          LEFT JOIN asset a ON a.asset_id = l.asset_id
+         {"" if include_retired else "WHERE g.is_active"}
+         GROUP BY g.asset_tag_id
+         ORDER BY g.is_active DESC, count(l.asset_id) DESC, g.label
+    """)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.post("/tags")
+def create_tag(request: Request, body: dict = Body(...),
+               db: Session = Depends(get_minehub_db)) -> dict:
+    """Add a label to the catalogue."""
+    _require_manage(request, "add a label")
+
+    label = (body.get("label") or "").strip()
+    if not label:
+        raise HTTPException(400, "A label needs a name.")
+    if len(label) > 40:
+        raise HTTPException(400, "A label's name is at most 40 characters.")
+
+    # The code is derived rather than asked for. Two fields where one will do
+    # is two chances to disagree, and nobody filling in "Eddy pump" has an
+    # opinion about what its code should be.
+    code = (body.get("code") or label).strip().upper()
+    code = re.sub(r"[^A-Z0-9]+", "_", code).strip("_")[:24]
+    if len(code) < 2:
+        raise HTTPException(400, "That name has too few letters to make a code from.")
+
+    tone = (body.get("tone") or "slate").lower()
+    if tone not in TONES:
+        raise HTTPException(400, f"'{tone}' is not one of the interface's colours.")
+
+    existing = db.execute(text(
+        "SELECT asset_tag_id, label, is_active FROM asset_tag WHERE code = :c"
+    ), {"c": code}).mappings().first()
+    if existing:
+        # Including a retired one. Making a second NEW because the first was
+        # retired is how a catalogue ends up with the duplicates it exists to
+        # prevent.
+        raise HTTPException(409, (
+            f"'{existing['label']}' already uses that code"
+            + ("; it is retired, so bring it back rather than making a second one."
+               if not existing["is_active"] else ".")))
+
+    row = db.execute(text("""
+        INSERT INTO asset_tag (code, label, tone, note, created_by)
+        VALUES (:c, :l, :t, :n, :by)
+        RETURNING asset_tag_id, code, label, tone, note, is_active
+    """), {"c": code, "l": label, "t": tone,
+           "n": (body.get("note") or "").strip() or None,
+           "by": _actor(request)}).mappings().first()
+    _activity(db, request, "ASSET_TAG_CREATED", payload=dict(row))
+    db.commit()
+    return {**dict(row), "machines": 0, "in_operation": 0,
+            "message": f"'{label}' can now be put on machines."}
+
+
+@router.patch("/tags/{asset_tag_id}")
+def update_tag(asset_tag_id: int, request: Request, body: dict = Body(...),
+               db: Session = Depends(get_minehub_db)) -> dict:
+    """Rename, recolour, or retire a label.
+
+    Renaming corrects every machine carrying it at once, which is the whole
+    reason the catalogue exists. Retiring takes it out of the picker and
+    leaves the machines alone: a label is withdrawn from future use, not
+    erased from the machines that already wear it.
+    """
+    _require_manage(request, "change a label")
+
+    before = db.execute(text(
+        "SELECT code, label, tone, note, is_active FROM asset_tag WHERE asset_tag_id = :id"
+    ), {"id": asset_tag_id}).mappings().first()
+    if not before:
+        raise HTTPException(404, "That label is no longer in the catalogue.")
+
+    label = body.get("label")
+    tone = body.get("tone")
+    if tone is not None and str(tone).lower() not in TONES:
+        raise HTTPException(400, f"'{tone}' is not one of the interface's colours.")
+    if label is not None and not str(label).strip():
+        raise HTTPException(400, "A label needs a name.")
+
+    row = db.execute(text("""
+        UPDATE asset_tag
+           SET label     = COALESCE(:l, label),
+               tone      = COALESCE(:t, tone),
+               note      = CASE WHEN :has_note THEN :n ELSE note END,
+               is_active = COALESCE(CAST(:act AS boolean), is_active),
+               updated_at = now()
+         WHERE asset_tag_id = :id
+        RETURNING asset_tag_id, code, label, tone, note, is_active
+    """), {"l": str(label).strip() if label is not None else None,
+           "t": str(tone).lower() if tone is not None else None,
+           "has_note": "note" in body,
+           "n": (body.get("note") or "").strip() or None,
+           "act": body.get("is_active"), "id": asset_tag_id}).mappings().first()
+
+    carried = db.execute(text(
+        "SELECT count(*) FROM asset_tag_link WHERE asset_tag_id = :id"
+    ), {"id": asset_tag_id}).scalar() or 0
+    _activity(db, request, "ASSET_TAG_CHANGED",
+              payload={"before": dict(before), "after": dict(row),
+                       "machines": carried})
+    db.commit()
+
+    plural = "s" if carried != 1 else ""
+    if before["is_active"] and not row["is_active"]:
+        said = (f"'{row['label']}' is retired. "
+                + (f"The {carried} machine{plural} carrying it "
+                   f"{'keep' if carried != 1 else 'keeps'} it."
+                   if carried else "No machine was carrying it."))
+    elif not before["is_active"] and row["is_active"]:
+        said = f"'{row['label']}' is back in the picker."
+    elif before["label"] != row["label"]:
+        said = (f"Renamed to '{row['label']}'"
+                + (f" on {carried} machine{plural}." if carried else "."))
+    else:
+        said = f"'{row['label']}' updated."
+    return {**dict(row), "machines": carried, "message": said}
+
+
+@router.put("/assets/{asset_id}/tags")
+def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
+                   db: Session = Depends(get_minehub_db)) -> dict:
+    """Say which labels a machine carries. The whole set, not one at a time.
+
+    Sent as a set because that is what the screen knows: the user ticked and
+    unticked until the chips read right, and replaying that as a stream of
+    adds and removes invents an order of events that never happened and
+    leaves the register in a state nobody chose if one of them fails.
+    """
+    _require_manage(request, "label a machine")
+
+    held = db.execute(text(
+        "SELECT fleet_code, asset_ref FROM asset WHERE asset_id = :id"
+    ), {"id": asset_id}).mappings().first()
+    if not held:
+        raise HTTPException(404, "That machine is not on the register.")
+    thing = held["fleet_code"] or held["asset_ref"] or "the machine"
+
+    wanted = sorted({str(c).strip().upper() for c in (body.get("codes") or [])
+                     if str(c).strip()})
+    found = {r["code"]: r["asset_tag_id"] for r in db.execute(text(
+        "SELECT asset_tag_id, code FROM asset_tag WHERE code = ANY(:c)"
+    ), {"c": wanted or [""]}).mappings()}
+    unknown = [c for c in wanted if c not in found]
+    if unknown:
+        raise HTTPException(400, f"No label with the code {', '.join(unknown)}.")
+
+    was = set(db.execute(text("""
+        SELECT g.code FROM asset_tag_link l JOIN asset_tag g USING (asset_tag_id)
+         WHERE l.asset_id = :id
+    """), {"id": asset_id}).scalars().all())
+
+    db.execute(text("""
+        DELETE FROM asset_tag_link
+         WHERE asset_id = :id AND asset_tag_id <> ALL(:keep)
+    """), {"id": asset_id, "keep": sorted(found.values()) or [0]})
+    if found:
+        db.execute(text("""
+            INSERT INTO asset_tag_link (asset_id, asset_tag_id, tagged_by)
+            SELECT :id, unnest(CAST(:ids AS bigint[])), :by
+            ON CONFLICT DO NOTHING
+        """), {"id": asset_id, "ids": sorted(found.values()), "by": _actor(request)})
+
+    now = set(wanted)
+    added, removed = sorted(now - was), sorted(was - now)
+    if added or removed:
+        _activity(db, request, "ASSET_TAGGED", asset_id=asset_id,
+                  payload={"added": added, "removed": removed,
+                           "now": sorted(now)})
+    db.commit()
+
+    rows = db.execute(text("""
+        SELECT g.code, g.label, g.tone, g.is_active
+          FROM asset_tag_link l JOIN asset_tag g USING (asset_tag_id)
+         WHERE l.asset_id = :id ORDER BY g.label
+    """), {"id": asset_id}).mappings().all()
+
+    if not added and not removed:
+        said = f"Nothing changed on {thing}."
+    else:
+        parts = []
+        if added:
+            parts.append("now " + ", ".join(added))
+        if removed:
+            parts.append("no longer " + ", ".join(removed))
+        said = f"{thing} is " + " and ".join(parts) + "."
+    return {"asset_id": asset_id, "tags": [dict(r) for r in rows],
+            "added": added, "removed": removed, "message": said}
+
+
+# ── the pre-deployment sheet ────────────────────────────────────────────────
+#
+# What the mine fills in before every shift. It writes through to
+# availability_event, so the fleet board and the handover see the same facts —
+# see app/services/predeployment.py for why it does not get a table of its own.
+
+@router.get("/predeployment")
+def predeployment_sheet(day: str = Query(""),
+                        shift: str = Query(""),
+                        db: Session = Depends(get_minehub_db)) -> dict:
+    """Every machine in service, with what it was last declared to be."""
+    try:
+        on = date.fromisoformat(day) if day else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{day!r} is not a date I can read.")
+    return predeployment.sheet(db, day=on, shift_code=(shift or None))
+
+
+@router.post("/predeployment/declare")
+def predeployment_declare(request: Request,
+                          body: dict = Body(...),
+                          db: Session = Depends(get_minehub_db)) -> dict:
+    """Say what one machine is, for a given day."""
+    try:
+        asset_id = int(body.get("asset_id") or 0)
+    except (TypeError, ValueError):
+        asset_id = 0
+    if not asset_id:
+        raise HTTPException(400, "Which machine? No asset_id was sent.")
+
+    said = str(body.get("declaration") or "").upper()
+    if said not in predeployment.DECLARATIONS:
+        known = ", ".join(sorted(predeployment.DECLARATIONS))
+        raise HTTPException(400, f"{said or 'nothing'} is not a status this "
+                                 f"sheet records. It takes one of: {known}.")
+
+    try:
+        on = date.fromisoformat(body["day"]) if body.get("day") else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{body.get('day')!r} is not a date I can read.")
+
+    # A breakdown with no reason is the row everybody argues about at 7am.
+    reason = str(body.get("reason") or "").strip()[:200]
+    if said in (predeployment.RUNNING_BD, predeployment.LONG_BD) and not reason:
+        raise HTTPException(400, "A breakdown needs a reason — what is wrong "
+                                 "with it? That line is what the workshop reads.")
+
+    try:
+        out = predeployment.declare(db, asset_id=asset_id, declaration=said,
+                                    reason=reason, day=on, who=_actor(request))
+    except predeployment.NotInService as why:
+        raise HTTPException(409, str(why))
+    except predeployment.HeldElsewhere as why:
+        # The row that closed this sheet's own episode has to go back: the
+        # declaration did not happen, and leaving it half-applied would take
+        # the machine off the sheet without putting it anywhere.
+        db.rollback()
+        raise HTTPException(409, str(why))
+    except LookupError as why:
+        raise HTTPException(404, str(why))
+    if out["changed"]:
+        _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
+                  payload={"declaration": said, "reason": reason,
+                           "day": on.isoformat()})
+    db.commit()
+    return out
+
+
+@router.post("/predeployment/declare-many")
+def predeployment_declare_many(request: Request,
+                               body: dict = Body(...),
+                               db: Session = Depends(get_minehub_db)) -> dict:
+    """Say the same thing about several machines at once.
+
+    The morning's work is mostly one word repeated: thirty machines are ready
+    and the same four are still broken. Declaring them one at a time is thirty
+    clicks to record the fact that nothing changed, which is how a sheet ends
+    up half-confirmed and nobody can tell which half.
+    """
+    raw = body.get("asset_ids")
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "Which machines? No asset_ids were sent.")
+
+    ids: list[int] = []
+    for v in raw:
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{v!r} is not a machine id.")
+        if n and n not in ids:
+            ids.append(n)
+    if not ids:
+        raise HTTPException(400, "Which machines? No asset_ids were sent.")
+    # The sheet holds 97 machines. A request for a thousand is a bug or a
+    # script, and either way it should not hold a write transaction open over
+    # every row in the table.
+    if len(ids) > 250:
+        raise HTTPException(400, f"{len(ids)} machines in one go is more than "
+                                 f"this sheet has. Select fewer.")
+
+    said = str(body.get("declaration") or "").upper()
+    if said not in predeployment.DECLARATIONS:
+        known = ", ".join(sorted(predeployment.DECLARATIONS))
+        raise HTTPException(400, f"{said or 'nothing'} is not a status this "
+                                 f"sheet records. It takes one of: {known}.")
+
+    try:
+        on = date.fromisoformat(body["day"]) if body.get("day") else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{body.get('day')!r} is not a date I can read.")
+
+    reason = str(body.get("reason") or "").strip()[:200]
+    if said in (predeployment.RUNNING_BD, predeployment.LONG_BD) and not reason:
+        raise HTTPException(400, "A breakdown needs a reason — what is wrong "
+                                 "with them? That line is what the workshop "
+                                 "reads.")
+
+    out = predeployment.declare_many(db, asset_ids=ids, declaration=said,
+                                     reason=reason, day=on,
+                                     who=_actor(request))
+    for asset_id in out["done"]:
+        _activity(db, request, "EQUIPMENT_DECLARED", asset_id=asset_id,
+                  payload={"declaration": said, "reason": reason,
+                           "day": on.isoformat(), "batch": len(ids)})
+    db.commit()
+    return out
+
+
+@router.get("/predeployment/export")
+def predeployment_export(day: str = Query(""),
+                         shift: str = Query(""),
+                         db: Session = Depends(get_minehub_db)):
+    """The sheet as the mine has always had it: one spreadsheet, one shift.
+
+    The screen replaces the typing, not the paper trail. The pre-deployment
+    sheet is circulated, printed and filed, so the export keeps the shape the
+    mine already reads — tippers, then machines, availability then breakdowns
+    then hire, with the four summary boxes at the foot.
+    """
+    try:
+        on = date.fromisoformat(day) if day else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{day!r} is not a date I can read.")
+
+    data = predeployment.sheet(db, day=on, shift_code=(shift or None))
+    stream = predeployment.to_xlsx(data)
+    name = f"pre-deployment-{on.isoformat()}"
+    if shift:
+        name += f"-shift-{shift.lower()}"
+    return StreamingResponse(
+        stream,
+        media_type="application/vnd.openxmlformats-officedocument."
+                   "spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'})

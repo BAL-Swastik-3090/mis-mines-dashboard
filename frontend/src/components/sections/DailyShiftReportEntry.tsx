@@ -51,6 +51,8 @@ interface ShiftForm {
   limits: { max_qty: number; tolerance: number; meter_jump_warn: number };
   /** Migration 153: the Location column takes only names on the report's list. */
   locations_fixed?: boolean;
+  /** The sheet's REMARKS:- line, the same under every shift (migration 162). */
+  fixed_remark?: string | null;
 }
 interface Edit {
   unit_name: string | null; party: string | null; field: string; action: string;
@@ -172,7 +174,7 @@ export default function DailyShiftReportEntry({
 
   /* The editable columns of each block, left to right — the keys walk these. */
   const eqCols: Col[] = useMemo(() => [
-    { field: "party", kind: "text", list: "dsr-parties", w: 70 },
+    { field: "party", kind: "text", list: "dsr-parties", w: 104 },
     { field: "omr", kind: "meter", w: 78 }, { field: "cmr", kind: "meter", w: 78 },
     { field: "location", kind: "text", list: "dsr-locations", w: 130 },
     { field: "work_type", kind: "text", list: "dsr-work", w: 130 },
@@ -314,9 +316,11 @@ export default function DailyShiftReportEntry({
       if (p?.cmr != null && cell(u.unit_id, "omr").trim() === "") next[ck(u.unit_id, "omr")] = String(p.cmr);
     }
     const n = Object.keys(next).length;
+    const withPrev = (f?.units ?? []).some((u) => f?.prev_cmr[String(u.unit_id)]?.cmr != null);
     setTyped((prev) => ({ ...prev, ...next }));
     setBanner(n ? `Carried ${n} OMR reading${n === 1 ? "" : "s"} from the previous shift's CMR — check, then press Save.`
-      : "Every machine with a previous reading already has an OMR.");
+      : withPrev ? "Every machine with a previous reading already has an OMR."
+      : "No earlier shift has a closing reading (CMR) saved yet, so there is nothing to carry.");
   }, [f, cell]);
 
   const download = useCallback(async () => {
@@ -497,7 +501,7 @@ export default function DailyShiftReportEntry({
       )}
 
       {showMachines && canManage && (
-        <MachinesPanel onChanged={async () => { await q.refetch(); }} />
+        <MachinesPanel onChanged={async () => { await q.refetch(); }} fixedRemark={f?.fixed_remark} />
       )}
 
       {banner && (
@@ -701,7 +705,17 @@ export default function DailyShiftReportEntry({
               </div>
             )}
 
-            {/* ── remarks: the sheet's REMARKS:- box, centred under the sheet ── */}
+            {/* ── remarks: the sheet's REMARKS:- box, centred under the sheet.
+                 The line is the same under every shift (dsr_setting, migration 162);
+                 before 162 is applied the per-shift box below stands in. ── */}
+            {f.fixed_remark != null ? (
+            <div className="flex justify-center pt-4">
+              <div className="w-full max-w-[640px] rounded-md border border-[#bfbfbf] bg-white shadow-sm px-3 py-2">
+                <span className="block font-bold text-[12px] text-[#0b2545] tracking-wide">REMARKS:-</span>
+                <p className="mt-0.5 text-[12px] font-bold text-navy whitespace-pre-line break-words">{f.fixed_remark}</p>
+              </div>
+            </div>
+            ) : (
             <div className="flex justify-center pt-4">
               <label className={`block w-full max-w-[640px] rounded-md border shadow-sm px-3 py-2 transition-colors
                                  ${typedRep.remarks != null && typedRep.remarks.trim() !== storedRep.remarks
@@ -709,12 +723,11 @@ export default function DailyShiftReportEntry({
                 <span className="block font-bold text-[12px] text-[#0b2545] tracking-wide">REMARKS:-</span>
                 <textarea value={rep("remarks")} disabled={!canEdit} maxLength={4000}
                           rows={Math.min(8, Math.max(2, rep("remarks").split("\n").length + Math.floor(rep("remarks").length / 85)))}
-                          placeholder={canEdit ? "e.g. Mining operation hampered due to previous shift heavy rainfall, slippery & muddy haul road condition." : ""}
                           onChange={(e) => setTypedRep((p) => ({ ...p, remarks: e.target.value }))}
-                          className="block w-full mt-0.5 bg-transparent text-[12px] font-bold text-navy outline-none resize-none
-                                     placeholder:font-normal placeholder:text-[#b0b0b0]" />
+                          className="block w-full mt-0.5 bg-transparent text-[12px] font-bold text-navy outline-none resize-none" />
               </label>
             </div>
+            )}
 
             <datalist id="dsr-parties">{f.suggest.parties.map((x) => <option key={x} value={x} />)}</datalist>
             <datalist id="dsr-locations">{f.suggest.locations.map((x) => <option key={x} value={x} />)}</datalist>
@@ -736,7 +749,7 @@ export default function DailyShiftReportEntry({
           <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 flex items-start gap-2">
             <AlertTriangle size={13} className="text-amber-600 mt-0.5 shrink-0" />
             <p className="text-[11px] text-amber-900">
-              Check the red cells: <strong>{invalid.slice(0, 5).join("; ")}</strong>
+              Check the red cells: <strong>{invalid.slice(0, 5).map((s) => s.replace(/\.$/, "")).join("; ")}</strong>
               {invalid.length > 5 ? ` and ${invalid.length - 5} more` : ""}.
             </p>
           </div>
@@ -787,13 +800,13 @@ export default function DailyShiftReportEntry({
 }
 
 /* ── the machine list (dsr.manage) ──────────────────────────────────────── */
-function MachinesPanel({ onChanged }: { onChanged: () => void | Promise<void> }) {
+function MachinesPanel({ onChanged, fixedRemark }: { onChanged: () => void | Promise<void>; fixedRemark?: string | null }) {
   const lq = useQuery<{ units: Unit[] }>({
     queryKey: ["daily-shift-report", "units"],
     queryFn: async () => (await api.get("/daily-shift-report/units", { params: { include_inactive: true } })).data,
     staleTime: 10 * 1000,
   });
-  const [section, setSection] = useState<"EQUIPMENT" | "DUMPER" | "LOCATIONS">("EQUIPMENT");
+  const [section, setSection] = useState<"EQUIPMENT" | "DUMPER" | "LOCATIONS" | "REMARK">("EQUIPMENT");
   const [draft, setDraft] = useState({ name: "", party: "", name_shift_log: "" });
   const [edit, setEdit] = useState<Record<number, { name?: string; party?: string; name_shift_log?: string; sort_order?: string }>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -831,19 +844,22 @@ function MachinesPanel({ onChanged }: { onChanged: () => void | Promise<void> })
     <div className="px-4 py-3 border-b border-border-light bg-bg-section/40">
       <div className="flex items-center gap-2 mb-2">
         <span className="font-bold text-[12px] text-navy">Lists</span>
-        {(["EQUIPMENT", "DUMPER", "LOCATIONS"] as const).map((s) => (
+        {(["EQUIPMENT", "DUMPER", "LOCATIONS", "REMARK"] as const).map((s) => (
           <button key={s} type="button" onClick={() => { setSection(s); setErr([]); }}
                   className={`px-2.5 py-0.5 rounded border text-[11px] font-semibold ${section === s ? "bg-[#217346] text-white border-[#217346]" : "bg-white text-navy border-border"}`}>
-            {s === "EQUIPMENT" ? "Equipment" : s === "DUMPER" ? "Dumpers" : "Locations"}
+            {s === "EQUIPMENT" ? "Equipment" : s === "DUMPER" ? "Dumpers" : s === "LOCATIONS" ? "Locations" : "Remark"}
           </button>
         ))}
         <span className="text-[10.5px] text-txt-muted">
           {section === "LOCATIONS"
             ? "The Location column takes only these names. A location is never deleted — retire it and it leaves the dropdown, but filed shifts keep it."
+            : section === "REMARK"
+            ? "The REMARKS:- line shown under every shift and printed in the Excel download."
             : <>A machine is never deleted — retire it and it leaves the sheet, but its filed shifts keep it. &quot;Shift-log name&quot; links it to IMOS.</>}
         </span>
       </div>
-      {section === "LOCATIONS" ? <LocationsList onChanged={onChanged} /> : <>
+      {section === "REMARK" ? <RemarkEditor value={fixedRemark} onChanged={onChanged} />
+        : section === "LOCATIONS" ? <LocationsList onChanged={onChanged} /> : <>
       {err.length > 0 && <ul className="mb-2 list-disc pl-4">{err.map((x) => <li key={x} className="text-[11px] text-danger">{x}</li>)}</ul>}
       {lq.isLoading ? (
         <p className="text-[11px] text-txt-muted"><Loader2 size={11} className="animate-spin inline mr-1.5" />Reading…</p>
@@ -906,6 +922,38 @@ function MachinesPanel({ onChanged }: { onChanged: () => void | Promise<void> })
 
 /* ── the Location column's list (migration 153, dsr.manage) ─────────────── */
 interface Loc { location_id: number; name: string; sort_order: number; is_active: boolean }
+/* ── the sheet's fixed REMARKS:- line (dsr.manage, migration 162) ────────── */
+function RemarkEditor({ value, onChanged }: { value?: string | null; onChanged: () => void | Promise<void> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string[]>([]);
+  const [ok, setOk] = useState(false);
+  if (value == null) {
+    return <p className="text-[11px] text-amber-800">The fixed remark is not set up yet (migration 162).</p>;
+  }
+  const v = draft ?? value;
+  const save = async () => {
+    setBusy(true); setErr([]); setOk(false);
+    try { await api.patch("/daily-shift-report/fixed-remark", { value: v }); await onChanged(); setDraft(null); setOk(true); }
+    catch (e) { setErr(apiProblem(e, "The remark was not saved.")); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="max-w-[640px]">
+      {err.length > 0 && <ul className="mb-2 list-disc pl-4">{err.map((x) => <li key={x} className="text-[11px] text-danger">{x}</li>)}</ul>}
+      <textarea value={v} maxLength={4000} rows={3} onChange={(e) => { setDraft(e.target.value); setOk(false); }}
+                className="w-full px-2 py-1.5 border border-[#d4d4d4] rounded text-[12px] font-bold text-navy outline-none focus:border-[#217346] bg-white" />
+      <div className="mt-1.5 flex items-center gap-2">
+        <button type="button" disabled={busy || !v.trim() || v.trim() === value} onClick={() => void save()}
+                className="px-3 py-1 rounded bg-[#217346] text-white text-[11px] font-semibold disabled:opacity-40">
+          {busy ? "Saving…" : "Save remark"}
+        </button>
+        {ok && <span className="text-[11px] text-success font-semibold">Saved — every shift now shows this remark.</span>}
+      </div>
+    </div>
+  );
+}
+
 function LocationsList({ onChanged }: { onChanged: () => void | Promise<void> }) {
   const lq = useQuery<{ locations: Loc[]; ready: boolean }>({
     queryKey: ["daily-shift-report", "locations"],
