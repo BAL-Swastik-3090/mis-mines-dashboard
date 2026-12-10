@@ -83,9 +83,9 @@ const NAV_ITEMS: NavItem[] = [
      repeating it six times down an indented list is six words of noise in a
      200px rail.
 
-     UAT moves to the heading. The whole module is under acceptance, not six
-     separate things, and six identical badges say less than one. */
-  { kind: "group", id: "hoto", label: "HOTO", icon: DoorOpen, tag: "UAT",
+     No UAT tag since 10 Dec 2026: the module was accepted and released with
+     the 0.4.0 tablet app. */
+  { kind: "group", id: "hoto", label: "HOTO", icon: DoorOpen,
     children: HOTO_TABS.map(({ id, label }) => ({ id, label })) },
   /* The three plans the mine files, grouped because they are one job done by
      two departments: PPIC types despatch and COB, Geology types excavation.
