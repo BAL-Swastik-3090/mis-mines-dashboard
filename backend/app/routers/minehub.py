@@ -2587,6 +2587,66 @@ def update_tag(asset_tag_id: int, request: Request, body: dict = Body(...),
     return {**dict(row), "machines": carried, "message": said}
 
 
+@router.post("/tags/apply")
+def apply_tag_to_many(request: Request, body: dict = Body(...),
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """Put one label on, or take it off, every selected machine at once.
+
+    Labels come in groups — every hired tipper, every machine on night shift —
+    and opening forty rows one by one to tick the same chip is the job people
+    gave up on. Each machine keeps its own trail entry, so the history reads
+    the same as if it had been done by hand.
+    """
+    _require_manage(request, "label machines")
+    code = str(body.get("code") or "").strip().upper()
+    action = str(body.get("action") or "add").strip().lower()
+    if action not in ("add", "remove"):
+        raise HTTPException(400, "Say whether the label goes on (add) or comes off (remove).")
+    ids = sorted({int(i) for i in (body.get("asset_ids") or []) if str(i).strip().isdigit()})
+    if not ids:
+        raise HTTPException(400, "Select at least one machine.")
+    if len(ids) > 1000:
+        raise HTTPException(400, "That is more machines than the register holds.")
+    tag = db.execute(text(
+        "SELECT asset_tag_id, label, is_active FROM asset_tag WHERE code = :c"
+    ), {"c": code}).mappings().first()
+    if not tag:
+        raise HTTPException(400, f"No label with the code {code or '(blank)'}.")
+    if action == "add" and not tag["is_active"]:
+        raise HTTPException(400, f"{tag['label']} is retired — it can come off, but not go on.")
+
+    if action == "add":
+        changed = db.execute(text("""
+            INSERT INTO asset_tag_link (asset_id, asset_tag_id, tagged_by)
+            SELECT a.asset_id, :t, :by FROM asset a WHERE a.asset_id IN :ids
+            ON CONFLICT DO NOTHING
+            RETURNING asset_id
+        """).bindparams(bindparam("ids", expanding=True)),
+            {"t": tag["asset_tag_id"], "by": _actor(request), "ids": ids}).scalars().all()
+    else:
+        changed = db.execute(text("""
+            DELETE FROM asset_tag_link
+             WHERE asset_tag_id = :t AND asset_id IN :ids
+            RETURNING asset_id
+        """).bindparams(bindparam("ids", expanding=True)),
+            {"t": tag["asset_tag_id"], "ids": ids}).scalars().all()
+
+    for aid in changed:
+        _activity(db, request, "ASSET_TAGGED", asset_id=aid,
+                  payload={"added": [code] if action == "add" else [],
+                           "removed": [code] if action == "remove" else [],
+                           "bulk": True})
+    db.commit()
+    n, already = len(changed), len(ids) - len(changed)
+    verb = "now" if action == "add" else "no longer"
+    said = (f"{n} machine{'' if n == 1 else 's'} {verb} {tag['label']}."
+            if n else f"Nothing changed — {'all' if len(ids) > 1 else 'it'} "
+                      f"{'already carried' if action == 'add' else 'did not carry'} {tag['label']}.")
+    if n and already:
+        said += f" {already} {'already had' if action == 'add' else 'did not have'} it."
+    return {"changed": changed, "unchanged": already, "message": said}
+
+
 @router.put("/assets/{asset_id}/tags")
 def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
                    db: Session = Depends(get_minehub_db)) -> dict:
