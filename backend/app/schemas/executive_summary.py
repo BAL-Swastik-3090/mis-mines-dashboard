@@ -88,10 +88,12 @@ class ExcavationRow(BaseModel):
     CuM moved — which reads as a plan nobody kept rather than a plan nobody
     wrote. A month with no plan is not a plan of nought.
     """
-    #: 'ob' | 'desilt' | 'shift_lg' | 'shift_tailings' | 'shift_rehandling'.
-    #: A plain string rather than an enum: the three shifting rows are
-    #: dropped entirely when minehub cannot be read, and the screen keys
-    #: off whatever arrives.
+    #: 'ob' | 'desilt' | 'shift_lg' | 'shift_tailings'.
+    #: A plain string rather than an enum: the shifting rows are dropped
+    #: entirely when minehub cannot be read, and the screen keys off whatever
+    #: arrives. 'shift_lg' carries LG AND Rehandling summed -- the mine files
+    #: them separately and reads them as one line here; see _SHIFT_DISPLAY in
+    #: services/executive_summary.py.
     key:     str
     label:   str
     unit:    str = "CuM"

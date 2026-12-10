@@ -1819,8 +1819,8 @@ function blankWhy(key: string): string {
 }
 
 /* The chip tells the three groups apart at a glance: overburden is the waste
-   the ore sits under, de-silting is water management, and the three shifting
-   rows are material moved around the mine rather than out of it. One hue per
+   the ore sits under, de-silting is water management, and the shifting rows
+   are material moved around the mine rather than out of it. One hue per
    group, none of them the red/amber/green the Ach % column uses. */
 function activityChip(key: string): string {
   if (key === "ob") return "bg-[#f3ece3] text-[#7a5a2e]";
@@ -1928,9 +1928,13 @@ function ExcavationBlock({ statusTill, tdLabel, mtdLabel, td, mtd }: {
         {"   "}<span className="font-semibold">DE-SILTING ACTUAL · </span>IMOS
         day-wise excavation, variant 4, with the mine&apos;s own figure standing
         in for days IMOS has not filed.
-        {/* The three shifting rows have no feed behind them at all — both
-            halves are the mine's own, which is worth saying plainly rather
-            than letting them sit in a card whose other rows come from SAP. */}
+        {/* The shifting rows have no feed behind them at all — both halves
+            are the mine's own, which is worth saying plainly rather than
+            letting them sit in a card whose other rows come from SAP.
+
+            LG AND REHANDLING ARE ONE LINE HERE. The mine files them as two
+            and reads them as one; the merge is this card's, done on the
+            server in _SHIFT_DISPLAY, and the entry screens still show both. */}
         {"   "}<span className="font-semibold">SHIFTING PLAN · </span>uploaded
         month by month from the mine&apos;s sheet
         {"   "}<span className="font-semibold">SHIFTING ACTUAL · </span>entered

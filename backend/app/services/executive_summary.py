@@ -660,6 +660,31 @@ def _weighted(rows: list[dict], qty_key: str = "qty") -> dict:
             "estimated_pct": round(est / graded * 100, 1) if (graded and est) else None}
 
 
+#: How the shifting materials are LAID OUT on this card -- (row key, row
+#: label, the material codes summed into it).
+#:
+#: THE MINE STILL FILES THREE, THIS CARD SHOWS TWO. LG and Rehandling are both
+#: material moved around the pit rather than separate activities, and the mine
+#: asked for them on one line here. shifting_svc.MATERIALS is deliberately
+#: NOT changed: it is what the entry form offers, what the uploaded sheet is
+#: matched against, and what the two minehub tables store. Merging there would
+#: quietly take a column away from the mine's own sheet, which is a different
+#: change from the one that was asked for -- and an irreversible one, because
+#: nothing would then record which half of the total was which.
+#:
+#: The label names both, rather than keeping LG's alone. The merged figure is
+#: bigger than LG Shifting and a row called "LG Shifting" carrying it would be
+#: read as LG, on a page whose whole job is reporting against plan.
+SHIFT_MERGED_LABEL = "LG Shifting & Rehandling"
+
+_SHIFT_DISPLAY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("shift_lg", SHIFT_MERGED_LABEL,
+     (shifting_svc.LG, shifting_svc.REHANDLING)),
+    ("shift_tailings", shifting_svc.LABELS[shifting_svc.TAILINGS],
+     (shifting_svc.TAILINGS,)),
+)
+
+
 #: Where a figure on this page came from. The chip the screen prints.
 SRC_SAP, SRC_MANUAL, SRC_MIXED = "sap", "manual", "mixed"
 
@@ -1055,14 +1080,15 @@ def _excavation(db: Session, mf: date, rd: date,
              "manual_qty": _r(silt_manual) or None},
         ] + shifting_rows(which)
 
-    # ── LG / Tailings / Rehandling, from the mine's own two tables ──────
+    # ── Shifting, from the mine's own two tables ────────────────────────
     # minehub.shifting_plan and minehub.shifting_actual, uploaded and typed
     # through "Enter Shifting Plan" and "Enter Shifting Actual". They sit in
     # this card rather than a card of their own because they are the same
     # statement as the two rows above: material moved against a target, in
-    # CuM, on the same two periods.
+    # CuM, on the same two periods. Laid out by _SHIFT_DISPLAY, which puts LG
+    # and Rehandling on one line -- see the note there.
     #
-    # POSTGRES IS NOT ALWAYS REACHABLE from here, and the three rows are
+    # POSTGRES IS NOT ALWAYS REACHABLE from here, and the shifting rows are
     # dropped entirely when it is not. Showing them as zero would report a
     # mine that moved nothing; showing a dash would have somebody chase a
     # figure that exists. Absent rows say the least untrue thing, and the
@@ -1073,23 +1099,29 @@ def _excavation(db: Session, mf: date, rd: date,
         if not shift:
             return []
         out = []
-        for code in shifting_svc.MATERIALS:
-            v = shift[code]
-            plan = v[f"{which}_plan"]
-            act = v[f"{which}_actual"]
+        for key, label, codes in _SHIFT_DISPLAY:
+            # SUMMED, BUT None IS NOT NOUGHT. A row only carries a figure once
+            # at least one of its parts does; two materials nobody has entered
+            # still read "no plan" rather than a plan of 0 CuM. The same rule
+            # the overburden plan above follows, for the same reason.
+            p_parts = [shift[c][f"{which}_plan"] for c in codes]
+            a_parts = [shift[c][f"{which}_actual"] for c in codes]
+            plan = (sum(x for x in p_parts if x is not None)
+                    if any(x is not None for x in p_parts) else None)
+            act = (sum(x for x in a_parts if x is not None)
+                   if any(x is not None for x in a_parts) else None)
             # Nothing entered and nothing planned is not a row worth a line of
             # dashes, but a plan with no actual IS -- that is the day somebody
             # has not filed yet, and it should be visible.
             if plan is None and act is None:
-                out.append({"key": f"shift_{code.lower()}",
-                            "label": shifting_svc.LABELS[code], "unit": "CuM",
+                out.append({"key": key, "label": label, "unit": "CuM",
                             "plan": None, "actual": None, "pct": None,
                             "no_plan": True, "source": SRC_MANUAL,
                             "manual_qty": None})
                 continue
             out.append({
-                "key": f"shift_{code.lower()}",
-                "label": shifting_svc.LABELS[code],
+                "key": key,
+                "label": label,
                 "unit": "CuM",
                 "plan": _r(plan) if plan is not None else None,
                 "actual": _r(act) if act is not None else None,
