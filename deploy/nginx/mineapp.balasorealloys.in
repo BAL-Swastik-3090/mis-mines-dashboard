@@ -45,8 +45,13 @@
 # Install (needs sudo on this host):
 #   sudo cp ~/mineapp.balasorealloys.in /etc/nginx/sites-available/
 #   sudo nginx -t && sudo systemctl reload nginx
+#   sudo ufw status | grep -E '\b(443|8443)\b'     # this host runs ufw
+#   sudo ufw allow 8443/tcp                         # only if 8443 is not listed
 # (the sites-enabled link already exists). `nginx -t` refuses a broken file
-# before anything changes; a reload keeps every other site serving.
+# before anything changes; a reload keeps every other site serving. ufw was
+# found active on 10 Dec 2026; without the allow, the forward to 8443 would
+# reach a closed port and every tablet would stop syncing. Opening it exposes
+# nothing else: on 8443 only this site answers.
 
 limit_req_zone  $binary_remote_addr zone=mines_hoto_register:1m rate=5r/m;
 limit_req_zone  $binary_remote_addr zone=mines_hoto_claim:1m    rate=30r/m;
