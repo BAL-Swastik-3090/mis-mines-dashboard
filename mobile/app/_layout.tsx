@@ -35,7 +35,7 @@ import * as FileSystem from 'expo-file-system';
 import { httpTransport } from '@/core/sync/transport';
 import { setRehash, syncNow } from '@/core/sync/engine';
 import { hashPhotoFile } from '@/core/capture/photoHash';
-import { storedBaseUrl, storedToken } from '@/core/sync/enrolment';
+import { dropServerOverride, storedBaseUrl, storedToken } from '@/core/sync/enrolment';
 import { applyTrackingSettings } from '@/core/location/tracker';
 
 /**
@@ -118,6 +118,12 @@ export default function RootLayout() {
       attach(store);
       useNotices.getState().attach(store);
 
+      // A release talks to the server it was built for. A 0.3.0 tablet that
+      // IT pointed at a laptop loses that address here, and the laptop's key
+      // with it, so it lands on the join screen below and asks the office.
+      // Its captured records stay, and go once it is allowed.
+      await dropServerOverride().catch(() => false);
+
       // A device with no credential cannot sync, so it is sent to be set up
       // rather than left looking like it is working. Its captured records are
       // untouched and still there afterwards.
@@ -148,6 +154,16 @@ export default function RootLayout() {
   }, [attach, attachSync]);
 
   useEffect(() => { void boot(); }, [boot]);
+
+  // A sync found that the office has never issued this tablet's key and let
+  // it go (useSync.ts). Starting again finds no key and shows the join screen,
+  // the same way an approval starts the app again in the other direction.
+  const mustJoin = useSync((s) => s.mustJoin);
+  useEffect(() => {
+    if (!mustJoin) return;
+    useSync.setState({ mustJoin: false });
+    void boot();
+  }, [mustJoin, boot]);
 
   // Only once the database is open — a trigger that fires before it is
   // would try to read an outbox that is not there yet.

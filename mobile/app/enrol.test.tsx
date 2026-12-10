@@ -13,6 +13,10 @@ const mockCheckAccess = jest.fn(async () => ({
   state: 'waiting' as const, deviceCode: 'DEV-009', message: 'No network', problem: 'No network',
 }));
 
+// A release unless a test says otherwise, as on the tablets.
+let mockTestBuild = false;
+let mockRejoin = false;
+
 jest.mock('@/core/sync/enrolment', () => ({
   requestAccess: (...a: unknown[]) => (mockRequestAccess as any)(...a),
   checkAccess: () => (mockCheckAccess as any)(),
@@ -21,13 +25,18 @@ jest.mock('@/core/sync/enrolment', () => ({
   storedBaseUrl: async () => 'http://127.0.0.1:8990',
   setBaseUrlOverride: async () => undefined,
   trackingSettings: async () => ({ track: false, intervalS: 300 }),
+  serverCanBeChanged: () => mockTestBuild,
+  rejoinNeeded: async () => mockRejoin,
 }));
 jest.mock('@/core/location/tracker', () => ({ applyTrackingSettings: async () => undefined }));
 jest.mock('expo-router', () => ({ useRouter: () => ({ replace: jest.fn() }) }));
 
 import Join from './enrol';
 
-beforeEach(() => { mockRequestAccess.mockClear(); mockCheckAccess.mockClear(); });
+beforeEach(() => {
+  mockRequestAccess.mockClear(); mockCheckAccess.mockClear();
+  mockTestBuild = false; mockRejoin = false;
+});
 
 describe('setting up a new device', () => {
   it('asks whose the device is before it asks for access', async () => {
@@ -61,5 +70,39 @@ describe('setting up a new device', () => {
     // office and carried no code. The code must still be there to read out.
     await waitFor(() => expect(mockCheckAccess).toHaveBeenCalled());
     expect(screen.getByText('482 913')).toBeTruthy();
+  });
+});
+
+// Pre-VAPT review, 10 Dec 2026: the server box let whoever held an unlocked
+// device send its key to any address. It exists on test builds only.
+describe('the server box', () => {
+  it('is not on a release at all', async () => {
+    render(<Join />);
+    await waitFor(() => screen.getByTestId('who'));
+    expect(screen.queryByTestId('advanced')).toBeNull();
+    expect(screen.queryByText('Server settings (IT only)')).toBeNull();
+  });
+
+  it('is still there on a test build, for a laptop whose address moves', async () => {
+    mockTestBuild = true;
+    render(<Join />);
+    await waitFor(() => screen.getByTestId('who'));
+    fireEvent.press(screen.getByTestId('advanced'));
+    expect(screen.getByTestId('server')).toBeTruthy();
+  });
+});
+
+describe('a device that was pointed at a laptop', () => {
+  it('says why it is asking again, and that nothing on it was lost', async () => {
+    mockRejoin = true;
+    render(<Join />);
+    await waitFor(() => screen.getByTestId('rejoining'));
+    expect(screen.getByText(/Handovers already on it are kept/)).toBeTruthy();
+  });
+
+  it('says nothing of the sort on a device being set up for the first time', async () => {
+    render(<Join />);
+    await waitFor(() => screen.getByTestId('who'));
+    expect(screen.queryByTestId('rejoining')).toBeNull();
   });
 });

@@ -23,7 +23,8 @@ import { useSync } from '@/ui/useSync';
 import { useCapture } from '@/ui/useCapture';
 import { plural, verb } from '../src/core/words';
 import {
-  serverChangedOnDevice, setBaseUrlOverride, storedBaseUrl, storedCode, storedLabel,
+  serverCanBeChanged, serverChangedOnDevice, setBaseUrlOverride, storedBaseUrl, storedCode,
+  storedLabel,
 } from '@/core/sync/enrolment';
 
 interface Waiting {
@@ -212,7 +213,12 @@ export default function Sync() {
           device is still the same approved device, talking to the same server
           at a different address. An earlier version threw the credential away
           as well, which meant somebody in an office had to approve the device
-          a second time for what was really a DHCP lease expiring. */}
+          a second time for what was really a DHCP lease expiring.
+
+          TEST BUILDS ONLY (pre-VAPT review, 10 Dec 2026). On a release the
+          box is not drawn at all: it let anybody holding an unlocked tablet
+          send its device key to an address they typed. A release talks to
+          the office server it was built for, and this says only that. */}
       <View style={styles.serverBox}>
         <Text style={styles.serverLabel}>This device</Text>
         <Text style={styles.serverValue}>{tablet ?? 'not set up'}{code ? ` · ${code}` : ''}</Text>
@@ -223,7 +229,7 @@ export default function Sync() {
             : 'Nowhere: this app was built without a server. Tell IT.'}
         </Text>
 
-        {editingServer ? (
+        {!serverCanBeChanged() ? null : editingServer ? (
           <View style={{ gap: 8, marginTop: 8 }}>
             <Text style={styles.resetWarn}>
               Only change this if IT told you to. Nothing captured on this
