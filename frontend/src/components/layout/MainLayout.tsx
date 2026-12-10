@@ -19,6 +19,7 @@ import AmiraAccountingTable    from "@/components/tables/AmiraAccountingTable";
 import SixSigmaSection         from "@/components/sections/SixSigmaSection";
 import HourlyMisSection        from "@/components/sections/HourlyMisSection";
 import ExecutiveSummarySection from "@/components/sections/ExecutiveSummarySection";
+import EquipmentAvailabilitySection from "@/components/sections/EquipmentAvailabilitySection";
 import MineHubSection          from "@/components/sections/MineHubSection";
 import ManpowerSection         from "@/components/sections/ManpowerSection";
 import OperationsSection       from "@/components/sections/OperationsSection";
@@ -139,6 +140,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           {page === "six-sigma"        && <SixSigmaSection />}
           {page === "hourly-mis"       && <HourlyMisSection />}
           {page === "executive-summary" && <ExecutiveSummarySection />}
+          {page === "equipment-availability" && <EquipmentAvailabilitySection />}
           {page === "fuel-management"  && <FuelManagementSection />}
           {page === "ev-tracking"      && <ElectricVehiclesSection />}
           {page === "product-costing"  && <CostingSection />}

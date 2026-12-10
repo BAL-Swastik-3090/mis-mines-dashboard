@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db, test_connection
 from app.services import people, predeployment
+from app.services import equipment_availability as equipment_availability_svc
 from app.services import compliance_digest as compliance_digest_svc
 from app.services.telematics_match import Candidate, suggest
 
@@ -2612,6 +2613,23 @@ def predeployment_sheet(day: str = Query(""),
     except ValueError:
         raise HTTPException(400, f"{day!r} is not a date I can read.")
     return predeployment.sheet(db, day=on, shift_code=(shift or None))
+
+
+# ── the Equipment Availability board ────────────────────────────────────────
+# The same sheet, read as a management question. It does not get an endpoint
+# of its own because it has data of its own -- it has none -- but because the
+# ranking and the ratios belong on the server with the counting, so the board,
+# the sheet and the Excel cannot drift.
+@router.get("/equipment-availability")
+def equipment_availability(day: str = Query(""),
+                           shift: str = Query(""),
+                           db: Session = Depends(get_minehub_db)) -> dict:
+    """Fleet availability for a day and shift, with what is stopping the rest."""
+    try:
+        on = date.fromisoformat(day) if day else date.today()
+    except ValueError:
+        raise HTTPException(400, f"{day!r} is not a date I can read.")
+    return equipment_availability_svc.board(db, day=on, shift_code=(shift or None))
 
 
 @router.post("/predeployment/declare")
