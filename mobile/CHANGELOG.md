@@ -8,6 +8,14 @@ Each new version needs a higher build: raise `version` and `android.versionCode`
 in `app.json` before building (`python scripts/build_local_apk.py` copies them
 into the Android build).
 
+## 0.4.0 (build 4) — not built yet
+
+- Works from anywhere: the tablet sends on mine Wi-Fi, office Wi-Fi or mobile data, with the office server built in
+- The server's address is no longer shown anywhere in the app. The Sending screen says only "The office server", and the box IT uses to change it starts empty
+- "Cannot reach the office server" now says to check Wi-Fi or mobile data, instead of naming an address
+- Settings no longer has an "Office server" row; its IT link is now "Sending and waiting"
+- The office's new handover checklist (tyre mounted or track chain mounted) reaches the tablet with the next sync. No update is needed for that
+
 ## 0.3.0 (build 3) — 16 November 2026
 
 - Updates from the office: when the office adds or removes an operator or a machine, or changes a checklist, the tablet says so

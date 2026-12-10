@@ -62,7 +62,8 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
       setJoin(await joinState());
       const s = await storedBaseUrl();
       setServer(s);
-      setServerDraft(s ?? '');
+      // Starts empty: the address is never shown (see serverChangedOnDevice).
+      setServerDraft('');
     })();
   }, []);
 
@@ -371,7 +372,7 @@ function Advanced({ show, server, draft, onDraft, onToggle, onSave }: {
     return (
       <Pressable testID="advanced" onPress={() => onToggle(true)}>
         <Text style={styles.advancedLink}>
-          Sends to {server ?? 'nowhere — this app was built without a server'}
+          {server ? 'Server settings (IT only)' : 'This app was built without a server. Tell IT.'}
         </Text>
       </Pressable>
     );
@@ -387,11 +388,11 @@ function Advanced({ show, server, draft, onDraft, onToggle, onSave }: {
         autoCapitalize="none"
         autoCorrect={false}
         keyboardType="url"
-        placeholder="http://192.168.1.10:8990"
+        placeholder="Address from IT"
       />
       <Text style={styles.note}>
         Only change this if IT told you to. Leave it empty to go back to the
-        address this app was built with.
+        office server this app was built with.
       </Text>
       <View style={{ flexDirection: 'row', gap: 8 }}>
         <Pressable style={[styles.primary, { flex: 1 }]} onPress={onSave}>

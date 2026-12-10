@@ -90,6 +90,19 @@ export async function storedBaseUrl(): Promise<string | null> {
   return (override ?? BUILT_IN_BASE) || null;
 }
 
+/**
+ * Whether IT has pointed this tablet somewhere other than the built-in server.
+ *
+ * ── THE ADDRESS ITSELF IS NEVER SHOWN (10 Dec 2026) ──────────────────────────
+ * The server is reachable from the internet, and the mine asked that its
+ * address stay in the background: not on a settings screen, not in an error,
+ * not pre-filled in a box. Screens say WHICH server -- built in, or changed by
+ * IT -- and that is all anybody at a machine needs to know.
+ */
+export async function serverChangedOnDevice(): Promise<boolean> {
+  return (await get(BASE_ENTRY)) !== null;
+}
+
 export async function setBaseUrlOverride(url: string | null): Promise<void> {
   if (url === null) {
     try { await SecureStore.deleteItemAsync(BASE_ENTRY); } catch { /* gone */ }
@@ -164,8 +177,9 @@ async function post(path: string, body: unknown): Promise<
   } catch {
     // Kept apart from every other failure: "cannot reach the server" and "the
     // server said no" need completely different things doing about them.
+    // The address stays out of the message: see serverChangedOnDevice().
     return { ok: false,
-             problem: `Cannot reach ${base}. Check this device is on the mine network.` };
+             problem: 'Cannot reach the office server. Check this device has Wi-Fi or mobile data.' };
   }
   const parsed = await answer.json().catch(() => null);
   if (!answer.ok) {

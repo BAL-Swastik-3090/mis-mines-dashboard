@@ -23,7 +23,7 @@ import { useSync } from '@/ui/useSync';
 import { useCapture } from '@/ui/useCapture';
 import { plural, verb } from '../src/core/words';
 import {
-  setBaseUrlOverride, storedBaseUrl, storedCode, storedLabel,
+  serverChangedOnDevice, setBaseUrlOverride, storedBaseUrl, storedCode, storedLabel,
 } from '@/core/sync/enrolment';
 
 interface Waiting {
@@ -67,9 +67,11 @@ export default function Sync() {
   const load = useCallback(async () => {
     if (!store) return;
     await refresh();
-    const base = await storedBaseUrl();
-    setServer(base);
-    setDraft(base ?? '');
+    // Which server, never the address itself -- see serverChangedOnDevice().
+    // The box to change it starts empty for the same reason.
+    setServer((await storedBaseUrl())
+      ? ((await serverChangedOnDevice()) ? 'changed' : 'built-in') : null);
+    setDraft('');
     setTablet(await storedLabel());
     setCode(await storedCode());
     setRows(await store.getAllAsync<Waiting>(
@@ -215,13 +217,18 @@ export default function Sync() {
         <Text style={styles.serverLabel}>This device</Text>
         <Text style={styles.serverValue}>{tablet ?? 'not set up'}{code ? ` · ${code}` : ''}</Text>
         <Text style={styles.serverLabel}>Sends to</Text>
-        <Text style={styles.serverValue}>{server ?? '—'}</Text>
+        <Text style={styles.serverValue}>
+          {server === 'built-in' ? 'The office server'
+            : server === 'changed' ? 'A server IT set on this tablet'
+            : 'Nowhere: this app was built without a server. Tell IT.'}
+        </Text>
 
         {editingServer ? (
           <View style={{ gap: 8, marginTop: 8 }}>
             <Text style={styles.resetWarn}>
               Only change this if IT told you to. Nothing captured on this
               device is affected, and it stays the same approved device.
+              Leave it empty and save to go back to the office server.
             </Text>
             <TextInput
               testID="server-draft"
@@ -231,7 +238,7 @@ export default function Sync() {
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="url"
-              placeholder="http://192.168.1.10:8990"
+              placeholder="Address from IT"
             />
             <View style={{ flexDirection: 'row', gap: 8 }}>
               <Pressable
@@ -256,7 +263,7 @@ export default function Sync() {
           </View>
         ) : (
           <Pressable testID="change-server" onPress={() => setEditingServer(true)}>
-            <Text style={styles.serverChange}>Server moved? Change the address</Text>
+            <Text style={styles.serverChange}>Server moved? (IT only)</Text>
           </Pressable>
         )}
       </View>
