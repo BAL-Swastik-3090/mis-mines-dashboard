@@ -46,6 +46,7 @@ import UsageSection            from "@/components/sections/UsageSection";
 import { useAppPage }          from "@/contexts/useAppPage";
 import { useSidebar }          from "@/contexts/useSidebar";
 import { useAuth }             from "@/contexts/useAuth";
+import DailyCheckIn            from "@/components/checkin/DailyCheckIn";
 import { canOpen, openablePages } from "@/contexts/pageAccess";
 import DataHealthSection from "@/components/sections/DataHealthSection";
 import EntryHubSection   from "@/components/sections/EntryHubSection";
@@ -178,6 +179,9 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           )}
         </div>
       </main>
+      {/* Asked once a day, at the first sign-in. Mounted here rather than per
+          page so it does not reappear as somebody moves around. */}
+      <DailyCheckIn />
     </>
   );
 }

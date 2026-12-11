@@ -865,7 +865,7 @@ from app.routers import usage
 from app.routers import ev_vehicle
 from app.routers import cost_plan
 from app.routers import costing
-from app.routers import production, stock, cob, plant, ob, despatch, equipment, dewatering, insights, live_tracking, fuel_management, fuel_control, ev_tracking, auth, oee, roles, minehub, access, operators, operations, workforce, productivity, comments
+from app.routers import production, stock, cob, plant, ob, despatch, equipment, dewatering, insights, live_tracking, fuel_management, fuel_control, ev_tracking, auth, oee, roles, minehub, checkin, access, operators, operations, workforce, productivity, comments
 app.include_router(production.router,      prefix="/api/production",    tags=["Production"])
 app.include_router(stock.router,           prefix="/api/stock",         tags=["Stock"])
 app.include_router(cob.router,             prefix="/api/cob",           tags=["COB Plant"])
@@ -901,6 +901,7 @@ app.include_router(productivity.router)
 app.include_router(comments.router)
 app.include_router(roles.router)
 app.include_router(minehub.router)
+app.include_router(checkin.router)
 app.include_router(prev_day_actual.router)
 app.include_router(stock_entry.router)
 app.include_router(resource_reserve.router)
