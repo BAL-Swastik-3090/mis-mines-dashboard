@@ -86,22 +86,35 @@ const SPARKS = [
  *  celebration, it is a problem. */
 const CELEBRATION_CSS = `
 @keyframes checkin-pop {
-  0%   { transform: scale(0.3); opacity: 0; }
-  55%  { transform: scale(1.18); opacity: 1; }
-  75%  { transform: scale(0.94); }
-  100% { transform: scale(1); opacity: 1; }
+  0%   { transform: scale(0.3) rotate(0deg); opacity: 0; }
+  55%  { transform: scale(1.22) rotate(0deg); opacity: 1; }
+  75%  { transform: scale(0.95) rotate(0deg); }
+  100% { transform: scale(1.08) rotate(0deg); opacity: 1; }
+}
+/* The reaction itself. It rocks and bounces rather than saying anything --
+   a sentence at this moment reads as a receipt for data collected, which is
+   the opposite of what the gesture is for. */
+@keyframes checkin-rock {
+  0%   { transform: scale(1.08) rotate(0deg)    translateY(0); }
+  12%  { transform: scale(1.12) rotate(-13deg)  translateY(-5px); }
+  26%  { transform: scale(1.08) rotate(11deg)   translateY(0); }
+  40%  { transform: scale(1.12) rotate(-9deg)   translateY(-4px); }
+  54%  { transform: scale(1.08) rotate(8deg)    translateY(0); }
+  68%  { transform: scale(1.10) rotate(-5deg)   translateY(-2px); }
+  84%  { transform: scale(1.08) rotate(3deg)    translateY(0); }
+  100% { transform: scale(1.08) rotate(0deg)    translateY(0); }
 }
 @keyframes checkin-spark {
   0%   { transform: translate(0,0) scale(0.4); opacity: 0; }
   25%  { opacity: 1; }
   100% { transform: translate(var(--dx), var(--dy)) scale(0.9); opacity: 0; }
 }
-@keyframes checkin-rise {
-  0%   { transform: translateY(7px); opacity: 0; }
-  100% { transform: translateY(0);   opacity: 1; }
+/* Pop in, then rock twice. Two animations on one element, the second
+   starting as the first ends, so the face never sits still between them. */
+.checkin-cheer {
+  animation: checkin-pop  520ms cubic-bezier(.34,1.56,.64,1) both,
+             checkin-rock 560ms ease-in-out 520ms 2 both;
 }
-.checkin-pop   { animation: checkin-pop 620ms cubic-bezier(.34,1.56,.64,1) both; }
-.checkin-rise  { animation: checkin-rise 420ms ease-out 260ms both; }
 .checkin-spark {
   position: absolute; left: 50%; top: 50%;
   width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
@@ -110,7 +123,7 @@ const CELEBRATION_CSS = `
 }
 @media (prefers-reduced-motion: reduce) {
   .checkin-spark { display: none; }
-  .checkin-pop, .checkin-rise { animation: none; opacity: 1; transform: none; }
+  .checkin-cheer { animation: none; opacity: 1; transform: none; }
 }
 `;
 
@@ -120,7 +133,6 @@ export default function DailyCheckIn() {
   const [choices, setChoices] = useState<Choice[]>([]);
   const [day, setDay]         = useState<string | null>(null);
   const [busy, setBusy]       = useState(false);
-  const [done, setDone]       = useState<string | null>(null);
   const [chosen, setChosen]   = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
 
@@ -158,16 +170,17 @@ export default function DailyCheckIn() {
     // option has moved under the finger by then.
     setChosen(state);
     try {
-      const r = await api.post("/checkin", { state });
-      setDone(r.data?.message ?? "Thanks.");
+      await api.post("/checkin", { state });
     } catch {
-      setDone("Thanks.");  // an unreachable server must never trap anybody
+      // An unreachable server must never trap anybody: the celebration runs
+      // and the dialog closes either way. A failed answer is not worth an
+      // error message on a screen whose whole job is to take one second.
     } finally {
       setBusy(false);
       // Hold the celebration, then fade the whole dialog rather than cutting
       // it: a modal that vanishes on a frame reads as a crash, not an ending.
-      window.setTimeout(() => setLeaving(true), 1700);
-      window.setTimeout(() => setOpen(false), 2150);
+      window.setTimeout(() => setLeaving(true), 1780);
+      window.setTimeout(() => setOpen(false), 2230);
     }
   }, []);
 
@@ -190,8 +203,9 @@ export default function DailyCheckIn() {
           // CSS keyframes rather than a library: it runs once, for under two
           // seconds, and a dependency for that would outlive the animation by
           // several years.
-          <div className="relative px-7 py-11 text-center overflow-hidden">
-            <div className="relative mx-auto mb-4 h-[76px] w-[76px]">
+          <div className="relative flex items-center justify-center px-7 py-14
+                          overflow-hidden">
+            <div className="relative h-[96px] w-[96px]">
               {SPARKS.map((sp, i) => (
                 <span key={i} aria-hidden
                       className="checkin-spark"
@@ -199,14 +213,11 @@ export default function DailyCheckIn() {
                                "--d": `${sp.delay}ms`,
                                background: sp.colour } as React.CSSProperties} />
               ))}
-              <span className="checkin-pop absolute inset-0 flex items-center
-                               justify-center text-[58px] leading-none">
+              <span className="checkin-cheer absolute inset-0 flex items-center
+                               justify-center text-[70px] leading-none">
                 {(FACE[chosen] ?? { emoji: "🙂" }).emoji}
               </span>
             </div>
-            <p className="checkin-rise text-[15px] font-semibold text-navy">
-              {done ?? "Thanks."}
-            </p>
           </div>
         ) : (
           <>
