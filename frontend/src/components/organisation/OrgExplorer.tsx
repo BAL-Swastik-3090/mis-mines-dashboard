@@ -26,7 +26,7 @@
 import React, { useMemo, useState, useEffect } from "react";
 import {
   ChevronRight, Home, UserRound, UserRoundX, UserRoundMinus, CircleHelp,
-  Users, Clock, CornerLeftUp, Mountain, Plus, Landmark,
+  Users, Clock, CornerLeftUp, Mountain, Plus, Landmark, Pencil,
 } from "lucide-react";
 import type { ChartPost } from "./PeopleChart";
 
@@ -36,7 +36,9 @@ interface Props {
   // Adding is offered from the card because where a post hangs is what makes
   // it meaningful, and you only know that while looking at the chart.
   onAddBranch?: (anchor: { post_id: number; label: string;
-                           parent_label: string | null; unit: string }) => void;
+                           parent_label: string | null; unit: string },
+                 placement: "ABOVE" | "BELOW") => void;
+  onEditPost?: (post: ChartPost) => void;
   // Which post to open on. The mine, not the Board -- this is the mine's
   // dashboard, and the company above it should be reachable, not in the way.
   opensOn?: number | null;
@@ -79,14 +81,52 @@ const SCOPE_LABEL: Record<string, string> = {
   CORPORATE: "Corporate", PLANT: "Plant", SHARED: "Shared function", MINE: "",
 };
 
-function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
+function Card({ p, kids, onOpen, onSelect, fnShown, parentLabel,
+                onAdd, onEdit, big = false }: {
   p: ChartPost; kids: number; big?: boolean; fnShown?: boolean;
+  parentLabel?: string | null;
   onOpen: (id: number) => void; onSelect: (unitId: number) => void;
+  onAdd?: (anchor: { post_id: number; label: string;
+                     parent_label: string | null; unit: string },
+           placement: "ABOVE" | "BELOW") => void;
+  onEdit?: (post: ChartPost) => void;
 }) {
   const st = state(p);
+  const anchor = {
+    post_id: p.post_id, label: p.person ?? p.title,
+    parent_label: parentLabel ?? null, unit: p.unit,
+  };
+  // The handles sit on the edges the lines leave from, which is where
+  // somebody reaches for them. They stay invisible until the card is touched
+  // so a chart at rest is still a chart and not a control panel.
+  const Handle = ({ where }: { where: "ABOVE" | "BELOW" }) => (
+    <button type="button" onClick={() => onAdd?.(anchor, where)}
+      title={where === "ABOVE" ? "Add a post above this one"
+                               : "Add a post below this one"}
+      aria-label={where === "ABOVE" ? "Add a post above this one"
+                                    : "Add a post below this one"}
+      className={`absolute left-1/2 z-10 -translate-x-1/2 grid h-5 w-5 place-items-center
+                  rounded-full border border-slate-300 bg-white text-txt-muted opacity-0
+                  shadow-sm transition group-hover:opacity-100 focus:opacity-100
+                  hover:border-indigo-400 hover:text-indigo-700
+                  ${where === "ABOVE" ? "-top-2.5" : "-bottom-2.5"}`}>
+      <Plus className="w-3 h-3" />
+    </button>
+  );
   return (
-    <div className={`${big ? "w-[270px] px-4 py-3" : "w-[196px] px-3 py-2"}
+    <div className={`group relative ${big ? "w-[270px] px-4 py-3" : "w-[196px] px-3 py-2"}
                      rounded-xl text-left ${RING[st]}`}>
+      {onAdd && !p.is_body && <Handle where="ABOVE" />}
+      {onAdd && <Handle where="BELOW" />}
+      {onEdit && (
+        <button type="button" onClick={() => onEdit(p)}
+          title="Change or remove this post" aria-label="Change or remove this post"
+          className="absolute right-1 top-1 z-10 grid h-5 w-5 place-items-center rounded
+                     text-txt-light opacity-0 transition group-hover:opacity-100
+                     focus:opacity-100 hover:bg-slate-200 hover:text-navy">
+          <Pencil className="w-3 h-3" />
+        </button>
+      )}
       <div className="flex items-start gap-2">
         <span className={`grid shrink-0 place-items-center rounded-full font-bold
                           ${DOT[st]} ${big ? "h-10 w-10 text-[13px]" : "h-7 w-7 text-[11px]"}`}>
@@ -188,7 +228,8 @@ function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
   );
 }
 
-export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch }: Props) {
+export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch,
+                                      onEditPost }: Props) {
   const { byId, kids, root } = useMemo(() => {
     const byId = new Map(posts.map((p) => [p.post_id, p]));
     const kids = new Map<number, ChartPost[]>();
@@ -287,22 +328,9 @@ export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch }: P
         )}
 
         <Card p={here} kids={reports.length} big fnShown={fnVisible(here)}
+              parentLabel={manager ? (manager.person ?? manager.title) : null}
+              onAdd={onAddBranch} onEdit={onEditPost}
               onOpen={setFocus} onSelect={onSelect} />
-
-        {onAddBranch && (
-          <button type="button"
-            onClick={() => onAddBranch({
-              post_id: here.post_id,
-              label: here.person ?? here.title,
-              parent_label: manager ? (manager.person ?? manager.title) : null,
-              unit: here.unit,
-            })}
-            className="mt-2 inline-flex items-center gap-1 rounded-lg border border-dashed
-                       border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-txt-muted
-                       hover:border-indigo-400 hover:text-indigo-700">
-            <Plus className="w-3 h-3" />Add a post here
-          </button>
-        )}
 
         {reports.length > 0 ? (
           <>
@@ -316,6 +344,8 @@ export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch }: P
                 {reports.map((r) => (
                   <Card key={r.post_id} p={r} kids={(kids.get(r.post_id) ?? []).length}
                         fnShown={fnVisible(r)}
+                        parentLabel={here.person ?? here.title}
+                        onAdd={onAddBranch} onEdit={onEditPost}
                         onOpen={setFocus} onSelect={onSelect} />
                 ))}
               </div>
@@ -342,6 +372,7 @@ export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch }: P
               {fnReports.map((r) => (
                 <Card key={`fn${r.post_id}`} p={r}
                       kids={(kids.get(r.post_id) ?? []).length}
+                      onEdit={onEditPost}
                       onOpen={setFocus} onSelect={onSelect} />
               ))}
             </div>

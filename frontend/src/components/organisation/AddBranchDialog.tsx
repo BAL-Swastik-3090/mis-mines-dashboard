@@ -25,6 +25,9 @@ export interface BranchAnchor {
 
 interface Props {
   anchor: BranchAnchor;
+  // Which handle was clicked. The edge you reach for already says where the
+  // post goes, so re-asking would be the dialog ignoring you.
+  initial?: "ABOVE" | "BELOW";
   busy: boolean;
   error: string | null;
   onCancel: () => void;
@@ -42,8 +45,10 @@ const TYPES: Array<[string, string]> = [
   ["MATERIAL_CUSTODIAN", "Material custodian — answers for stock"],
 ];
 
-export default function AddBranchDialog({ anchor, busy, error, onCancel, onSave }: Props) {
-  const [placement, setPlacement] = useState<"ABOVE" | "BELOW">("BELOW");
+export default function AddBranchDialog(
+  { anchor, initial, busy, error, onCancel, onSave }: Props,
+) {
+  const [placement, setPlacement] = useState<"ABOVE" | "BELOW">(initial ?? "BELOW");
   const [title, setTitle] = useState("");
   const [postType, setPostType] = useState("MEMBER");
   const [remarks, setRemarks] = useState("");

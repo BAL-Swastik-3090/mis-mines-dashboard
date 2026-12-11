@@ -746,6 +746,21 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
     if body.get("functional_reports_to_post_id") == post_id:
         raise HTTPException(400, "A post cannot answer to itself.")
 
+    post_type = (body.get("post_type") or "").strip().upper()
+    if post_type and post_type not in POST_TYPES:
+        raise HTTPException(400, f"post_type must be one of {', '.join(POST_TYPES)}.")
+    if post_type in ("DEPARTMENT_HEAD", "MATERIAL_CUSTODIAN"):
+        # The unique index would refuse it; the constraint name would not tell
+        # anybody which post is already in the way.
+        clash = pg.execute(text("""SELECT p.title FROM org_post p
+                                    WHERE p.org_unit_id = (SELECT org_unit_id FROM org_post
+                                                            WHERE post_id = :id)
+                                      AND p.post_type = :t AND p.status = 'ACTIVE'
+                                      AND p.post_id <> :id"""),
+                           {"id": post_id, "t": post_type}).scalar()
+        if clash:
+            raise HTTPException(409, f"This department already has one: {clash}.")
+
     # Walking up the solid line from the proposed parent: if we meet this post
     # on the way, the move would cut a branch loose from the root and the
     # chart would simply stop drawing it, with nothing to say why.
@@ -765,6 +780,7 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
     pg.execute(text("""
         UPDATE org_post
            SET title = COALESCE(NULLIF(:t, ''), title),
+               post_type = COALESCE(NULLIF(:pt, ''), post_type),
                reports_to_post_id = CASE WHEN :set_rep THEN :r ELSE reports_to_post_id END,
                functional_reports_to_post_id = CASE WHEN :set_fn THEN :fn
                                                     ELSE functional_reports_to_post_id END,
@@ -772,6 +788,7 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
                status = COALESCE(NULLIF(:st, ''), status)
          WHERE post_id = :id
     """), {"id": post_id, "t": (body.get("title") or "").strip(),
+           "pt": post_type,
            "set_rep": "reports_to_post_id" in body, "r": body.get("reports_to_post_id"),
            "set_fn": "functional_reports_to_post_id" in body,
            "fn": body.get("functional_reports_to_post_id"),
@@ -779,6 +796,84 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
            "st": (body.get("status") or "").strip().upper()})
     pg.commit()
     return {"ok": True}
+
+
+@router.delete("/posts/{post_id}")
+def remove_post(post_id: int, request: Request,
+                db: Session = Depends(get_db),
+                pg: Session = Depends(get_minehub_db)) -> dict:
+    """Take a post off the chart.
+
+    Retired, not erased: status goes INACTIVE and the row stays. A post that
+    existed is part of how the organisation looked, and the holdings that
+    point at it are somebody's record of a job they did. Deleting the row
+    would take those with it.
+
+    Its reports are handed to its own manager rather than cut loose. A post
+    whose parent vanishes stops being drawn at all — the tree walk simply
+    never reaches it — so the branch would disappear from the chart with
+    nothing anywhere to say why.
+
+    Refused while somebody is in it. Moving a person out is a decision about
+    that person, and doing it silently as a side effect of tidying the chart
+    is how somebody ends up with no post and no record of losing one.
+    """
+    _require(db, request, MANAGE)
+
+    post = pg.execute(text("""SELECT p.post_id, p.title, p.reports_to_post_id, p.is_body,
+                                     u.name AS unit
+                                FROM org_post p
+                                JOIN org_unit u ON u.org_unit_id = p.org_unit_id
+                               WHERE p.post_id = :id AND p.status = 'ACTIVE'"""),
+                      {"id": post_id}).mappings().first()
+    if not post:
+        raise HTTPException(404, "That post is not on the chart.")
+
+    holder = pg.execute(text("""SELECT COALESCE(v.empname, pa.legal_name) AS who
+                                  FROM org_post_holding h
+                                  LEFT JOIN party pa ON pa.party_id = h.party_id
+                                  LEFT JOIN balcorpdb.v_employee_master v
+                                         ON v.empid::text = h.emp_id
+                                 WHERE h.post_id = :id AND h.valid_to IS NULL
+                                 LIMIT 1"""), {"id": post_id}).scalar()
+    if holder:
+        raise HTTPException(409, f"{holder} is in this post. Move them to another "
+                                 "post first, then remove this one.")
+
+    if post["reports_to_post_id"] is None:
+        raise HTTPException(409, "This is the top of the chart. Everything else "
+                                 "hangs off it, so it cannot be removed.")
+
+    moved = [dict(r) for r in pg.execute(text(
+        """SELECT post_id, title FROM org_post
+            WHERE reports_to_post_id = :id AND status = 'ACTIVE'"""),
+        {"id": post_id}).mappings()]
+
+    pg.execute(text("""UPDATE org_post SET reports_to_post_id = :up, updated_at = now()
+                        WHERE reports_to_post_id = :id AND status = 'ACTIVE'"""),
+               {"up": post["reports_to_post_id"], "id": post_id})
+
+    # A dotted line to a post nobody can see is a line to nowhere.
+    pg.execute(text("""UPDATE org_post SET functional_reports_to_post_id = NULL,
+                                           updated_at = now()
+                        WHERE functional_reports_to_post_id = :id"""), {"id": post_id})
+
+    pg.execute(text("""UPDATE org_post_vacancy
+                          SET status = 'DROPPED', closed_on = CURRENT_DATE,
+                              closed_note = 'The post was removed from the chart.',
+                              updated_at = now()
+                        WHERE post_id = :id AND status NOT IN ('FILLED', 'DROPPED')"""),
+               {"id": post_id})
+
+    pg.execute(text("""UPDATE org_post
+                          SET status = 'INACTIVE', updated_at = now(),
+                              remarks = concat_ws(' ', remarks,
+                                  'Removed from the chart on ' || CURRENT_DATE || '.')
+                        WHERE post_id = :id"""), {"id": post_id})
+    pg.commit()
+
+    return {"ok": True, "title": post["title"],
+            "moved_up": [m["title"] for m in moved]}
 
 
 @router.post("/posts/{post_id}/holder")

@@ -26,6 +26,7 @@ import PeopleChart, { type ChartPost } from "@/components/organisation/PeopleCha
 import OrgExplorer from "@/components/organisation/OrgExplorer";
 import PresentationChart from "@/components/organisation/PresentationChart";
 import AddBranchDialog, { type BranchAnchor } from "@/components/organisation/AddBranchDialog";
+import EditPostDialog from "@/components/organisation/EditPostDialog";
 import {
   Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
   MousePointerClick, Network, Presentation, Rows3,
@@ -170,6 +171,10 @@ export default function OrganisationSection() {
   const [branchAnchor, setBranchAnchor] = useState<BranchAnchor | null>(null);
   const [branchBusy, setBranchBusy] = useState(false);
   const [branchError, setBranchError] = useState<string | null>(null);
+  const [branchWhere, setBranchWhere] = useState<"ABOVE" | "BELOW">("BELOW");
+  const [editPost, setEditPost] = useState<ChartPost | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -358,7 +363,12 @@ export default function OrganisationSection() {
                 </div>
                 {chartMode === "explore"
                   ? <OrgExplorer posts={chart} onSelect={setSelected} opensOn={opensOn}
-                                 onAddBranch={(a) => { setBranchError(null); setBranchAnchor(a); }} />
+                                 onAddBranch={(a, where) => {
+                                   setBranchError(null); setBranchWhere(where); setBranchAnchor(a);
+                                 }}
+                                 onEditPost={mayManage
+                                   ? (p) => { setEditError(null); setEditPost(p); }
+                                   : undefined} />
                   : <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />}
               </>
             ) : view === "map" ? (
@@ -401,7 +411,8 @@ export default function OrganisationSection() {
       )}
 
       {branchAnchor && (
-        <AddBranchDialog anchor={branchAnchor} busy={branchBusy} error={branchError}
+        <AddBranchDialog anchor={branchAnchor} initial={branchWhere}
+          busy={branchBusy} error={branchError}
           onCancel={() => { setBranchAnchor(null); setBranchError(null); }}
           onSave={async (body) => {
             setBranchBusy(true); setBranchError(null);
@@ -413,6 +424,36 @@ export default function OrganisationSection() {
             } catch (e) {
               setBranchError(errorOf(e, "Could not add the post."));
             } finally { setBranchBusy(false); }
+          }} />
+      )}
+
+      {editPost && (
+        <EditPostDialog post={editPost} posts={chart} busy={editBusy} error={editError}
+          onCancel={() => { setEditPost(null); setEditError(null); }}
+          onSave={async (body) => {
+            setEditBusy(true); setEditError(null);
+            try {
+              await api.patch(`/organisation/posts/${editPost.post_id}`, body);
+              setEditPost(null);
+              setNotice("Post updated.");
+              await load();
+            } catch (e) {
+              setEditError(errorOf(e, "Could not save that."));
+            } finally { setEditBusy(false); }
+          }}
+          onRemove={async () => {
+            setEditBusy(true); setEditError(null);
+            try {
+              const r = await api.delete(`/organisation/posts/${editPost.post_id}`);
+              const moved: string[] = r.data?.moved_up ?? [];
+              setEditPost(null);
+              setNotice(moved.length
+                ? `Removed ${r.data?.title}. ${moved.length} post${moved.length > 1 ? "s" : ""} moved up.`
+                : `Removed ${r.data?.title}.`);
+              await load();
+            } catch (e) {
+              setEditError(errorOf(e, "Could not remove that post."));
+            } finally { setEditBusy(false); }
           }} />
       )}
     </div>
