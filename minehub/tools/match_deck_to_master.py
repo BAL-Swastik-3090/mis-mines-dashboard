@@ -34,8 +34,19 @@ DESIG = {"CHIEF","GM","DGM","AGM","SR","DY","MANAGER","HEAD","HOD","DIRECTOR",
          "PRESIDENT","JR","FOREMAN","SUPERVISOR","TECHNICIAN","CHEMIST","GEOLOGIST"}
 
 deck = json.load(open("deck.json", encoding="utf-8"))
-# A slide's own title is its topmost box, and names the department.
-titles = {s["slide"]: (s["boxes"][0]["t"] if s["boxes"] else "") for s in deck}
+# A slide's own title names the department — but it is NOT simply the
+# topmost box. The legend (HOD / Reportee / Vacant) sits higher and to the
+# far right. Taking box zero made the title "Reportee", so the real title was
+# never recognised and seven department names were loaded as vacant posts:
+# "Automobile/HEMM" became a post inside Automobile. The title is the topmost
+# box LEFT of the legend.
+def slide_title(s):
+    c = [b for b in s["boxes"]
+         if b["y"] is not None and b["y"] < 1.2 and (b["x"] or 0) < 11
+         and b["t"].upper() not in ("HOD", "REPORTEE", "VACANT")]
+    c.sort(key=lambda b: (b["y"], b["x"] or 0))
+    return c[0]["t"] if c else ""
+titles = {s["slide"]: slide_title(s) for s in deck}
 
 def split_name(txt):
     toks = [t for t in re.sub(r"[^A-Za-z. ]", " ", txt).split() if t.strip(".")]

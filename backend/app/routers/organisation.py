@@ -268,6 +268,71 @@ def unit(unit_id: int, request: Request,
             "accountability": accountability, "history": history, "labels": labels}
 
 
+@router.get("/chart")
+def chart(request: Request,
+          db: Session = Depends(get_db),
+          pg: Session = Depends(get_minehub_db)) -> dict:
+    """The organisation as posts and the people in them.
+
+    /units draws departments, which is two levels deep and always will be —
+    the depth of this place lives in org_post, seven levels of it since the
+    structure deck was loaded. A chart of departments cannot show a shift
+    incharge reporting to a mines manager, and that is most of what an
+    organisation chart is for.
+
+    Identity comes from the payroll master: name, and whether they still work
+    here. Designation prefers what HR maintains in minehub and falls back to
+    the master. Everything the screen needs to be honest about a node —
+    proposed, departed, vacant, how long vacant — is returned, because a
+    chart that quietly draws all of those the same way is worse than a list.
+    """
+    _require(db, request, VIEW)
+
+    rows = [dict(r) for r in pg.execute(text("""
+        SELECT p.post_id, p.title, p.post_type, p.reports_to_post_id,
+               u.org_unit_id, u.name AS unit, u.code AS unit_code,
+               h.holding_id, h.emp_id, h.basis, h.source,
+               h.confirmed_at IS NOT NULL AS confirmed,
+               COALESCE(v.empname, pa.legal_name) AS person,
+               (v.status = 'Withdrawn')                    AS person_left,
+               (v.empid IS NULL AND h.emp_id IS NOT NULL)  AS person_unknown,
+               COALESCE(
+                   (SELECT e.designation FROM party_employment e
+                     WHERE e.party_id = pa.party_id AND e.valid_to IS NULL
+                     ORDER BY e.valid_from DESC LIMIT 1),
+                   v.designation) AS designation,
+               v.location,
+               vac.vacancy_id, vac.vacant_since, vac.since_is_assumed,
+               CURRENT_DATE - vac.vacant_since AS vacant_days
+          FROM org_post p
+          JOIN org_unit u ON u.org_unit_id = p.org_unit_id
+          -- The substantive holder is the one the chart draws. Acting and
+          -- additional charge sit alongside and would double every box.
+          LEFT JOIN org_post_holding h
+                 ON h.post_id = p.post_id AND h.valid_to IS NULL
+                AND h.basis = 'SUBSTANTIVE'
+          LEFT JOIN party pa ON pa.party_id = h.party_id
+          LEFT JOIN balcorpdb.v_employee_master v ON v.empid::text = h.emp_id
+          LEFT JOIN org_post_vacancy vac
+                 ON vac.post_id = p.post_id
+                AND vac.status NOT IN ('FILLED', 'DROPPED')
+         WHERE p.status = 'ACTIVE'
+         ORDER BY u.name, p.title
+    """)).mappings()]
+
+    held = sum(1 for r in rows if r["person"])
+    return {
+        "posts": rows,
+        "summary": {
+            "posts": len(rows),
+            "filled": held,
+            "vacant": len(rows) - held,
+            "confirmed": sum(1 for r in rows if r["confirmed"]),
+            "departed": sum(1 for r in rows if r["person_left"]),
+        },
+    }
+
+
 @router.get("/gaps")
 def gaps(request: Request,
          db: Session = Depends(get_db),

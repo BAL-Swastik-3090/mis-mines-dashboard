@@ -22,6 +22,7 @@ import SearchSelect from "@/components/minehub/SearchSelect";
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import OrgMap from "@/components/organisation/OrgMap";
+import PeopleChart, { type ChartPost } from "@/components/organisation/PeopleChart";
 import {
   Building2, Check, ChevronRight, CircleAlert, Crown, Loader2, Network, Rows3,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
@@ -152,18 +153,24 @@ export default function OrganisationSection() {
   // List or map. The list is better for finding one department by name; the
   // map is better for seeing that the structure is two levels deep. Both are
   // worth having, so neither replaces the other.
-  const [view, setView] = useState<"list" | "map">("list");
+  const [view, setView] = useState<"list" | "map" | "people">("people");
+  // The post tree, which is where the depth lives. Loaded once with the
+  // units rather than on every toggle: 145 rows is nothing and a view
+  // switch that stalls on a fetch feels broken.
+  const [chart, setChart] = useState<ChartPost[]>([]);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [u, g] = await Promise.all([
+      const [u, g, c] = await Promise.all([
         api.get("/organisation/units"),
         api.get("/organisation/gaps"),
+        api.get("/organisation/chart"),
       ]);
       setUnits(u.data?.units ?? []);
       setSummary(u.data?.summary ?? {});
       setGaps(g.data ?? null);
+      setChart(c.data?.posts ?? []);
     } catch (e) {
       setError(errorOf(e, "Could not load the organisation."));
     } finally { setLoading(false); }
@@ -268,25 +275,28 @@ export default function OrganisationSection() {
           <Loader2 className="w-4 h-4 animate-spin" /> Reading the organisation…
         </div></Card>
       ) : tab === "structure" ? (
-        <div className={view === "map"
+        <div className={view !== "list"
           ? "flex flex-col gap-5"
           : "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)] gap-5 items-start"}>
           <Card>
             <CardHeader
               title="Departments" tone="indigo" icon={Building2}
-              subtitle={`${roots.count} shown`}
+              subtitle={view === "people"
+                ? `${chart.length} posts · ${chart.filter((p) => p.person).length} filled`
+                : `${roots.count} shown`}
               actions={
                 <span className="inline-flex items-center gap-2">
                   <span className="inline-flex rounded-lg bg-slate-100 p-0.5">
-                    {(["list", "map"] as const).map((v) => (
+                    {(["people", "list", "map"] as const).map((v) => (
                       <button key={v} type="button" onClick={() => setView(v)}
                         className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1
                                     text-[11.5px] font-semibold capitalize transition
                                     ${view === v ? "bg-white text-navy shadow-sm"
                                                  : "text-txt-muted hover:text-navy"}`}>
                         {v === "list" ? <Rows3 className="w-3.5 h-3.5" />
-                                      : <Network className="w-3.5 h-3.5" />}
-                        {v}
+                          : v === "map" ? <Network className="w-3.5 h-3.5" />
+                                        : <UserRound className="w-3.5 h-3.5" />}
+                        {v === "people" ? "Chart" : v}
                       </button>
                     ))}
                   </span>
@@ -306,7 +316,9 @@ export default function OrganisationSection() {
                 </div>
               </div>
             )}
-            {view === "map" ? (
+            {view === "people" ? (
+              <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />
+            ) : view === "map" ? (
               <OrgMap units={units} selected={selected} onSelect={setSelected} />
             ) : (
               <div className="max-h-[640px] overflow-y-auto scrollbar-thin py-1">
