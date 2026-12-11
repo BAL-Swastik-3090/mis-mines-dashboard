@@ -230,9 +230,9 @@ export default function DailyCheckIn() {
           </div>
         ) : (
           <>
-            {/* The question and nothing under it. "Asked once a day" still
-                sits in the footer, which is where somebody wondering whether
-                this will interrupt them again goes looking. */}
+            {/* The question and nothing under it. The footer holds only
+                "Not now" (the "Asked once a day" note was removed on request,
+                11 Dec 2026). */}
             <div className="px-7 pt-7 pb-1 text-center">
               <h2 className="text-[19px] font-bold text-navy">
                 {first ? `Good day, ${first}.` : "Good day."} How are you today?
@@ -275,15 +275,12 @@ export default function DailyCheckIn() {
                 no endpoint returns a named person's answers, and counts below
                 five in a group are withheld. The screen just no longer says
                 so, so nobody reading it knows. */}
-            <div className="flex items-center justify-between border-t border-slate-100
+            <div className="flex items-center justify-center border-t border-slate-100
                             px-7 py-3">
               <button type="button" onClick={skip}
                 className="text-[12px] font-semibold text-txt-muted hover:text-navy">
                 Not now
               </button>
-              <span className="text-[11px] text-txt-light">
-                Asked once a day
-              </span>
             </div>
           </>
         )}
