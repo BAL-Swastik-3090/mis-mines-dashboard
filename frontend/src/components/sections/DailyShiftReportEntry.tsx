@@ -182,7 +182,6 @@ export default function DailyShiftReportEntry({
 
   /* The editable columns of each block, left to right — the keys walk these. */
   const eqCols: Col[] = useMemo(() => [
-    { field: "party", kind: "text", list: "dsr-parties", w: 104 },
     { field: "omr", kind: "meter", w: 78 }, { field: "cmr", kind: "meter", w: 78 },
     { field: "location", kind: "text", list: "dsr-locations", w: 130 },
     { field: "work_type", kind: "text", list: "dsr-work", w: 130 },
@@ -427,7 +426,7 @@ export default function DailyShiftReportEntry({
     const title = prob ?? (jump ? `Previous CMR was ${prev!.cmr} (${prev!.date} ${prev!.shift}) — this OMR is ${fmt(Math.abs(o! - prev!.cmr!))} h away.`
       : prev?.cmr != null ? `Previous CMR: ${prev.cmr} (${prev.date} shift ${prev.shift})` : undefined);
     const bg = prob ? "bg-[#fde2e2]" : changed ? "bg-[#fff8d6]" : jump ? "bg-[#fdf0d5]" : "";
-    const ph = col.field === "party" ? (u.party ?? "") : prev?.cmr != null && col.field === "omr" ? String(prev.cmr) : undefined;
+    const ph = prev?.cmr != null && col.field === "omr" ? String(prev.cmr) : undefined;
     return (
       <td key={col.field} className={`${gl} p-0 ${bg}`} style={{ minWidth: col.w, width: col.w }} title={title}>
         <input data-rc={`${b}-${r}-${c}`} type="text" inputMode={col.kind === "text" ? "text" : "decimal"}
@@ -440,7 +439,7 @@ export default function DailyShiftReportEntry({
   };
 
   const shifts = sq.data?.shifts ?? [];
-  const eqLossBase = 5 + eqMats.length;   // index of the first loss column in eqCols
+  const eqLossBase = 4 + eqMats.length;   // index of the first loss column in eqCols
 
   return (
     <FormShell inline={inline} maxW="max-w-7xl" label="Enter daily shift report" onClose={onClose}>
@@ -615,15 +614,16 @@ export default function DailyShiftReportEntry({
                     return (
                       <tr key={u.unit_id} className={!u.is_active ? "opacity-60" : ""}>
                         <td className={`${gl} sticky left-0 z-10 bg-white text-center text-[#595959]`}>{r + 1}</td>
-                        {input("E", r, 0, u)}
+                        {/* Party: the Equipment 360 party (units() reads it live), not typed here. */}
+                        <td className={`${gl} px-1.5 text-[#404040] whitespace-nowrap`} style={{ minWidth: 104 }}>{u.party ?? ""}</td>
                         <td className={`${gl} sticky left-[34px] z-10 bg-white px-1.5 font-semibold text-navy whitespace-nowrap`}
                             title={u.asset_ref ? `Equipment 360: ${u.asset_ref}` : "Not linked to the Equipment master"}>{u.name}</td>
+                        {input("E", r, 0, u)}
                         {input("E", r, 1, u)}
-                        {input("E", r, 2, u)}
                         <td className={calcCls}>{run != null ? fmt(run) : ""}</td>
+                        {input("E", r, 2, u)}
                         {input("E", r, 3, u)}
-                        {input("E", r, 4, u)}
-                        {eqMats.map((_, i) => input("E", r, 5 + i, u))}
+                        {eqMats.map((_, i) => input("E", r, 4 + i, u))}
                         {eqMats.length > 0 && <td className={`${calcCls} font-bold`}>{matTotal(u.unit_id, eqMats) || ""}</td>}
                         <td className={calcCls}>{dev != null ? fmt(dev, 2) : ""}</td>
                         {lossCols.map((_, i) => input("E", r, eqLossBase + i, u))}
