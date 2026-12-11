@@ -1,0 +1,242 @@
+"use client";
+
+/**
+ * The organisation the way Outlook and Teams draw it: one person in focus,
+ * the line above them, their direct reports below as cards. Click a report
+ * and it becomes the focus. Click the chain to go back up.
+ *
+ * WHY NOT JUST THE TREE. An indented tree shows the whole shape and answers
+ * "how big is this". It is poor at the question people actually arrive with
+ * — "who does this person work with" — because the answer is spread down a
+ * column with everything else between. 131 posts six levels deep is a lot to
+ * read past. This view throws away everything that is not the person in
+ * front of you, which is the point.
+ *
+ * Both live behind one button, because they are two readings of the same
+ * thing and nobody should have to find them in different places.
+ *
+ * EVERY CARD SAYS WHAT IT IS, and the four states are not interchangeable:
+ *   departed   the payroll master says they have left, and that beats
+ *              everything — they are not in the post whatever we record
+ *   vacant     nobody at all, with how long it has stood open
+ *   proposed   read off the deck, nobody has agreed it (97 of 98)
+ *   confirmed  a person said yes (1 of 98)
+ */
+
+import React, { useMemo, useState, useEffect } from "react";
+import {
+  ChevronRight, Home, UserRound, UserRoundX, UserRoundMinus, CircleHelp,
+  Users, Clock, CornerLeftUp,
+} from "lucide-react";
+import type { ChartPost } from "./PeopleChart";
+
+interface Props {
+  posts: ChartPost[];
+  onSelect: (unitId: number) => void;
+}
+
+function initials(name: string) {
+  const p = name.replace(/[^A-Za-z ]/g, " ").split(/\s+/).filter(Boolean);
+  return ((p[0]?.[0] ?? "") + (p.length > 1 ? p[p.length - 1][0] : "")).toUpperCase() || "?";
+}
+
+function state(p: ChartPost) {
+  if (!p.person) return "vacant" as const;
+  if (p.person_left) return "left" as const;
+  if (!p.confirmed) return "proposed" as const;
+  return "confirmed" as const;
+}
+
+const RING: Record<string, string> = {
+  vacant: "border border-dashed border-rose-300 bg-rose-50/40",
+  left: "ring-1 ring-rose-300 bg-rose-50/50",
+  proposed: "ring-1 ring-amber-200 bg-white",
+  confirmed: "ring-1 ring-emerald-200 bg-white",
+};
+const DOT: Record<string, string> = {
+  vacant: "bg-rose-100 text-rose-600", left: "bg-rose-100 text-rose-700",
+  proposed: "bg-amber-100 text-amber-800", confirmed: "bg-emerald-100 text-emerald-800",
+};
+
+function Card({ p, kids, onOpen, onSelect, big = false }: {
+  p: ChartPost; kids: number; big?: boolean;
+  onOpen: (id: number) => void; onSelect: (unitId: number) => void;
+}) {
+  const st = state(p);
+  return (
+    <div className={`${big ? "w-[270px] px-4 py-3" : "w-[196px] px-3 py-2"}
+                     rounded-xl text-left ${RING[st]}`}>
+      <div className="flex items-start gap-2">
+        <span className={`grid shrink-0 place-items-center rounded-full font-bold
+                          ${DOT[st]} ${big ? "h-10 w-10 text-[13px]" : "h-7 w-7 text-[11px]"}`}>
+          {p.person ? initials(p.person) : <UserRoundX className="w-3.5 h-3.5" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <button type="button" onClick={() => onSelect(p.org_unit_id)}
+                  className="block w-full text-left">
+            <p className={`font-bold leading-tight ${big ? "text-[14px]" : "text-[12px]"}
+                ${st === "left" ? "text-rose-700 line-through decoration-rose-400"
+                : st === "vacant" ? "text-rose-600" : "text-navy"}`}>
+              {p.person ?? "Vacant"}
+            </p>
+            <p className={`leading-tight text-txt-muted ${big ? "text-[11.5px]" : "text-[10.5px]"}`}>
+              {p.title}
+            </p>
+            {(p.designation || p.unit) && (
+              <p className={`truncate leading-tight text-txt-light
+                             ${big ? "text-[10.5px]" : "text-[9.5px]"}`}>
+                {[p.designation, p.unit].filter(Boolean).join(" · ")}
+              </p>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+        {st === "left" && (
+          <span className="rounded bg-rose-100 px-1 text-[9.5px] font-bold text-rose-700">
+            has left the company
+          </span>
+        )}
+        {st === "proposed" && (
+          <span className="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1
+                           text-[9.5px] font-semibold text-amber-800">
+            <CircleHelp className="w-2.5 h-2.5" />proposed
+          </span>
+        )}
+        {st === "confirmed" && (
+          <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1
+                           text-[9.5px] font-semibold text-emerald-800">
+            <UserRound className="w-2.5 h-2.5" />confirmed
+          </span>
+        )}
+        {st === "vacant" && typeof p.vacant_days === "number" && p.vacant_days > 0 && (
+          <span className="inline-flex items-center gap-0.5 rounded bg-rose-100 px-1
+                           text-[9.5px] font-semibold text-rose-700">
+            <Clock className="w-2.5 h-2.5" />{p.vacant_days}d{p.since_is_assumed ? "~" : ""}
+          </span>
+        )}
+        {p.person_unknown && (
+          <span className="rounded bg-slate-200 px-1 text-[9.5px] font-bold text-txt-muted">
+            not on payroll
+          </span>
+        )}
+        {/* The only control that moves the chart. A card with nobody under it
+            says nothing here, so a chip always means "there is more". */}
+        {kids > 0 && (
+          <button type="button" onClick={() => onOpen(p.post_id)}
+            className="ml-auto inline-flex items-center gap-0.5 rounded bg-indigo-50 px-1.5
+                       py-[1px] text-[10px] font-bold text-indigo-700 hover:bg-indigo-100">
+            <Users className="w-2.5 h-2.5" />{kids}
+            <ChevronRight className="w-2.5 h-2.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function OrgExplorer({ posts, onSelect }: Props) {
+  const { byId, kids, root } = useMemo(() => {
+    const byId = new Map(posts.map((p) => [p.post_id, p]));
+    const kids = new Map<number, ChartPost[]>();
+    posts.forEach((p) => {
+      const par = p.reports_to_post_id;
+      if (par === null || !byId.has(par)) return;
+      const l = kids.get(par) ?? [];
+      l.push(p);
+      kids.set(par, l);
+    });
+    for (const l of kids.values()) {
+      l.sort((a, b) => (a.person ? 0 : 1) - (b.person ? 0 : 1) ||
+                       (a.person ?? a.title).localeCompare(b.person ?? b.title));
+    }
+    const root = posts.find((p) => p.reports_to_post_id === null ||
+                                   !byId.has(p.reports_to_post_id));
+    return { byId, kids, root };
+  }, [posts]);
+
+  const [focus, setFocus] = useState<number | null>(null);
+  useEffect(() => { if (focus === null && root) setFocus(root.post_id); },
+            [root, focus]);
+
+  const here = focus !== null ? byId.get(focus) : undefined;
+  if (!here) {
+    return <p className="px-4 py-16 text-center text-[13px] text-txt-light">Nothing to draw.</p>;
+  }
+
+  // The line above, root first — the chain is the only way back up, so it is
+  // always drawn even when it is long.
+  const chain: ChartPost[] = [];
+  for (let cur = here.reports_to_post_id; cur != null; ) {
+    const p = byId.get(cur);
+    if (!p || chain.some((c) => c.post_id === p.post_id)) break;
+    chain.unshift(p);
+    cur = p.reports_to_post_id;
+  }
+  const reports = kids.get(here.post_id) ?? [];
+  const manager = chain[chain.length - 1];
+
+  return (
+    <div className="px-4 pb-6">
+      {chain.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-1 text-[11px]">
+          <button type="button" onClick={() => root && setFocus(root.post_id)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5
+                             font-semibold text-indigo-600 hover:bg-indigo-50">
+            <Home className="w-3 h-3" />Top
+          </button>
+          {chain.map((c) => (
+            <React.Fragment key={c.post_id}>
+              <ChevronRight className="w-3 h-3 shrink-0 text-txt-light" />
+              <button type="button" onClick={() => setFocus(c.post_id)}
+                      className="rounded px-1.5 py-0.5 text-txt-muted hover:bg-slate-100 hover:text-navy">
+                {c.person ?? c.title}
+              </button>
+            </React.Fragment>
+          ))}
+        </div>
+      )}
+
+      <div className="flex flex-col items-center">
+        {manager && (
+          <>
+            <button type="button" onClick={() => setFocus(manager.post_id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border-light
+                         bg-white px-3 py-1.5 text-[11.5px] hover:border-indigo-300">
+              <CornerLeftUp className="w-3 h-3 text-txt-light" />
+              <span className="font-semibold text-navy">{manager.person ?? "Vacant"}</span>
+              <span className="text-txt-light">{manager.title}</span>
+            </button>
+            <span aria-hidden className="h-4 w-px bg-slate-300" />
+          </>
+        )}
+
+        <Card p={here} kids={reports.length} big
+              onOpen={setFocus} onSelect={onSelect} />
+
+        {reports.length > 0 ? (
+          <>
+            <span aria-hidden className="h-4 w-px bg-slate-300" />
+            <div className="w-full rounded-xl border border-slate-200 bg-slate-50/60 p-2.5">
+              <p className="mb-2 px-0.5 text-[10.5px] font-semibold uppercase
+                            tracking-wide text-txt-light">
+                {reports.length} reporting to {here.person ?? here.title}
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {reports.map((r) => (
+                  <Card key={r.post_id} p={r} kids={(kids.get(r.post_id) ?? []).length}
+                        onOpen={setFocus} onSelect={onSelect} />
+                ))}
+              </div>
+            </div>
+          </>
+        ) : (
+          <p className="mt-4 text-[11.5px] text-txt-light">
+            Nobody reports to this post.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -23,8 +23,10 @@ import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import OrgMap from "@/components/organisation/OrgMap";
 import PeopleChart, { type ChartPost } from "@/components/organisation/PeopleChart";
+import OrgExplorer from "@/components/organisation/OrgExplorer";
 import {
-  Building2, Check, ChevronRight, CircleAlert, Crown, Loader2, Network, Rows3,
+  Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
+  MousePointerClick, Network, Rows3,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
 } from "lucide-react";
 import api from "@/lib/api";
@@ -158,6 +160,9 @@ export default function OrganisationSection() {
   // units rather than on every toggle: 145 rows is nothing and a view
   // switch that stalls on a fetch feels broken.
   const [chart, setChart] = useState<ChartPost[]>([]);
+  // Two readings of the same tree, behind one button. Explore answers "who
+  // does this person work with"; the full tree answers "how big is this".
+  const [chartMode, setChartMode] = useState<"explore" | "tree">("explore");
 
   const load = useCallback(async () => {
     setError(null);
@@ -317,7 +322,30 @@ export default function OrganisationSection() {
               </div>
             )}
             {view === "people" ? (
-              <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />
+              <>
+                <div className="flex items-center gap-2 border-b border-border-light px-4 py-2">
+                  <span className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                    {([["explore", "Explore", MousePointerClick],
+                       ["tree", "Full tree", ListTree]] as const).map(([m, label, Icon]) => (
+                      <button key={m} type="button" onClick={() => setChartMode(m)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1
+                                    text-[11.5px] font-semibold transition
+                                    ${chartMode === m ? "bg-white text-navy shadow-sm"
+                                                      : "text-txt-muted hover:text-navy"}`}>
+                        <Icon className="w-3.5 h-3.5" />{label}
+                      </button>
+                    ))}
+                  </span>
+                  <span className="text-[11px] text-txt-light">
+                    {chartMode === "explore"
+                      ? "Click the count on a card to move the chart onto that person."
+                      : "Open a branch to see who reports into it."}
+                  </span>
+                </div>
+                {chartMode === "explore"
+                  ? <OrgExplorer posts={chart} onSelect={setSelected} />
+                  : <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />}
+              </>
             ) : view === "map" ? (
               <OrgMap units={units} selected={selected} onSelect={setSelected} />
             ) : (
