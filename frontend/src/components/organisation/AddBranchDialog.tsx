@@ -15,6 +15,7 @@
 
 import React, { useEffect, useState } from "react";
 import { Loader2, X, Search, TriangleAlert, UserRound } from "lucide-react";
+import TitlePicker from "./TitlePicker";
 import api from "@/lib/api";
 
 interface PersonHit {
@@ -61,6 +62,7 @@ export default function AddBranchDialog(
 ) {
   const [placement, setPlacement] = useState<"ABOVE" | "BELOW">(initial ?? "BELOW");
   const [title, setTitle] = useState("");
+  const [titleId, setTitleId] = useState<number | null>(null);
   const [postType, setPostType] = useState("MEMBER");
   const [remarks, setRemarks] = useState("");
   const [q, setQ] = useState("");
@@ -139,11 +141,8 @@ export default function AddBranchDialog(
           <label className="block">
             <span className="mb-1 block text-[11px] font-semibold uppercase
                              tracking-wide text-txt-light">Title of the post</span>
-            <input value={title} onChange={(e) => setTitle(e.target.value)}
-              id="branch-title" autoFocus
-              placeholder="Shift Incharge, Safety Officer, Head of…"
-              className="w-full rounded-lg border border-border-light px-3 py-2
-                         text-[13px] outline-none focus:border-indigo-400" />
+            <TitlePicker id="branch-title" value={title} titleId={titleId}
+                onPick={(t) => { setTitle(t.title); setTitleId(t.title_id); }} />
           </label>
 
           <label className="block">
@@ -289,7 +288,8 @@ export default function AddBranchDialog(
           <button type="button" disabled={busy || !title.trim()}
             onClick={() => onSave({
               anchor_post_id: anchor.post_id, placement,
-              title: title.trim(), post_type: postType, remarks: remarks.trim(),
+              title: title.trim(),
+        ...(titleId ? { title_id: titleId } : {}), post_type: postType, remarks: remarks.trim(),
               ...(pick?.emp_id ? { emp_id: pick.emp_id } : {}),
               ...(moveFrom.length ? { move_from_post_ids: moveFrom } : {}),
             })}

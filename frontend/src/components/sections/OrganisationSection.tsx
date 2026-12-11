@@ -28,9 +28,10 @@ import PresentationChart from "@/components/organisation/PresentationChart";
 import AddBranchDialog, { type BranchAnchor } from "@/components/organisation/AddBranchDialog";
 import EditPostDialog from "@/components/organisation/EditPostDialog";
 import EditUnitDialog from "@/components/organisation/EditUnitDialog";
+import TitleManager from "@/components/organisation/TitleManager";
 import {
   Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
-  MousePointerClick, Network, Presentation, Rows3,
+  MousePointerClick, Network, Presentation, Rows3, Tag,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
 } from "lucide-react";
 import api from "@/lib/api";
@@ -139,7 +140,7 @@ function errorOf(e: unknown, fallback: string): string {
   return (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? fallback;
 }
 
-type Tab = "structure" | "attention" | "accountability";
+type Tab = "structure" | "attention" | "accountability" | "titles";
 
 /* ════════════════════════════════════════════════════════════════════════ */
 export default function OrganisationSection() {
@@ -290,6 +291,7 @@ export default function OrganisationSection() {
           { id: "structure", label: "Structure", icon: Network, tone: "indigo" },
           { id: "attention", label: "Needs an answer", icon: CircleAlert, tone: "amber" },
           { id: "accountability", label: "What each holds", icon: Package, tone: "teal" },
+          { id: "titles", label: "Titles", icon: Tag, tone: "violet" },
         ]}
       />
 
@@ -417,6 +419,16 @@ export default function OrganisationSection() {
           onChanged={(msg) => { setNotice(msg); void refresh(); }}
           onError={setError}
         />
+      ) : tab === "titles" ? (
+        <Card>
+          <CardHeader
+            title="Titles" tone="violet" icon={Tag}
+            subtitle="The list every post picks from"
+          />
+          <div className="px-5 pb-5 pt-1">
+            <TitleManager mayManage={mayManage} />
+          </div>
+        </Card>
       ) : (
         <AccountabilityMatrix units={units} onOpen={(id) => { setSelected(id); setTab("structure"); }} />
       )}

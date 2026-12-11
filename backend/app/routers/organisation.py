@@ -686,6 +686,177 @@ def drop_label(label_id: int, request: Request,
     return {"ok": True}
 
 
+# ── The title list ────────────────────────────────────────────────────────
+# Titles were free text: 132 distinct ones across 134 posts, which is not a
+# vocabulary. These endpoints are what makes the list a list — searchable
+# when you fill a post, and maintainable in one place rather than 134.
+
+def _title_for(pg: Session, body: dict, actor: str) -> int | None:
+    """The title id a post should carry, from whatever the caller sent.
+
+    Takes title_id if given, otherwise finds or creates the entry for the
+    text. Creating on the way through is deliberate: a new job should not
+    need two trips, and a title typed twice in two posts has to land on one
+    entry or the list is back to being free text with extra steps.
+    """
+    if body.get("title_id"):
+        tid = int(body["title_id"])
+        if not pg.execute(text("""SELECT 1 FROM org_post_title
+                                   WHERE title_id = :t"""), {"t": tid}).first():
+            raise HTTPException(400, "That title is not in the list.")
+        return tid
+
+    text_in = (body.get("title") or "").strip()
+    if not text_in:
+        return None
+    found = pg.execute(text("""SELECT title_id FROM org_post_title
+                                WHERE lower(btrim(title)) = lower(btrim(:t))"""),
+                       {"t": text_in}).scalar()
+    if found:
+        return int(found)
+    return int(pg.execute(text("""
+        INSERT INTO org_post_title (title, remarks, created_by)
+        VALUES (btrim(:t), 'Added while filling a post.', :by)
+        RETURNING title_id"""), {"t": text_in, "by": actor}).scalar())
+
+
+@router.get("/titles")
+def list_titles(request: Request, q: str | None = Query(None),
+                include_retired: bool = Query(False),
+                db: Session = Depends(get_db),
+                pg: Session = Depends(get_minehub_db)) -> dict:
+    """The title list, with how many posts use each one.
+
+    The count is the whole reason this screen is worth having: it is what
+    tells you a title is a typo nobody else uses, or a real job on nine
+    posts that must not be renamed carelessly.
+    """
+    _require(db, request, VIEW)
+    rows = [dict(r) for r in pg.execute(text("""
+        SELECT t.title_id, t.title, t.status, t.remarks, t.created_by,
+               t.created_at::date AS created_on,
+               count(p.post_id) FILTER (WHERE p.status = 'ACTIVE') AS posts,
+               count(p.post_id) FILTER (WHERE p.status <> 'ACTIVE') AS retired_posts,
+               count(h.holding_id) FILTER (WHERE h.valid_to IS NULL) AS people
+          FROM org_post_title t
+          LEFT JOIN org_post p ON p.title_id = t.title_id
+          LEFT JOIN org_post_holding h ON h.post_id = p.post_id
+                AND p.status = 'ACTIVE'
+         WHERE (:all OR t.status = 'ACTIVE')
+           AND (:q = '' OR t.title ILIKE '%' || :q || '%')
+         GROUP BY t.title_id
+         ORDER BY count(p.post_id) FILTER (WHERE p.status = 'ACTIVE') DESC, t.title
+    """), {"all": include_retired, "q": (q or "").strip()}).mappings()]
+    return {
+        "titles": rows,
+        "summary": {
+            "titles": len(rows),
+            "unused": sum(1 for r in rows if r["posts"] == 0),
+            "retired": sum(1 for r in rows if r["status"] == "RETIRED"),
+        },
+    }
+
+
+@router.post("/titles")
+def create_title(request: Request, body: dict = Body(...),
+                 db: Session = Depends(get_db),
+                 pg: Session = Depends(get_minehub_db)) -> dict:
+    _require(db, request, MANAGE)
+    title = (body.get("title") or "").strip()
+    if not title:
+        raise HTTPException(400, "A title needs some text.")
+    clash = pg.execute(text("""SELECT title FROM org_post_title
+                                WHERE lower(btrim(title)) = lower(btrim(:t))"""),
+                       {"t": title}).scalar()
+    if clash:
+        raise HTTPException(409, f"The list already has {clash}.")
+    tid = pg.execute(text("""
+        INSERT INTO org_post_title (title, remarks, created_by)
+        VALUES (btrim(:t), NULLIF(btrim(:r), ''), :by)
+        RETURNING title_id"""),
+        {"t": title, "r": body.get("remarks") or "",
+         "by": _actor(request)}).scalar()
+    pg.commit()
+    return {"title_id": tid, "title": title}
+
+
+@router.patch("/titles/{title_id}")
+def update_title(title_id: int, request: Request, body: dict = Body(...),
+                 db: Session = Depends(get_db),
+                 pg: Session = Depends(get_minehub_db)) -> dict:
+    """Rename or retire. A rename reaches every post holding it, by trigger.
+
+    Retiring is not deleting: it takes the title out of the picker and leaves
+    the posts carrying it alone. A job we no longer recruit for is still
+    somebody's job, and blanking their card to tidy a list is not a trade
+    worth making.
+    """
+    _require(db, request, MANAGE)
+    row = pg.execute(text("""SELECT title, status FROM org_post_title
+                              WHERE title_id = :t"""),
+                     {"t": title_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such title.")
+
+    title = (body.get("title") or "").strip()
+    if title and title.lower() != (row["title"] or "").lower():
+        clash = pg.execute(text("""SELECT title FROM org_post_title
+                                    WHERE lower(btrim(title)) = lower(btrim(:t))
+                                      AND title_id <> :id"""),
+                           {"t": title, "id": title_id}).scalar()
+        if clash:
+            raise HTTPException(409, f"The list already has {clash}.")
+
+    status = (body.get("status") or "").strip().upper()
+    if status and status not in ("ACTIVE", "RETIRED"):
+        raise HTTPException(400, "status is ACTIVE or RETIRED.")
+
+    pg.execute(text("""
+        UPDATE org_post_title
+           SET title   = COALESCE(NULLIF(btrim(:t), ''), title),
+               status  = COALESCE(NULLIF(:s, ''), status),
+               remarks = CASE WHEN :set_r THEN NULLIF(btrim(:r), '') ELSE remarks END,
+               updated_at = now()
+         WHERE title_id = :id"""),
+        {"id": title_id, "t": title, "s": status,
+         "set_r": "remarks" in body, "r": body.get("remarks") or ""})
+    moved = pg.execute(text("""SELECT count(*) FROM org_post
+                                WHERE title_id = :t AND status = 'ACTIVE'"""),
+                       {"t": title_id}).scalar()
+    pg.commit()
+    return {"ok": True, "posts_moved": int(moved or 0) if title else 0}
+
+
+@router.delete("/titles/{title_id}")
+def delete_title(title_id: int, request: Request,
+                 db: Session = Depends(get_db),
+                 pg: Session = Depends(get_minehub_db)) -> dict:
+    """Delete a title nothing uses. Anything in use is retired instead.
+
+    Refusing rather than cascading: deleting a title that posts point at
+    would either blank their names or break the reference, and neither is
+    something a tidy-up should be able to do by accident.
+    """
+    _require(db, request, MANAGE)
+    row = pg.execute(text("""
+        SELECT t.title,
+               count(p.post_id) FILTER (WHERE p.status = 'ACTIVE') AS live,
+               count(p.post_id) AS any_post
+          FROM org_post_title t
+          LEFT JOIN org_post p ON p.title_id = t.title_id
+         WHERE t.title_id = :t GROUP BY t.title"""),
+        {"t": title_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such title.")
+    if row["any_post"]:
+        raise HTTPException(409,
+            f"{row['live']} posts use {row['title']}. Retire it instead — "
+            "that takes it out of the picker and leaves those posts alone.")
+    pg.execute(text("DELETE FROM org_post_title WHERE title_id = :t"), {"t": title_id})
+    pg.commit()
+    return {"ok": True, "title": row["title"]}
+
+
 @router.post("/posts")
 def create_post(request: Request, body: dict = Body(...),
                 db: Session = Depends(get_db),
@@ -714,11 +885,12 @@ def create_post(request: Request, body: dict = Body(...),
                                      "Change who holds it rather than adding a second.")
 
     post_id = pg.execute(text("""
-        INSERT INTO org_post (org_unit_id, title, post_type, reports_to_post_id,
-                              remarks, created_by)
-        VALUES (:u, :t, :ty, :r, NULLIF(:rm, ''), :by)
+        INSERT INTO org_post (org_unit_id, title, title_id, post_type,
+                              reports_to_post_id, remarks, created_by)
+        VALUES (:u, :t, :tid, :ty, :r, NULLIF(:rm, ''), :by)
         RETURNING post_id
-    """), {"u": unit_id, "t": title, "ty": post_type,
+    """), {"u": unit_id, "t": title, "tid": _title_for(pg, body, _actor(request)),
+           "ty": post_type,
            "r": body.get("reports_to_post_id"),
            "rm": (body.get("remarks") or "").strip(), "by": _actor(request)}).scalar()
     pg.commit()
@@ -820,11 +992,12 @@ def add_branch(request: Request, body: dict = Body(...),
     parent = anchor["post_id"] if placement == "BELOW" else anchor["reports_to_post_id"]
 
     post_id = pg.execute(text("""
-        INSERT INTO org_post (org_unit_id, title, post_type, reports_to_post_id,
-                              remarks, created_by)
-        VALUES (:u, :t, :ty, :r, NULLIF(:rm, ''), :by)
+        INSERT INTO org_post (org_unit_id, title, title_id, post_type,
+                              reports_to_post_id, remarks, created_by)
+        VALUES (:u, :t, :tid, :ty, :r, NULLIF(:rm, ''), :by)
         RETURNING post_id
-    """), {"u": unit_id, "t": title, "ty": post_type, "r": parent,
+    """), {"u": unit_id, "t": title, "tid": _title_for(pg, body, _actor(request)),
+           "ty": post_type, "r": parent,
            "rm": (body.get("remarks") or "").strip(), "by": _actor(request)}).scalar()
 
     if placement == "ABOVE":
@@ -910,6 +1083,7 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
     pg.execute(text("""
         UPDATE org_post
            SET title = COALESCE(NULLIF(:t, ''), title),
+               title_id = COALESCE(:tid, title_id),
                post_type = COALESCE(NULLIF(:pt, ''), post_type),
                reports_to_post_id = CASE WHEN :set_rep THEN :r ELSE reports_to_post_id END,
                functional_reports_to_post_id = CASE WHEN :set_fn THEN :fn
@@ -918,6 +1092,7 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
                status = COALESCE(NULLIF(:st, ''), status)
          WHERE post_id = :id
     """), {"id": post_id, "t": (body.get("title") or "").strip(),
+           "tid": _title_for(pg, body, _actor(request)),
            "pt": post_type,
            "set_rep": "reports_to_post_id" in body, "r": body.get("reports_to_post_id"),
            "set_fn": "functional_reports_to_post_id" in body,

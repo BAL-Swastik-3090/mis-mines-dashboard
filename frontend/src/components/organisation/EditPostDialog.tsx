@@ -17,6 +17,7 @@
 import React, { useMemo, useState } from "react";
 import { Loader2, Trash2, X, TriangleAlert } from "lucide-react";
 import type { ChartPost } from "./PeopleChart";
+import TitlePicker from "./TitlePicker";
 
 interface Props {
   post: ChartPost;
@@ -41,6 +42,7 @@ export default function EditPostDialog(
   { post, posts, busy, error, onCancel, onSave, onRemove }: Props,
 ) {
   const [title, setTitle] = useState(post.title);
+  const [titleId, setTitleId] = useState<number | null>(null);
   const [postType, setPostType] = useState(post.post_type);
   const [fnId, setFnId] = useState<string>(
     post.functional_reports_to_post_id ? String(post.functional_reports_to_post_id) : "");
@@ -143,10 +145,9 @@ export default function EditPostDialog(
               <label className="block">
                 <span className="mb-1 block text-[11px] font-semibold uppercase
                                  tracking-wide text-txt-light">Title of the post</span>
-                <input value={title} onChange={(e) => setTitle(e.target.value)}
-                  id="edit-post-title"
-                  className="w-full rounded-lg border border-border-light px-3 py-2
-                             text-[13px] outline-none focus:border-indigo-400" />
+                <TitlePicker id="edit-post-title" autoFocus
+                  value={title} titleId={titleId}
+                  onPick={(t) => { setTitle(t.title); setTitleId(t.title_id); }} />
               </label>
 
               <label className="block">
@@ -239,6 +240,7 @@ export default function EditPostDialog(
               <button type="button" disabled={busy || !title.trim()}
                 onClick={() => onSave({
                   title: title.trim(),
+                  ...(titleId ? { title_id: titleId } : {}),
                   post_type: postType,
                   functional_reports_to_post_id: fnId ? Number(fnId) : null,
                   ...(post.reports_to_post_id !== null && repId
