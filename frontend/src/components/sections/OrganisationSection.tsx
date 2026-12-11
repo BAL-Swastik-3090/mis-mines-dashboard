@@ -24,9 +24,11 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import OrgMap from "@/components/organisation/OrgMap";
 import PeopleChart, { type ChartPost } from "@/components/organisation/PeopleChart";
 import OrgExplorer from "@/components/organisation/OrgExplorer";
+import PresentationChart from "@/components/organisation/PresentationChart";
+import AddBranchDialog, { type BranchAnchor } from "@/components/organisation/AddBranchDialog";
 import {
   Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
-  MousePointerClick, Network, Rows3,
+  MousePointerClick, Network, Presentation, Rows3,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
 } from "lucide-react";
 import api from "@/lib/api";
@@ -164,6 +166,10 @@ export default function OrganisationSection() {
   // does this person work with"; the full tree answers "how big is this".
   const [chartMode, setChartMode] = useState<"explore" | "tree">("explore");
   const [opensOn, setOpensOn] = useState<number | null>(null);
+  const [presenting, setPresenting] = useState(false);
+  const [branchAnchor, setBranchAnchor] = useState<BranchAnchor | null>(null);
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -343,9 +349,16 @@ export default function OrganisationSection() {
                       ? "Opens on the mine. Grey is somebody not stationed here."
                       : "Open a branch to see who reports into it."}
                   </span>
+                  <button type="button" onClick={() => setPresenting(true)}
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg border
+                               border-border-light px-2.5 py-1 text-[11.5px] font-semibold
+                               text-txt-muted hover:border-indigo-300 hover:text-navy">
+                    <Presentation className="w-3.5 h-3.5" />Presentation
+                  </button>
                 </div>
                 {chartMode === "explore"
-                  ? <OrgExplorer posts={chart} onSelect={setSelected} opensOn={opensOn} />
+                  ? <OrgExplorer posts={chart} onSelect={setSelected} opensOn={opensOn}
+                                 onAddBranch={(a) => { setBranchError(null); setBranchAnchor(a); }} />
                   : <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />}
               </>
             ) : view === "map" ? (
@@ -380,6 +393,27 @@ export default function OrganisationSection() {
         />
       ) : (
         <AccountabilityMatrix units={units} onOpen={(id) => { setSelected(id); setTab("structure"); }} />
+      )}
+
+      {presenting && (
+        <PresentationChart posts={chart} rootId={opensOn}
+                           onClose={() => setPresenting(false)} />
+      )}
+
+      {branchAnchor && (
+        <AddBranchDialog anchor={branchAnchor} busy={branchBusy} error={branchError}
+          onCancel={() => { setBranchAnchor(null); setBranchError(null); }}
+          onSave={async (body) => {
+            setBranchBusy(true); setBranchError(null);
+            try {
+              await api.post("/organisation/posts/branch", body);
+              setBranchAnchor(null);
+              setNotice(`Added ${body.title}.`);
+              await load();
+            } catch (e) {
+              setBranchError(errorOf(e, "Could not add the post."));
+            } finally { setBranchBusy(false); }
+          }} />
       )}
     </div>
   );

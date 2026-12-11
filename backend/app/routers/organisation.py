@@ -297,6 +297,9 @@ def chart(request: Request,
 
     rows = [dict(r) for r in pg.execute(text("""
         SELECT p.post_id, p.title, p.post_type, p.reports_to_post_id,
+               p.functional_reports_to_post_id,
+               fp.title AS functional_title,
+               COALESCE(fv.empname, fpa.legal_name) AS functional_person,
                u.org_unit_id, u.name AS unit, u.code AS unit_code, u.scope AS unit_scope,
                -- Where somebody is stationed is a fact of the payroll master,
                -- not of this unit. A person at Balasore inside a mine
@@ -329,6 +332,14 @@ def chart(request: Request,
           LEFT JOIN org_post_vacancy vac
                  ON vac.post_id = p.post_id
                 AND vac.status NOT IN ('FILLED', 'DROPPED')
+          -- The dotted line's far end, resolved for the label. Not recursed
+          -- into: following both lines does not give you a tree.
+          LEFT JOIN org_post fp ON fp.post_id = p.functional_reports_to_post_id
+          LEFT JOIN org_post_holding fh
+                 ON fh.post_id = fp.post_id AND fh.valid_to IS NULL
+                AND fh.basis = 'SUBSTANTIVE'
+          LEFT JOIN party fpa ON fpa.party_id = fh.party_id
+          LEFT JOIN balcorpdb.v_employee_master fv ON fv.empid::text = fh.emp_id
          WHERE p.status = 'ACTIVE'
          ORDER BY u.name, p.title
     """)).mappings()]
@@ -355,6 +366,8 @@ def chart(request: Request,
             "departed": sum(1 for r in rows if r["person_left"]),
             "away_from_mine": sum(1 for r in rows if r["away_from_mine"]),
             "outside_the_mine": sum(1 for r in rows if r["unit_scope"] != "MINE"),
+            "functional_lines": sum(
+                1 for r in rows if r["functional_reports_to_post_id"]),
         },
     }
 
@@ -649,6 +662,75 @@ def create_post(request: Request, body: dict = Body(...),
     return {"post_id": post_id}
 
 
+@router.post("/posts/branch")
+def add_branch(request: Request, body: dict = Body(...),
+               db: Session = Depends(get_db),
+               pg: Session = Depends(get_minehub_db)) -> dict:
+    """Add a post relative to one already on the chart.
+
+    BELOW hangs the new post off the anchor. ABOVE puts it between the anchor
+    and whoever the anchor reports to, and moves the anchor under it — which
+    is the only way to add a layer of management without hand-editing two
+    rows and getting the order wrong in between.
+
+    ABOVE deliberately moves ONLY the anchor, not its siblings. Promoting
+    somebody over a whole peer group is a different act with different
+    consequences, and quietly doing it because it was convenient here is how
+    an org chart stops matching the organisation.
+    """
+    _require(db, request, MANAGE)
+
+    anchor_id = body.get("anchor_post_id")
+    placement = (body.get("placement") or "BELOW").upper()
+    title = (body.get("title") or "").strip()
+    post_type = (body.get("post_type") or "MEMBER").upper()
+
+    if placement not in ("ABOVE", "BELOW"):
+        raise HTTPException(400, "placement must be ABOVE or BELOW.")
+    if not title:
+        raise HTTPException(400, "A post needs a title.")
+    if post_type not in POST_TYPES:
+        raise HTTPException(400, f"post_type must be one of {', '.join(POST_TYPES)}.")
+
+    anchor = pg.execute(text("""SELECT post_id, org_unit_id, reports_to_post_id, title
+                                  FROM org_post WHERE post_id = :id AND status = 'ACTIVE'"""),
+                        {"id": anchor_id}).mappings().first()
+    if not anchor:
+        raise HTTPException(404, "That post is not on the chart.")
+
+    # Default to the anchor's own unit: a post added from a department's chart
+    # almost always belongs to that department, and asking every time is noise.
+    unit_id = body.get("org_unit_id") or anchor["org_unit_id"]
+
+    if post_type in ("DEPARTMENT_HEAD", "MATERIAL_CUSTODIAN"):
+        clash = pg.execute(text("""SELECT title FROM org_post
+                                    WHERE org_unit_id = :u AND post_type = :t
+                                      AND status = 'ACTIVE'"""),
+                           {"u": unit_id, "t": post_type}).scalar()
+        if clash:
+            raise HTTPException(409, f"This unit already has one: {clash}. "
+                                     "Change who holds it rather than adding a second.")
+
+    parent = anchor["post_id"] if placement == "BELOW" else anchor["reports_to_post_id"]
+
+    post_id = pg.execute(text("""
+        INSERT INTO org_post (org_unit_id, title, post_type, reports_to_post_id,
+                              remarks, created_by)
+        VALUES (:u, :t, :ty, :r, NULLIF(:rm, ''), :by)
+        RETURNING post_id
+    """), {"u": unit_id, "t": title, "ty": post_type, "r": parent,
+           "rm": (body.get("remarks") or "").strip(), "by": _actor(request)}).scalar()
+
+    if placement == "ABOVE":
+        pg.execute(text("""UPDATE org_post SET reports_to_post_id = :new, updated_at = now()
+                            WHERE post_id = :anchor"""),
+                   {"new": post_id, "anchor": anchor["post_id"]})
+
+    pg.commit()
+    return {"post_id": post_id, "placement": placement,
+            "reports_to_post_id": parent}
+
+
 @router.patch("/posts/{post_id}")
 def update_post(post_id: int, request: Request, body: dict = Body(...),
                 db: Session = Depends(get_db),
@@ -657,16 +739,38 @@ def update_post(post_id: int, request: Request, body: dict = Body(...),
 
     if body.get("reports_to_post_id") == post_id:
         raise HTTPException(400, "A post cannot report to itself.")
+    if body.get("functional_reports_to_post_id") == post_id:
+        raise HTTPException(400, "A post cannot answer to itself.")
+
+    # Walking up the solid line from the proposed parent: if we meet this post
+    # on the way, the move would cut a branch loose from the root and the
+    # chart would simply stop drawing it, with nothing to say why.
+    if body.get("reports_to_post_id"):
+        loops = pg.execute(text("""
+            WITH RECURSIVE up AS (
+                SELECT post_id, reports_to_post_id FROM org_post WHERE post_id = :new
+                UNION ALL
+                SELECT p.post_id, p.reports_to_post_id FROM org_post p
+                  JOIN up ON p.post_id = up.reports_to_post_id)
+            SELECT 1 FROM up WHERE post_id = :me LIMIT 1
+        """), {"new": body["reports_to_post_id"], "me": post_id}).scalar()
+        if loops:
+            raise HTTPException(400, "That would make the post report to somebody "
+                                     "who already reports to it.")
 
     pg.execute(text("""
         UPDATE org_post
            SET title = COALESCE(NULLIF(:t, ''), title),
                reports_to_post_id = CASE WHEN :set_rep THEN :r ELSE reports_to_post_id END,
+               functional_reports_to_post_id = CASE WHEN :set_fn THEN :fn
+                                                    ELSE functional_reports_to_post_id END,
                remarks = CASE WHEN :set_rm THEN NULLIF(:rm, '') ELSE remarks END,
                status = COALESCE(NULLIF(:st, ''), status)
          WHERE post_id = :id
     """), {"id": post_id, "t": (body.get("title") or "").strip(),
            "set_rep": "reports_to_post_id" in body, "r": body.get("reports_to_post_id"),
+           "set_fn": "functional_reports_to_post_id" in body,
+           "fn": body.get("functional_reports_to_post_id"),
            "set_rm": "remarks" in body, "rm": (body.get("remarks") or "").strip(),
            "st": (body.get("status") or "").strip().upper()})
     pg.commit()

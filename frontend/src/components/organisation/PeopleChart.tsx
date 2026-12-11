@@ -33,6 +33,12 @@ import {
 export interface ChartPost {
   post_id: number; title: string; post_type: string;
   reports_to_post_id: number | null;
+  // The dotted line. Who sets how the work is done, when that is somebody
+  // other than the departmental manager. Never recursed into when building
+  // the tree -- following both lines does not give you a tree.
+  functional_reports_to_post_id: number | null;
+  functional_person: string | null;
+  functional_title: string | null;
   org_unit_id: number; unit: string; unit_code: string;
   // Which arm of the company the UNIT belongs to, and -- separately -- whether
   // the PERSON is stationed somewhere other than the mine. A corporate unit
@@ -156,6 +162,12 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                   has left
                 </span>
               )}
+              {p.functional_person && (
+                <span className="rounded border border-dashed border-slate-400 px-1
+                                 text-[9.5px] font-semibold text-txt-muted">
+                  also answers to {p.functional_person}
+                </span>
+              )}
               {p.away_from_mine && !left && (
                 <span className="rounded bg-slate-200 px-1 text-[9.5px] font-semibold text-txt-muted">
                   {p.location ?? "not at the mine"}
@@ -221,6 +233,9 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
         {/* ~ marks a vacancy date that is a stand-in. Every one is, today. */}
         <span className="inline-flex items-center gap-1">
           <span className="h-2 w-2 rounded-sm bg-slate-300" /> not stationed at the mine
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="w-3 border-t border-dashed border-slate-400" /> functional line
         </span>
         <span className="text-txt-light">~ means the date is a stand-in</span>
         <span className="ml-auto inline-flex gap-1.5">

@@ -26,13 +26,17 @@
 import React, { useMemo, useState, useEffect } from "react";
 import {
   ChevronRight, Home, UserRound, UserRoundX, UserRoundMinus, CircleHelp,
-  Users, Clock, CornerLeftUp, Mountain,
+  Users, Clock, CornerLeftUp, Mountain, Plus,
 } from "lucide-react";
 import type { ChartPost } from "./PeopleChart";
 
 interface Props {
   posts: ChartPost[];
   onSelect: (unitId: number) => void;
+  // Adding is offered from the card because where a post hangs is what makes
+  // it meaningful, and you only know that while looking at the chart.
+  onAddBranch?: (anchor: { post_id: number; label: string;
+                           parent_label: string | null; unit: string }) => void;
   // Which post to open on. The mine, not the Board -- this is the mine's
   // dashboard, and the company above it should be reachable, not in the way.
   opensOn?: number | null;
@@ -70,8 +74,8 @@ const SCOPE_LABEL: Record<string, string> = {
   CORPORATE: "Corporate", PLANT: "Plant", SHARED: "Shared function", MINE: "",
 };
 
-function Card({ p, kids, onOpen, onSelect, big = false }: {
-  p: ChartPost; kids: number; big?: boolean;
+function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
+  p: ChartPost; kids: number; big?: boolean; fnShown?: boolean;
   onOpen: (id: number) => void; onSelect: (unitId: number) => void;
 }) {
   const st = state(p);
@@ -109,6 +113,14 @@ function Card({ p, kids, onOpen, onSelect, big = false }: {
         {st === "left" && (
           <span className="rounded bg-rose-100 px-1 text-[9.5px] font-bold text-rose-700">
             has left the company
+          </span>
+        )}
+        {/* Only drawn when the far end is on screen: a dotted line to
+            nowhere sends the reader looking for an end that is not there. */}
+        {fnShown && p.functional_person && (
+          <span className="rounded border border-dashed border-slate-400 px-1
+                           text-[9.5px] font-semibold text-txt-muted">
+            also answers to {p.functional_person}
           </span>
         )}
         {st === "away" && (
@@ -160,7 +172,7 @@ function Card({ p, kids, onOpen, onSelect, big = false }: {
   );
 }
 
-export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
+export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch }: Props) {
   const { byId, kids, root } = useMemo(() => {
     const byId = new Map(posts.map((p) => [p.post_id, p]));
     const kids = new Map<number, ChartPost[]>();
@@ -203,6 +215,18 @@ export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
   }
   const reports = kids.get(here.post_id) ?? [];
   const manager = chain[chain.length - 1];
+  // The focus, its manager and its reports are what this screen holds. A
+  // dotted line is drawn only to one of these.
+  const onScreen = new Set<number>([
+    here.post_id, ...reports.map((r) => r.post_id),
+    ...(manager ? [manager.post_id] : []),
+  ]);
+  const fnVisible = (p: ChartPost) =>
+    p.functional_reports_to_post_id != null && onScreen.has(p.functional_reports_to_post_id);
+
+  // People whose dotted line lands on this post: they are not reports, and
+  // putting them in the same tray would say they are.
+  const fnReports = posts.filter((p) => p.functional_reports_to_post_id === here.post_id);
 
   return (
     <div className="px-4 pb-6">
@@ -246,8 +270,23 @@ export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
           </>
         )}
 
-        <Card p={here} kids={reports.length} big
+        <Card p={here} kids={reports.length} big fnShown={fnVisible(here)}
               onOpen={setFocus} onSelect={onSelect} />
+
+        {onAddBranch && (
+          <button type="button"
+            onClick={() => onAddBranch({
+              post_id: here.post_id,
+              label: here.person ?? here.title,
+              parent_label: manager ? (manager.person ?? manager.title) : null,
+              unit: here.unit,
+            })}
+            className="mt-2 inline-flex items-center gap-1 rounded-lg border border-dashed
+                       border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-txt-muted
+                       hover:border-indigo-400 hover:text-indigo-700">
+            <Plus className="w-3 h-3" />Add a post here
+          </button>
+        )}
 
         {reports.length > 0 ? (
           <>
@@ -260,6 +299,7 @@ export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
               <div className="flex flex-wrap justify-center gap-2">
                 {reports.map((r) => (
                   <Card key={r.post_id} p={r} kids={(kids.get(r.post_id) ?? []).length}
+                        fnShown={fnVisible(r)}
                         onOpen={setFocus} onSelect={onSelect} />
                 ))}
               </div>
@@ -269,6 +309,27 @@ export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
           <p className="mt-4 text-[11.5px] text-txt-light">
             Nobody reports to this post.
           </p>
+        )}
+
+        {/* Kept apart from the reports above, and dashed, because these people
+            answer here for how the work is done and to somebody else for
+            their day. Folding them in would state a line that does not exist. */}
+        {fnReports.length > 0 && (
+          <div className="mt-4 w-full rounded-xl border border-dashed border-slate-300
+                          bg-white p-2.5">
+            <p className="mb-2 px-0.5 text-[10.5px] font-semibold uppercase
+                          tracking-wide text-txt-light">
+              {fnReports.length} answering functionally — their departmental line
+              is elsewhere
+            </p>
+            <div className="flex flex-wrap justify-center gap-2">
+              {fnReports.map((r) => (
+                <Card key={`fn${r.post_id}`} p={r}
+                      kids={(kids.get(r.post_id) ?? []).length}
+                      onOpen={setFocus} onSelect={onSelect} />
+              ))}
+            </div>
+          </div>
         )}
       </div>
     </div>
