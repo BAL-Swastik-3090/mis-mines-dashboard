@@ -296,7 +296,7 @@ def chart(request: Request,
     _require(db, request, VIEW)
 
     rows = [dict(r) for r in pg.execute(text("""
-        SELECT p.post_id, p.title, p.post_type, p.reports_to_post_id,
+        SELECT p.post_id, p.title, p.post_type, p.reports_to_post_id, p.is_body,
                p.functional_reports_to_post_id,
                fp.title AS functional_title,
                COALESCE(fv.empname, fpa.legal_name) AS functional_person,
@@ -344,7 +344,10 @@ def chart(request: Request,
          ORDER BY u.name, p.title
     """)).mappings()]
 
-    held = sum(1 for r in rows if r["person"])
+    # A body is never vacant: empty is its normal state, so counting it as a
+    # gap would quietly inflate every number this page is read for.
+    seats = [r for r in rows if not r["is_body"]]
+    held = sum(1 for r in seats if r["person"])
 
     # The post the chart should open on. Not the root: the root is the Board,
     # and this is the mine's dashboard — somebody opening it wants the mine,
@@ -361,7 +364,8 @@ def chart(request: Request,
         "summary": {
             "posts": len(rows),
             "filled": held,
-            "vacant": len(rows) - held,
+            "vacant": len(seats) - held,
+            "bodies": len(rows) - len(seats),
             "confirmed": sum(1 for r in rows if r["confirmed"]),
             "departed": sum(1 for r in rows if r["person_left"]),
             "away_from_mine": sum(1 for r in rows if r["away_from_mine"]),

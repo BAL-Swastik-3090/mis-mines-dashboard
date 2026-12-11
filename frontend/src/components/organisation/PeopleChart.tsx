@@ -27,7 +27,7 @@
 import React, { useMemo, useState, useCallback } from "react";
 import {
   ChevronRight, ChevronDown, UserRound, UserRoundX, UserRoundMinus,
-  CircleHelp, Clock, Users,
+  CircleHelp, Clock, Users, Landmark,
 } from "lucide-react";
 
 export interface ChartPost {
@@ -50,6 +50,9 @@ export interface ChartPost {
   person_left: boolean; person_unknown: boolean;
   designation: string | null; location: string | null;
   confirmed: boolean; source: string | null;
+  // A board or a committee: held collectively, so empty is normal and it is
+  // never drawn as a vacancy.
+  is_body: boolean;
   vacant_days: number | null; since_is_assumed: boolean | null;
 }
 
@@ -142,6 +145,11 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                     {p.person}
                   </span>
                 </>
+              ) : p.is_body ? (
+                <>
+                  <Landmark className="w-3 h-3 shrink-0 text-txt-muted" />
+                  <span className="text-[12.5px] font-semibold text-navy">{p.title}</span>
+                </>
               ) : (
                 <>
                   <UserRoundX className="w-3 h-3 shrink-0 text-rose-500" />
@@ -149,7 +157,7 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                 </>
               )}
 
-              <span className="text-[11.5px] text-txt-muted">{p.title}</span>
+              {!p.is_body && <span className="text-[11.5px] text-txt-muted">{p.title}</span>}
 
               {TYPE_LABEL[p.post_type] && (
                 <span className="rounded bg-slate-100 px-1 text-[9.5px] font-semibold
@@ -183,7 +191,7 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                   proposed
                 </span>
               )}
-              {!p.person && typeof p.vacant_days === "number" && p.vacant_days > 0 && (
+              {!p.person && !p.is_body && typeof p.vacant_days === "number" && p.vacant_days > 0 && (
                 <span className="inline-flex items-center gap-0.5 rounded bg-rose-50 px-1
                                  text-[9.5px] font-semibold text-rose-700">
                   <Clock className="w-2.5 h-2.5" />
@@ -197,9 +205,10 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                 </span>
               )}
             </span>
-            {(p.designation || p.unit) && (
+            {(p.designation || p.unit !== p.title) && (
               <span className="block truncate text-[10.5px] text-txt-light">
-                {[p.designation, p.unit, p.location].filter(Boolean).join(" · ")}
+                {[p.designation, p.unit === p.title ? null : p.unit, p.location]
+                  .filter(Boolean).join(" · ")}
               </span>
             )}
           </button>

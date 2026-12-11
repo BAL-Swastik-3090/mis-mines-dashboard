@@ -26,7 +26,7 @@
 import React, { useMemo, useState, useEffect } from "react";
 import {
   ChevronRight, Home, UserRound, UserRoundX, UserRoundMinus, CircleHelp,
-  Users, Clock, CornerLeftUp, Mountain, Plus,
+  Users, Clock, CornerLeftUp, Mountain, Plus, Landmark,
 } from "lucide-react";
 import type { ChartPost } from "./PeopleChart";
 
@@ -48,6 +48,9 @@ function initials(name: string) {
 }
 
 function state(p: ChartPost) {
+  // A body before anything else: it has no person and never will, and
+  // "vacant" on a board is simply wrong.
+  if (p.is_body) return "body" as const;
   if (!p.person) return "vacant" as const;
   if (p.person_left) return "left" as const;
   // Somebody stationed away from the mine is drawn grey whatever else is true
@@ -60,6 +63,7 @@ function state(p: ChartPost) {
 
 const RING: Record<string, string> = {
   vacant: "border border-dashed border-rose-300 bg-rose-50/40",
+  body: "ring-1 ring-slate-300 bg-white",
   left: "ring-1 ring-rose-300 bg-rose-50/50",
   away: "ring-1 ring-slate-200 bg-slate-100/70",
   proposed: "ring-1 ring-amber-200 bg-white",
@@ -67,6 +71,7 @@ const RING: Record<string, string> = {
 };
 const DOT: Record<string, string> = {
   vacant: "bg-rose-100 text-rose-600", left: "bg-rose-100 text-rose-700",
+  body: "bg-slate-100 text-txt-muted",
   away: "bg-slate-200 text-txt-muted",
   proposed: "bg-amber-100 text-amber-800", confirmed: "bg-emerald-100 text-emerald-800",
 };
@@ -85,7 +90,9 @@ function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
       <div className="flex items-start gap-2">
         <span className={`grid shrink-0 place-items-center rounded-full font-bold
                           ${DOT[st]} ${big ? "h-10 w-10 text-[13px]" : "h-7 w-7 text-[11px]"}`}>
-          {p.person ? initials(p.person) : <UserRoundX className="w-3.5 h-3.5" />}
+          {p.person ? initials(p.person)
+            : p.is_body ? <Landmark className={big ? "w-4 h-4" : "w-3.5 h-3.5"} />
+                        : <UserRoundX className="w-3.5 h-3.5" />}
         </span>
         <div className="min-w-0 flex-1">
           <button type="button" onClick={() => onSelect(p.org_unit_id)}
@@ -94,15 +101,19 @@ function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
                 ${st === "left" ? "text-rose-700 line-through decoration-rose-400"
                 : st === "vacant" ? "text-rose-600"
                 : st === "away" ? "text-txt-muted" : "text-navy"}`}>
-              {p.person ?? "Vacant"}
+              {p.person ?? (p.is_body ? p.title : "Vacant")}
             </p>
-            <p className={`leading-tight text-txt-muted ${big ? "text-[11.5px]" : "text-[10.5px]"}`}>
-              {p.title}
-            </p>
-            {(p.designation || p.unit) && (
+            {/* The title again under a body would be the same word twice. */}
+            {!p.is_body && (
+              <p className={`leading-tight text-txt-muted ${big ? "text-[11.5px]" : "text-[10.5px]"}`}>
+                {p.title}
+              </p>
+            )}
+            {(p.designation || (p.unit !== p.title)) && (
               <p className={`truncate leading-tight text-txt-light
                              ${big ? "text-[10.5px]" : "text-[9.5px]"}`}>
-                {[p.designation, p.unit].filter(Boolean).join(" · ")}
+                {[p.designation, p.unit === p.title ? null : p.unit]
+                  .filter(Boolean).join(" · ")}
               </p>
             )}
           </button>
@@ -144,6 +155,11 @@ function Card({ p, kids, onOpen, onSelect, fnShown, big = false }: {
           <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1
                            text-[9.5px] font-semibold text-emerald-800">
             <UserRound className="w-2.5 h-2.5" />confirmed
+          </span>
+        )}
+        {st === "body" && (
+          <span className="rounded bg-slate-100 px-1 text-[9.5px] font-semibold text-txt-muted">
+            a body, not a post
           </span>
         )}
         {st === "vacant" && typeof p.vacant_days === "number" && p.vacant_days > 0 && (

@@ -80,8 +80,12 @@ export default function PresentationChart({ posts, rootId, onClose }: Props) {
       <div className={`relative rounded-lg bg-white px-3 py-2 text-center shadow-sm
                        ${lead ? "min-w-[210px] border-2 border-navy"
                               : "min-w-[160px] border border-slate-300"}
-                       ${!p.person ? "border-dashed" : ""}`}>
-        {p.person ? (
+                       ${!p.person && !p.is_body ? "border-dashed" : ""}`}>
+        {p.is_body ? (
+          <p className={`font-bold leading-tight text-navy ${lead ? "text-[13px]" : "text-[11.5px]"}`}>
+            {p.title}
+          </p>
+        ) : p.person ? (
           <>
             <div className="mx-auto mb-1 grid h-8 w-8 place-items-center rounded-full
                             bg-slate-100 text-[11px] font-bold text-navy print:hidden">
@@ -96,9 +100,11 @@ export default function PresentationChart({ posts, rootId, onClose }: Props) {
             Vacant
           </p>
         )}
-        <p className={`leading-tight text-txt-muted ${lead ? "text-[11px]" : "text-[10px]"}`}>
-          {p.title}
-        </p>
+        {!p.is_body && (
+          <p className={`leading-tight text-txt-muted ${lead ? "text-[11px]" : "text-[10px]"}`}>
+            {p.title}
+          </p>
+        )}
         {p.designation && (
           <p className="text-[9.5px] leading-tight text-txt-light">{p.designation}</p>
         )}
