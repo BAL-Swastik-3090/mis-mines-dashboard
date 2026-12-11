@@ -21,8 +21,17 @@
 import SearchSelect from "@/components/minehub/SearchSelect";
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import OrgMap from "@/components/organisation/OrgMap";
+import PeopleChart, { type ChartPost } from "@/components/organisation/PeopleChart";
+import OrgExplorer from "@/components/organisation/OrgExplorer";
+import PresentationChart from "@/components/organisation/PresentationChart";
+import AddBranchDialog, { type BranchAnchor } from "@/components/organisation/AddBranchDialog";
+import EditPostDialog from "@/components/organisation/EditPostDialog";
+import EditUnitDialog from "@/components/organisation/EditUnitDialog";
+import TitleManager from "@/components/organisation/TitleManager";
 import {
-  Building2, Check, ChevronRight, CircleAlert, Crown, Loader2, Network,
+  Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
+  MousePointerClick, Network, Presentation, Rows3, Tag,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
 } from "lucide-react";
 import api from "@/lib/api";
@@ -41,10 +50,13 @@ interface ProposedHead {
 interface Unit {
   org_unit_id: number; code: string; name: string; parent_id: number | null;
   unit_type: string; status: string; purpose: string | null; sort_order: number;
+  scope: string | null;
   plant_code: string | null; plant_name: string | null;
   people: number; posts: number; accountabilities: number;
+  vacancies: number; vacancy_oldest_days: number | null;
   post_id: number | null; post_title: string | null;
   head_name: string | null; head_emp_id: string | null; head_confirmed: boolean;
+  head_left: boolean; head_unknown: boolean; head_designation: string | null;
   proposed_head: ProposedHead | null;
   sap_labels: string | null;
 }
@@ -84,8 +96,12 @@ interface Gaps {
   unmapped_to_sap: { org_unit_id: number; name: string }[];
 }
 interface PersonHit {
-  party_id: number; name: string; emp_id: string | null;
+  // party_id is null for most of them: the picker offers everyone on the
+  // payroll master, and a party row is only made when somebody is actually
+  // put in a post. emp_id is what identifies them until then.
+  party_id: number | null; name: string; emp_id: string | null;
   designation: string | null; unit: string | null;
+  location: string | null; is_new: boolean;
 }
 
 /* ── Vocabulary ──────────────────────────────────────────────────────────── */
@@ -124,7 +140,7 @@ function errorOf(e: unknown, fallback: string): string {
   return (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? fallback;
 }
 
-type Tab = "structure" | "attention" | "accountability";
+type Tab = "structure" | "attention" | "accountability" | "titles";
 
 /* ════════════════════════════════════════════════════════════════════════ */
 export default function OrganisationSection() {
@@ -142,17 +158,43 @@ export default function OrganisationSection() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  // List or map. The list is better for finding one department by name; the
+  // map is better for seeing that the structure is two levels deep. Both are
+  // worth having, so neither replaces the other.
+  const [view, setView] = useState<"list" | "map" | "people">("people");
+  // The post tree, which is where the depth lives. Loaded once with the
+  // units rather than on every toggle: 145 rows is nothing and a view
+  // switch that stalls on a fetch feels broken.
+  const [chart, setChart] = useState<ChartPost[]>([]);
+  // Two readings of the same tree, behind one button. Explore answers "who
+  // does this person work with"; the full tree answers "how big is this".
+  const [chartMode, setChartMode] = useState<"explore" | "tree">("explore");
+  const [opensOn, setOpensOn] = useState<number | null>(null);
+  const [presenting, setPresenting] = useState(false);
+  const [branchAnchor, setBranchAnchor] = useState<BranchAnchor | null>(null);
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
+  const [branchWhere, setBranchWhere] = useState<"ABOVE" | "BELOW">("BELOW");
+  const [editPost, setEditPost] = useState<ChartPost | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editUnit, setEditUnit] = useState<Unit | null>(null);
+  const [unitBusy, setUnitBusy] = useState(false);
+  const [unitError, setUnitError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [u, g] = await Promise.all([
+      const [u, g, c] = await Promise.all([
         api.get("/organisation/units"),
         api.get("/organisation/gaps"),
+        api.get("/organisation/chart"),
       ]);
       setUnits(u.data?.units ?? []);
       setSummary(u.data?.summary ?? {});
       setGaps(g.data ?? null);
+      setChart(c.data?.posts ?? []);
+      setOpensOn(c.data?.opens_on ?? null);
     } catch (e) {
       setError(errorOf(e, "Could not load the organisation."));
     } finally { setLoading(false); }
@@ -249,6 +291,7 @@ export default function OrganisationSection() {
           { id: "structure", label: "Structure", icon: Network, tone: "indigo" },
           { id: "attention", label: "Needs an answer", icon: CircleAlert, tone: "amber" },
           { id: "accountability", label: "What each holds", icon: Package, tone: "teal" },
+          { id: "titles", label: "Titles", icon: Tag, tone: "violet" },
         ]}
       />
 
@@ -257,40 +300,116 @@ export default function OrganisationSection() {
           <Loader2 className="w-4 h-4 animate-spin" /> Reading the organisation…
         </div></Card>
       ) : tab === "structure" ? (
-        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)] gap-5 items-start">
+        <div className={view !== "list"
+          ? "flex flex-col gap-5"
+          : "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)] gap-5 items-start"}>
           <Card>
             <CardHeader
               title="Departments" tone="indigo" icon={Building2}
-              subtitle={`${roots.count} shown`}
-              actions={mayManage ? <NewUnit units={units} onDone={(msg) => { setNotice(msg); void load(); }} /> : undefined}
+              subtitle={view === "people"
+                ? `${chart.length} posts · ${chart.filter((p) => p.person).length} filled`
+                : `${roots.count} shown`}
+              actions={
+                <span className="inline-flex items-center gap-2">
+                  <span className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                    {(["people", "list", "map"] as const).map((v) => (
+                      <button key={v} type="button" onClick={() => setView(v)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1
+                                    text-[11.5px] font-semibold capitalize transition
+                                    ${view === v ? "bg-white text-navy shadow-sm"
+                                                 : "text-txt-muted hover:text-navy"}`}>
+                        {v === "list" ? <Rows3 className="w-3.5 h-3.5" />
+                          : v === "map" ? <Network className="w-3.5 h-3.5" />
+                                        : <UserRound className="w-3.5 h-3.5" />}
+                        {v === "people" ? "Chart" : v}
+                      </button>
+                    ))}
+                  </span>
+                  {mayManage ? <NewUnit units={units} onDone={(msg) => { setNotice(msg); void load(); }} /> : null}
+                </span>
+              }
             />
-            <div className="px-4 pt-3 pb-2 border-b border-border-light">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-txt-light absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  value={filter} onChange={(e) => setFilter(e.target.value)}
-                  placeholder="Department, code, SAP label or a person's name"
-                  className={`${inputClass} pl-8`}
-                />
+            {view === "list" && (
+              <div className="px-4 pt-3 pb-2 border-b border-border-light">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-txt-light absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={filter} onChange={(e) => setFilter(e.target.value)}
+                    placeholder="Department, code, SAP label or a person's name"
+                    className={`${inputClass} pl-8`}
+                  />
+                </div>
               </div>
-            </div>
-            <div className="max-h-[640px] overflow-y-auto scrollbar-thin py-1">
-              <Branch
-                childrenOf={roots.childrenOf} parent={null} depth={0}
-                selected={selected} onSelect={setSelected}
-              />
-              {roots.count === 0 && (
-                <p className="px-4 py-12 text-center text-[13px] text-txt-light">
-                  Nothing matches “{filter}”.
-                </p>
-              )}
-            </div>
+            )}
+            {view === "people" ? (
+              <>
+                <div className="flex items-center gap-2 border-b border-border-light px-4 py-2">
+                  <span className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                    {([["explore", "Explore", MousePointerClick],
+                       ["tree", "Full tree", ListTree]] as const).map(([m, label, Icon]) => (
+                      <button key={m} type="button" onClick={() => setChartMode(m)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1
+                                    text-[11.5px] font-semibold transition
+                                    ${chartMode === m ? "bg-white text-navy shadow-sm"
+                                                      : "text-txt-muted hover:text-navy"}`}>
+                        <Icon className="w-3.5 h-3.5" />{label}
+                      </button>
+                    ))}
+                  </span>
+                  <span className="text-[11px] text-txt-light">
+                    {chartMode === "explore"
+                      ? "Opens on the mine. Grey is somebody not stationed here."
+                      : "Open a branch to see who reports into it."}
+                  </span>
+                  <button type="button" onClick={() => setPresenting(true)}
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg border
+                               border-border-light px-2.5 py-1 text-[11.5px] font-semibold
+                               text-txt-muted hover:border-indigo-300 hover:text-navy">
+                    <Presentation className="w-3.5 h-3.5" />Presentation
+                  </button>
+                </div>
+                {chartMode === "explore"
+                  ? <OrgExplorer posts={chart} onSelect={setSelected} opensOn={opensOn}
+                                 onAddBranch={(a, where) => {
+                                   setBranchError(null); setBranchWhere(where); setBranchAnchor(a);
+                                 }}
+                                 onEditPost={mayManage
+                                   ? (p) => { setEditError(null); setEditPost(p); }
+                                   : undefined} />
+                  : <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />}
+              </>
+            ) : view === "map" ? (
+              <OrgMap units={units} selected={selected} onSelect={setSelected} />
+            ) : (
+              <div className="max-h-[640px] overflow-y-auto scrollbar-thin py-1">
+                <Branch
+                  childrenOf={roots.childrenOf} parent={null} depth={0}
+                  selected={selected} onSelect={setSelected}
+                />
+                {roots.count === 0 && (
+                  <p className="px-4 py-12 text-center text-[13px] text-txt-light">
+                    Nothing matches “{filter}”.
+                  </p>
+                )}
+              </div>
+            )}
           </Card>
 
           <UnitPanel
-            detail={detail} busy={detailBusy} mayManage={mayManage}
+            detail={detail} busy={detailBusy} mayManage={mayManage} chart={chart}
             onChanged={(msg) => { setNotice(msg); void refresh(); }}
             onError={setError}
+            onEditUnit={mayManage ? (u) => {
+              setUnitError(null); setEditUnit(u);
+            } : undefined}
+            onMovePost={mayManage ? (postId) => {
+              // The chart list is where the reporting-line picker gets its
+              // candidates, so a post the chart has not loaded cannot be
+              // edited here — say so instead of opening an empty dialog.
+              const found = chart.find((c) => c.post_id === postId);
+              if (found) { setEditError(null); setEditPost(found); }
+              else setError("That post is not on the chart yet. Reload the page.");
+            } : undefined}
           />
         </div>
       ) : tab === "attention" ? (
@@ -300,8 +419,104 @@ export default function OrganisationSection() {
           onChanged={(msg) => { setNotice(msg); void refresh(); }}
           onError={setError}
         />
+      ) : tab === "titles" ? (
+        <Card>
+          <CardHeader
+            title="Titles" tone="violet" icon={Tag}
+            subtitle="The list every post picks from"
+          />
+          <div className="px-5 pb-5 pt-1">
+            <TitleManager mayManage={mayManage} />
+          </div>
+        </Card>
       ) : (
         <AccountabilityMatrix units={units} onOpen={(id) => { setSelected(id); setTab("structure"); }} />
+      )}
+
+      {presenting && (
+        <PresentationChart posts={chart} rootId={opensOn}
+                           onClose={() => setPresenting(false)} />
+      )}
+
+      {branchAnchor && (
+        <AddBranchDialog anchor={branchAnchor} initial={branchWhere}
+          busy={branchBusy} error={branchError}
+          onCancel={() => { setBranchAnchor(null); setBranchError(null); }}
+          onSave={async (body) => {
+            setBranchBusy(true); setBranchError(null);
+            try {
+              const r = await api.post("/organisation/posts/branch", body);
+              const left: string[] = r.data?.moved_from ?? [];
+              setBranchAnchor(null);
+              setNotice([
+                `Added ${body.title}.`,
+                r.data?.placed ? `${r.data.placed} is in it.` : null,
+                left.length ? `Left ${left.join(", ")}.` : null,
+              ].filter(Boolean).join(" "));
+              await load();
+            } catch (e) {
+              setBranchError(errorOf(e, "Could not add the post."));
+            } finally { setBranchBusy(false); }
+          }} />
+      )}
+
+      {editUnit && (
+        <EditUnitDialog
+          unit={{
+            org_unit_id: editUnit.org_unit_id, name: editUnit.name,
+            code: editUnit.code, unit_type: editUnit.unit_type,
+            scope: editUnit.scope ?? "MINE", parent_id: editUnit.parent_id,
+            purpose: editUnit.purpose ?? null, status: editUnit.status ?? "ACTIVE",
+          }}
+          units={units} busy={unitBusy} error={unitError}
+          onCancel={() => { setEditUnit(null); setUnitError(null); }}
+          onSave={async (body) => {
+            setUnitBusy(true); setUnitError(null);
+            try {
+              const id = editUnit.org_unit_id;
+              await api.patch(`/organisation/units/${id}`, body);
+              setEditUnit(null);
+              setNotice("Department updated.");
+              await load();
+              if (selected === id) await loadDetail(id);
+            } catch (e) {
+              setUnitError(errorOf(e, "Could not save that."));
+            } finally { setUnitBusy(false); }
+          }} />
+      )}
+
+      {editPost && (
+        <EditPostDialog post={editPost} posts={chart} busy={editBusy} error={editError}
+          onCancel={() => { setEditPost(null); setEditError(null); }}
+          onSave={async (body) => {
+            setEditBusy(true); setEditError(null);
+            try {
+              await api.patch(`/organisation/posts/${editPost.post_id}`, body);
+              const unit = editPost.org_unit_id;
+              setEditPost(null);
+              setNotice("Post updated.");
+              await load();
+              if (selected === unit) await loadDetail(unit);
+            } catch (e) {
+              setEditError(errorOf(e, "Could not save that."));
+            } finally { setEditBusy(false); }
+          }}
+          onRemove={async () => {
+            setEditBusy(true); setEditError(null);
+            try {
+              const r = await api.delete(`/organisation/posts/${editPost.post_id}`);
+              const moved: string[] = r.data?.moved_up ?? [];
+              const unit = editPost.org_unit_id;
+              setEditPost(null);
+              setNotice(moved.length
+                ? `Removed ${r.data?.title}. ${moved.length} post${moved.length > 1 ? "s" : ""} moved up.`
+                : `Removed ${r.data?.title}.`);
+              await load();
+              if (selected === unit) await loadDetail(unit);
+            } catch (e) {
+              setEditError(errorOf(e, "Could not remove that post."));
+            } finally { setEditBusy(false); }
+          }} />
       )}
     </div>
   );
@@ -333,6 +548,11 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
                 <span className={`block text-[13px] font-semibold truncate
                                   ${on ? "text-navy" : "text-txt-primary"}`}>
                   {u.name}
+                  {u.unit_type === "SECTION" && (
+                    <span className="ml-1.5 text-[10px] font-medium text-txt-light">
+                      section
+                    </span>
+                  )}
                 </span>
                 <span className="block text-[11px] text-txt-light truncate">
                   {u.head_name
@@ -341,6 +561,12 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
                       ? `${u.proposed_head.name} — proposed`
                       : u.unit_type === "SITE" ? "No site head recorded" : "No head recorded"}
                 </span>
+                {depth === 0 && u.unit_type === "DEPARTMENT" && (
+                  <span className="mt-0.5 inline-block rounded bg-amber-50 px-1.5
+                                   text-[10px] font-semibold text-amber-800">
+                    nothing above it
+                  </span>
+                )}
               </span>
               <span className="text-[11px] text-txt-light tabular-nums shrink-0">{u.people}</span>
               <ChevronRight className={`w-3.5 h-3.5 shrink-0 ${on ? "text-indigo" : "text-txt-light"}`} />
@@ -355,7 +581,11 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
 }
 
 /* ── One department ──────────────────────────────────────────────────────── */
-function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
+function UnitPanel({ detail, busy, mayManage, chart, onChanged, onError, onMovePost,
+                    onEditUnit }: {
+  chart: ChartPost[];
+  onMovePost?: (postId: number) => void;
+  onEditUnit?: (u: Unit) => void;
   detail: UnitDetail | null; busy: boolean; mayManage: boolean;
   onChanged: (msg: string) => void; onError: (msg: string) => void;
 }) {
@@ -412,12 +642,22 @@ function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
               <div className="flex flex-wrap items-center gap-2 mt-2">
                 <Chip tone="slate" dot={false}>{u.code}</Chip>
                 <Chip tone="indigo" dot={false}>{u.unit_type.toLowerCase()}</Chip>
+                {u.scope && u.scope !== "MINE" && (
+                  <Chip tone="amber" dot={false}>{u.scope.toLowerCase()}</Chip>
+                )}
                 {u.parent_name && <Chip tone="slate" dot={false}>under {u.parent_name}</Chip>}
                 {u.plant_name && <Chip tone="teal" dot={false}>{u.plant_name}</Chip>}
                 <Chip tone="navy" dot={false}>{detail.people.length} people</Chip>
               </div>
             </div>
-            {busy && <Loader2 className="w-4 h-4 animate-spin text-txt-light mt-1" />}
+            <div className="flex items-center gap-2 shrink-0">
+              {busy && <Loader2 className="w-4 h-4 animate-spin text-txt-light mt-1" />}
+              {mayManage && onEditUnit && (
+                <Button size="sm" onClick={() => onEditUnit(u)}>
+                  <Pencil className="w-3.5 h-3.5" /> Edit
+                </Button>
+              )}
+            </div>
           </div>
 
           {/* Purpose. Free text on purpose: what a department is for is not
@@ -544,6 +784,15 @@ function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
                       <Button size="sm" onClick={() => setHolderFor(p)}>
                         {p.person ? "Change" : "Assign"}
                       </Button>
+                      {/* The line this post hangs off was readable here but
+                          not changeable, so the only way to move Accounts
+                          under the CFO was a migration. */}
+                      {onMovePost && (
+                        <Button size="sm" onClick={() => onMovePost(p.post_id)}
+                                title="Change the post, its reporting line, or remove it">
+                          <Pencil className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -642,7 +891,8 @@ function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
       )}
       {addingPost && (
         <PostDialog
-          unitId={u.org_unit_id} unitName={u.name} onClose={() => setAddingPost(false)}
+          unitId={u.org_unit_id} unitName={u.name} chart={chart}
+          onClose={() => setAddingPost(false)}
           onDone={(msg) => { setAddingPost(false); onChanged(msg); }} onError={onError}
         />
       )}
@@ -686,7 +936,7 @@ function HolderDialog({ post, onClose, onDone, onError }: {
     setBusy(true);
     try {
       await api.post(`/organisation/posts/${post.post_id}/holder`, {
-        party_id: pick.party_id, basis, valid_from: from, remarks,
+        party_id: pick.party_id, emp_id: pick.emp_id, basis, valid_from: from, remarks,
       });
       onDone(`${pick.name} now holds ${post.title}.`);
     } catch (e) { onError(errorOf(e, "Could not save that.")); }
@@ -735,13 +985,17 @@ function HolderDialog({ post, onClose, onDone, onError }: {
               </p>
             )}
             {hits.map((h) => (
-              <button key={h.party_id} onClick={() => setPick(h)}
+              <button key={h.emp_id ?? `p${h.party_id}`} onClick={() => setPick(h)}
                       className="w-full text-left px-3 py-2 flex items-center gap-2.5 hover:bg-bg-section">
                 <Avatar name={h.name} size="sm" />
                 <span className="min-w-0">
                   <span className="block text-[12.5px] font-medium text-txt-primary truncate">{h.name}</span>
                   <span className="block text-[11px] text-txt-light truncate">
-                    {[h.emp_id, h.designation, h.unit].filter(Boolean).join(" · ") || "no employment recorded"}
+                    {/* Location is shown because the picker is no longer
+                        limited to this site: somebody at the plant looks
+                        identical to somebody at the mine without it. */}
+                    {[h.emp_id, h.designation, h.unit, h.location]
+                      .filter(Boolean).join(" · ") || "no employment recorded"}
                   </span>
                 </span>
               </button>
@@ -771,8 +1025,8 @@ function HolderDialog({ post, onClose, onDone, onError }: {
 }
 
 /* ── New post ────────────────────────────────────────────────────────────── */
-function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
-  unitId: number; unitName: string; onClose: () => void;
+function PostDialog({ unitId, unitName, chart, onClose, onDone, onError }: {
+  unitId: number; unitName: string; chart: ChartPost[]; onClose: () => void;
   onDone: (msg: string) => void; onError: (m: string) => void;
 }) {
   const [title, setTitle] = useState("");
@@ -780,13 +1034,40 @@ function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
   const [remarks, setRemarks] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // A post with no reporting line is created, saved, and then never drawn:
+  // the chart walks down from the root and simply never reaches it. It looked
+  // exactly like the button not working. So the line is asked for here, and
+  // it defaults to this department's own head, which is the answer almost
+  // every time somebody adds a post from a department page.
+  const head = useMemo(
+    () => chart.find((c) => c.org_unit_id === unitId
+                         && (c.post_type === "DEPARTMENT_HEAD"
+                             || c.post_type === "SITE_HEAD")),
+    [chart, unitId]);
+  const [parent, setParent] = useState<string>(head ? String(head.post_id) : "");
+  useEffect(() => { if (head && !parent) setParent(String(head.post_id)); },
+            [head, parent]);
+
+  const options = useMemo(
+    () => [...chart].sort((a, b) => {
+      // This department first: it is nearly always the answer, and scrolling
+      // 134 posts to find your own head is its own small insult.
+      const mine = (c: ChartPost) => (c.org_unit_id === unitId ? 0 : 1);
+      return mine(a) - mine(b)
+        || (a.person ?? a.title).localeCompare(b.person ?? b.title);
+    }), [chart, unitId]);
+
   const save = async () => {
     setBusy(true);
     try {
       await api.post("/organisation/posts", {
         org_unit_id: unitId, title: title.trim(), post_type: type, remarks,
+        reports_to_post_id: parent ? Number(parent) : null,
       });
-      onDone("Post created. Assign somebody to it when you are ready.");
+      onDone(parent
+        ? "Post created. Assign somebody to it when you are ready."
+        : "Post created with no reporting line, so it will not appear on the "
+          + "chart until you give it one.");
     } catch (e) { onError(errorOf(e, "Could not create that post.")); }
     finally { setBusy(false); }
   };
@@ -802,6 +1083,19 @@ function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
           <select value={type} onChange={(e) => setType(e.target.value)} className={inputClass}>
             {Object.entries(POST_LABEL).map(([v, l]) => (
               <option key={v} value={v}>{l}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Reports to" required
+               hint="Without this the post is saved but never drawn — the chart is built by walking down from the top.">
+          <select value={parent} onChange={(e) => setParent(e.target.value)}
+                  className={inputClass}>
+            <option value="">Nobody yet — it will not appear on the chart</option>
+            {options.map((c) => (
+              <option key={c.post_id} value={c.post_id}>
+                {(c.person ?? "Vacant")} — {c.title}
+                {c.org_unit_id === unitId ? "" : ` · ${c.unit}`}
+              </option>
             ))}
           </select>
         </Field>
@@ -878,7 +1172,15 @@ function AccountabilityDialog({ unitId, unitName, posts, onClose, onDone, onErro
 function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => void }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  // Defaulting to nothing made every new department a second root of the unit
+  // tree. Effluent Treatment Plant is sitting there now with no parent and no
+  // posts — created that way, and nothing ever said so. The mine is the right
+  // answer for 30 of the 31 departments that exist.
+  const site = useMemo(() => units.find((u) => u.unit_type === "SITE"), [units]);
   const [parent, setParent] = useState<string>("");
+  useEffect(() => {
+    if (open && !parent && site) setParent(String(site.org_unit_id));
+  }, [open, parent, site]);
   const [type, setType] = useState("DEPARTMENT");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -891,7 +1193,10 @@ function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => vo
         parent_id: parent ? Number(parent) : null,
       });
       setOpen(false); setName(""); setParent("");
-      onDone("Department created.");
+      onDone(parent
+        ? "Department created."
+        : "Department created with nothing above it, so it stands on its own "
+          + "rather than sitting in the mine.");
     } catch (e) { setErr(errorOf(e, "Could not create that.")); }
     finally { setBusy(false); }
   };
@@ -917,17 +1222,23 @@ function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => vo
                   <option value="SITE">Site</option>
                 </select>
               </Field>
-              <Field label="Reports to">
+              <Field label="Sits under"
+                     hint="Pick a department here and this becomes a sub-department of it.">
                 <SearchSelect field value={parent} onChange={setParent}
-                  allLabel="Nothing above it" searchPlaceholder="Type a unit…"
+                  allLabel="Nothing above it — stands alone"
+                  searchPlaceholder="Type a unit…"
                   options={units.map((u) => ({
-                    value: String(u.org_unit_id), label: u.name,
+                    value: String(u.org_unit_id),
+                    label: u.unit_type === "SITE" || u.unit_type === "DIVISION"
+                      ? u.name : `${u.name} (sub-department)`,
                   }))} />
               </Field>
             </div>
             <p className="text-[11.5px] text-txt-muted leading-relaxed">
-              The code is generated from the name and cannot be changed afterwards —
-              other systems quote it.
+              The code is generated from the name. You can change it afterwards
+              from Edit on the department, though migrations and the SAP mapping
+              quote it, so it is more than a label.
+              {type === "SECTION" && " A section sits inside the department you pick above."}
             </p>
           </div>
         </Dialog>
