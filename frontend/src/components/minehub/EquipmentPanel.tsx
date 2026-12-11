@@ -40,6 +40,9 @@ interface Asset {
   ownership: string; status: string; asset_type: string; category: string;
   propulsion?: string | null; fuel_type?: string | null;
   owner: string | null; alias_count: number; alias_systems: string | null;
+  /** The register has always sent this and the screen never read it, which
+   *  is part of why nobody noticed 63 machines had none. */
+  department?: string | null;
   version?: number; approval_status?: string;
   updated_at?: string | null; created_at?: string | null;
   last_changed_by?: string | null; last_changed_name?: string | null;
@@ -579,6 +582,41 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const pickedAll = useMemo(
     () => assets.filter((a) => picked.has(a.asset_id)), [assets, picked]);
   const pickedHidden = pickedAll.length - pickedHere.length;
+  const pickedWithDept = pickedAll.filter((a) => a.department).length;
+
+  // ── one department on many machines ───────────────────────────────────
+  // A machine cannot go for approval without one and most of the register
+  // has none, so the alternative to this is sixty-three trips through the
+  // form for a single dropdown.
+  const [units, setUnits] = useState<{ org_unit_id: number; name: string }[]>([]);
+  const [bulkDept, setBulkDept] = useState("");
+  const [deptBusy, setDeptBusy] = useState(false);
+
+  useEffect(() => {
+    if (!mayManage) return;
+    api.get("/minehub/org-units")
+       .then((r) => setUnits(r.data ?? []))
+       .catch(() => setUnits([]));
+  }, [mayManage]);
+
+  const setDepartment = async (onlyBlank: boolean) => {
+    if (!bulkDept || pickedAll.length === 0) return;
+    setDeptBusy(true); setError(null);
+    try {
+      const r = await api.post("/minehub/assets/set-department", {
+        org_unit_id: Number(bulkDept),
+        asset_ids: pickedAll.map((a) => a.asset_id),
+        only_blank: onlyBlank,
+      });
+      setNotice(r.data?.message ?? "Department updated.");
+      await load();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(d ?? "Could not set the department.");
+    } finally {
+      setDeptBusy(false);
+    }
+  };
 
   // ── one label on many machines ────────────────────────────────────────
   const [bulkTag, setBulkTag] = useState("");
@@ -896,6 +934,36 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
               </button>
             )}
             <span className="flex-1" />
+            {/* SET THE DEPARTMENT ON ALL OF THEM. The column is empty on most
+                of the register and approval refuses without it, so the only
+                alternative is the form, once per machine. Splitting the
+                action in two keeps the careless case safe: "Set on 40"
+                reassigns everything picked, "Only the 28 blank" leaves the
+                twelve that already had one exactly as they were. */}
+            {mayManage && units.length > 0 && (
+              <span className="inline-flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-txt-light" />
+                <select value={bulkDept} onChange={(e) => setBulkDept(e.target.value)}
+                  aria-label="Department for the selected machines" disabled={deptBusy}
+                  className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-[12px]">
+                  <option value="">Department…</option>
+                  {units.map((u) => (
+                    <option key={u.org_unit_id} value={u.org_unit_id}>{u.name}</option>
+                  ))}
+                </select>
+                <Button size="sm" variant="secondary" disabled={!bulkDept || deptBusy}
+                  onClick={() => void setDepartment(false)}>
+                  Set on {pickedAll.length}
+                </Button>
+                {pickedWithDept > 0 && pickedWithDept < pickedAll.length && (
+                  <Button size="sm" variant="secondary" disabled={!bulkDept || deptBusy}
+                    title={`${pickedWithDept} of them already have a department and would be left alone`}
+                    onClick={() => void setDepartment(true)}>
+                    Only the {pickedAll.length - pickedWithDept} blank
+                  </Button>
+                )}
+              </span>
+            )}
             {mayManage && catalogue.tags.some((t) => t.is_active) && (
               <span className="inline-flex items-center gap-1.5">
                 <Tag className="w-3.5 h-3.5 text-txt-light" />

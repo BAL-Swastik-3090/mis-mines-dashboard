@@ -2653,6 +2653,111 @@ def update_tag(asset_tag_id: int, request: Request, body: dict = Body(...),
     return {**dict(row), "machines": carried, "message": said}
 
 
+@router.post("/assets/set-department")
+def set_department_for_many(request: Request, body: dict = Body(...),
+                            db: Session = Depends(get_minehub_db)) -> dict:
+    """Put one department on every selected machine.
+
+    WHY THIS EXISTS. A machine cannot go for approval without a department,
+    and 63 of the 97 on the register have none -- the column was simply not in
+    the spreadsheets the estate was imported from. Clearing that one machine
+    at a time is sixty-three rounds of open, edit, scroll, pick, save, back,
+    which is the job people give up on halfway and leave half-done, which is
+    worse than not starting.
+
+    IT IS A REAL EDIT, NOT A BULK WRITE. Department is a column on the machine,
+    not a label hung off it, so every change here does exactly what saving the
+    form does: bumps the version, writes a revision with the old and new value,
+    and sends an approved record back to draft. A history with a hole in it
+    where somebody used the fast path would be worse than no fast path.
+
+    ONLY WHAT ACTUALLY MOVES. A machine already in that department is left
+    alone rather than given a revision saying nothing changed, and `only_blank`
+    protects the machines that already have a different one -- selecting forty
+    rows to fill in the empty ones should not quietly reassign the eight that
+    were already right.
+    """
+    _require_manage(request, "set the department on machines")
+
+    ids = sorted({int(i) for i in (body.get("asset_ids") or []) if str(i).strip().isdigit()})
+    if not ids:
+        raise HTTPException(400, "Select at least one machine.")
+    if len(ids) > 500:
+        raise HTTPException(400, "That is more machines than the register holds.")
+
+    raw = body.get("org_unit_id")
+    if raw is None or str(raw).strip() == "":
+        raise HTTPException(400, "Choose a department.")
+    try:
+        org_unit_id = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Choose a department.") from None
+
+    unit = db.execute(text(
+        "SELECT org_unit_id, name, status FROM org_unit WHERE org_unit_id = :u"
+    ), {"u": org_unit_id}).mappings().first()
+    if not unit:
+        raise HTTPException(400, "No department with that id.")
+    if unit["status"] != "ACTIVE":
+        raise HTTPException(400, f"{unit['name']} is not an active department.")
+
+    only_blank = bool(body.get("only_blank"))
+
+    rows = db.execute(text(
+        "SELECT asset_id, fleet_code, asset_ref, org_unit_id, version, approval_status "
+        "  FROM asset WHERE asset_id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True)), {"ids": ids}).mappings().all()
+
+    changed, skipped_same, skipped_set, reset = [], 0, 0, 0
+    for row in rows:
+        if row["org_unit_id"] == org_unit_id:
+            skipped_same += 1
+            continue
+        if only_blank and row["org_unit_id"] is not None:
+            skipped_set += 1
+            continue
+
+        version = row["version"] + 1
+        # The same rule the form obeys: what was approved is no longer what is
+        # on file, so it goes back to draft.
+        back_to_draft = row["approval_status"] == "APPROVED"
+        if back_to_draft:
+            reset += 1
+        db.execute(text(
+            "UPDATE asset SET org_unit_id = :u, version = :v"
+            + (", approval_status = 'DRAFT', approved_by = NULL, approved_at = NULL"
+               if back_to_draft else "")
+            + " WHERE asset_id = :a"
+        ), {"u": org_unit_id, "v": version, "a": row["asset_id"]})
+
+        _revise(db, request, row["asset_id"], version, "UPDATED",
+                {"org_unit_id": {"from": row["org_unit_id"], "to": org_unit_id}},
+                remarks="Department set for several machines at once.")
+        _activity(db, request, "ASSET_UPDATED", asset_id=row["asset_id"],
+                  payload={"version": version, "fields": ["org_unit_id"], "bulk": True})
+        changed.append(row["fleet_code"] or row["asset_ref"])
+
+    db.commit()
+
+    n = len(changed)
+    if n == 0:
+        said = ("Nothing changed — "
+                + ("they are all in that department already."
+                   if skipped_same else "the ones you picked already have a department."))
+    else:
+        said = f"{n} machine{'' if n == 1 else 's'} moved to {unit['name']}."
+        if skipped_same:
+            said += f" {skipped_same} already there."
+        if skipped_set:
+            said += f" {skipped_set} left alone — they had a different one."
+        if reset:
+            said += (f" {reset} went back to draft, since what was approved is "
+                     "no longer what is on file.")
+    return {"ok": True, "changed": n, "machines": changed,
+            "already": skipped_same, "left_alone": skipped_set,
+            "back_to_draft": reset, "department": unit["name"], "message": said}
+
+
 @router.post("/tags/apply")
 def apply_tag_to_many(request: Request, body: dict = Body(...),
                       db: Session = Depends(get_minehub_db)) -> dict:
