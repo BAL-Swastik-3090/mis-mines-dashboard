@@ -21,8 +21,9 @@
 import SearchSelect from "@/components/minehub/SearchSelect";
 import { matchesSearch } from "@/lib/search";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import OrgMap from "@/components/organisation/OrgMap";
 import {
-  Building2, Check, ChevronRight, CircleAlert, Crown, Loader2, Network,
+  Building2, Check, ChevronRight, CircleAlert, Crown, Loader2, Network, Rows3,
   Package, Pencil, Plus, Search, ShieldQuestion, UserRound, Users, X,
 } from "lucide-react";
 import api from "@/lib/api";
@@ -142,6 +143,10 @@ export default function OrganisationSection() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
+  // List or map. The list is better for finding one department by name; the
+  // map is better for seeing that the structure is two levels deep. Both are
+  // worth having, so neither replaces the other.
+  const [view, setView] = useState<"list" | "map">("list");
 
   const load = useCallback(async () => {
     setError(null);
@@ -257,34 +262,59 @@ export default function OrganisationSection() {
           <Loader2 className="w-4 h-4 animate-spin" /> Reading the organisation…
         </div></Card>
       ) : tab === "structure" ? (
-        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)] gap-5 items-start">
+        <div className={view === "map"
+          ? "flex flex-col gap-5"
+          : "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)] gap-5 items-start"}>
           <Card>
             <CardHeader
               title="Departments" tone="indigo" icon={Building2}
               subtitle={`${roots.count} shown`}
-              actions={mayManage ? <NewUnit units={units} onDone={(msg) => { setNotice(msg); void load(); }} /> : undefined}
+              actions={
+                <span className="inline-flex items-center gap-2">
+                  <span className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                    {(["list", "map"] as const).map((v) => (
+                      <button key={v} type="button" onClick={() => setView(v)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1
+                                    text-[11.5px] font-semibold capitalize transition
+                                    ${view === v ? "bg-white text-navy shadow-sm"
+                                                 : "text-txt-muted hover:text-navy"}`}>
+                        {v === "list" ? <Rows3 className="w-3.5 h-3.5" />
+                                      : <Network className="w-3.5 h-3.5" />}
+                        {v}
+                      </button>
+                    ))}
+                  </span>
+                  {mayManage ? <NewUnit units={units} onDone={(msg) => { setNotice(msg); void load(); }} /> : null}
+                </span>
+              }
             />
-            <div className="px-4 pt-3 pb-2 border-b border-border-light">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-txt-light absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  value={filter} onChange={(e) => setFilter(e.target.value)}
-                  placeholder="Department, code, SAP label or a person's name"
-                  className={`${inputClass} pl-8`}
-                />
+            {view === "list" && (
+              <div className="px-4 pt-3 pb-2 border-b border-border-light">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-txt-light absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={filter} onChange={(e) => setFilter(e.target.value)}
+                    placeholder="Department, code, SAP label or a person's name"
+                    className={`${inputClass} pl-8`}
+                  />
+                </div>
               </div>
-            </div>
-            <div className="max-h-[640px] overflow-y-auto scrollbar-thin py-1">
-              <Branch
-                childrenOf={roots.childrenOf} parent={null} depth={0}
-                selected={selected} onSelect={setSelected}
-              />
-              {roots.count === 0 && (
-                <p className="px-4 py-12 text-center text-[13px] text-txt-light">
-                  Nothing matches “{filter}”.
-                </p>
-              )}
-            </div>
+            )}
+            {view === "map" ? (
+              <OrgMap units={units} selected={selected} onSelect={setSelected} />
+            ) : (
+              <div className="max-h-[640px] overflow-y-auto scrollbar-thin py-1">
+                <Branch
+                  childrenOf={roots.childrenOf} parent={null} depth={0}
+                  selected={selected} onSelect={setSelected}
+                />
+                {roots.count === 0 && (
+                  <p className="px-4 py-12 text-center text-[13px] text-txt-light">
+                    Nothing matches “{filter}”.
+                  </p>
+                )}
+              </div>
+            )}
           </Card>
 
           <UnitPanel
