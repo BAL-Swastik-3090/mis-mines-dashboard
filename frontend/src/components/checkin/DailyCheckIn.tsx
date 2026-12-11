@@ -62,18 +62,18 @@ const SKIP_KEY = "checkin-skipped";
  *  each tap reads as a glitch, and two people comparing screens should see the
  *  same thing. Twelve points on a circle, nudged so it is not a clock face. */
 const SPARKS = [
-  { dx:  0, dy: -46, delay:  0, colour: "#f59e0b" },
-  { dx: 24, dy: -39, delay: 40, colour: "#10b981" },
-  { dx: 41, dy: -21, delay: 80, colour: "#3b82f6" },
-  { dx: 46, dy:   3, delay: 20, colour: "#f43f5e" },
-  { dx: 38, dy:  26, delay: 60, colour: "#8b5cf6" },
-  { dx: 19, dy:  42, delay:  0, colour: "#f59e0b" },
-  { dx: -4, dy:  46, delay: 90, colour: "#10b981" },
-  { dx:-26, dy:  38, delay: 30, colour: "#3b82f6" },
-  { dx:-42, dy:  19, delay: 70, colour: "#f43f5e" },
-  { dx:-46, dy:  -5, delay: 10, colour: "#8b5cf6" },
-  { dx:-36, dy: -28, delay: 50, colour: "#f59e0b" },
-  { dx:-17, dy: -43, delay: 85, colour: "#10b981" },
+  { dx:  0, dy: -46, delay: 0, colour: "#f59e0b" },
+  { dx: 24, dy: -39, delay: 22, colour: "#10b981" },
+  { dx: 41, dy: -21, delay: 44, colour: "#3b82f6" },
+  { dx: 46, dy:   3, delay: 11, colour: "#f43f5e" },
+  { dx: 38, dy:  26, delay: 33, colour: "#8b5cf6" },
+  { dx: 19, dy:  42, delay: 0, colour: "#f59e0b" },
+  { dx: -4, dy:  46, delay: 49, colour: "#10b981" },
+  { dx:-26, dy:  38, delay: 16, colour: "#3b82f6" },
+  { dx:-42, dy:  19, delay: 38, colour: "#f43f5e" },
+  { dx:-46, dy:  -5, delay: 5, colour: "#8b5cf6" },
+  { dx:-36, dy: -28, delay: 27, colour: "#f59e0b" },
+  { dx:-17, dy: -43, delay: 46, colour: "#10b981" },
 ];
 
 /** Scoped by class name rather than written as Tailwind arbitrary values,
@@ -109,17 +109,23 @@ const CELEBRATION_CSS = `
   25%  { opacity: 1; }
   100% { transform: translate(var(--dx), var(--dy)) scale(0.9); opacity: 0; }
 }
-/* Pop in, then rock twice. Two animations on one element, the second
-   starting as the first ends, so the face never sits still between them. */
+/* Pop in, then rock once. Two animations on one element, the second starting
+   as the first ends, so the face never sits still between them.
+
+   KEPT SHORT ON PURPOSE. This sits between somebody and the dashboard they
+   signed in to open. A celebration they have to wait out stops being a
+   reward for answering and becomes the toll for it -- and the second time
+   that happens they learn to tap whatever closes it fastest. The whole
+   thing is done in under a second: pop, one swing, gone. */
 .checkin-cheer {
-  animation: checkin-pop  520ms cubic-bezier(.34,1.56,.64,1) both,
-             checkin-rock 560ms ease-in-out 520ms 2 both;
+  animation: checkin-pop  340ms cubic-bezier(.34,1.56,.64,1) both,
+             checkin-rock 440ms ease-in-out 340ms 1 both;
 }
 .checkin-spark {
   position: absolute; left: 50%; top: 50%;
   width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
   border-radius: 9999px;
-  animation: checkin-spark 900ms ease-out var(--d) both;
+  animation: checkin-spark 620ms ease-out var(--d) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .checkin-spark { display: none; }
@@ -179,8 +185,11 @@ export default function DailyCheckIn() {
       setBusy(false);
       // Hold the celebration, then fade the whole dialog rather than cutting
       // it: a modal that vanishes on a frame reads as a crash, not an ending.
-      window.setTimeout(() => setLeaving(true), 1780);
-      window.setTimeout(() => setOpen(false), 2230);
+      // Face settles at 780ms. Start fading then; gone a little after a
+      // second, which is about as long as a gesture like this can hold
+      // somebody's patience when they came here to open a dashboard.
+      window.setTimeout(() => setLeaving(true), 800);
+      window.setTimeout(() => setOpen(false), 1150);
     }
   }, []);
 
@@ -190,11 +199,11 @@ export default function DailyCheckIn() {
 
   return (
     <div className={`fixed inset-0 z-[80] flex items-center justify-center bg-navy/30
-                     backdrop-blur-[2px] px-4 transition-opacity duration-400
+                     backdrop-blur-[2px] px-4 transition-opacity duration-300
                      ${leaving ? "opacity-0" : "opacity-100"}`}
          role="dialog" aria-modal="true" aria-label="How are you today?">
       <div className={`w-full max-w-lg rounded-2xl bg-white shadow-xl ring-1 ring-slate-200
-                       overflow-hidden transition-transform duration-400
+                       overflow-hidden transition-transform duration-300
                        ${leaving ? "scale-95" : "scale-100"}`}>
         <style>{CELEBRATION_CSS}</style>
         {chosen ? (
