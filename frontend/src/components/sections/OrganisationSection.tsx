@@ -389,7 +389,7 @@ export default function OrganisationSection() {
           </Card>
 
           <UnitPanel
-            detail={detail} busy={detailBusy} mayManage={mayManage}
+            detail={detail} busy={detailBusy} mayManage={mayManage} chart={chart}
             onChanged={(msg) => { setNotice(msg); void refresh(); }}
             onError={setError}
             onMovePost={mayManage ? (postId) => {
@@ -525,7 +525,8 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
 }
 
 /* ── One department ──────────────────────────────────────────────────────── */
-function UnitPanel({ detail, busy, mayManage, onChanged, onError, onMovePost }: {
+function UnitPanel({ detail, busy, mayManage, chart, onChanged, onError, onMovePost }: {
+  chart: ChartPost[];
   onMovePost?: (postId: number) => void;
   detail: UnitDetail | null; busy: boolean; mayManage: boolean;
   onChanged: (msg: string) => void; onError: (msg: string) => void;
@@ -822,7 +823,8 @@ function UnitPanel({ detail, busy, mayManage, onChanged, onError, onMovePost }: 
       )}
       {addingPost && (
         <PostDialog
-          unitId={u.org_unit_id} unitName={u.name} onClose={() => setAddingPost(false)}
+          unitId={u.org_unit_id} unitName={u.name} chart={chart}
+          onClose={() => setAddingPost(false)}
           onDone={(msg) => { setAddingPost(false); onChanged(msg); }} onError={onError}
         />
       )}
@@ -955,8 +957,8 @@ function HolderDialog({ post, onClose, onDone, onError }: {
 }
 
 /* ── New post ────────────────────────────────────────────────────────────── */
-function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
-  unitId: number; unitName: string; onClose: () => void;
+function PostDialog({ unitId, unitName, chart, onClose, onDone, onError }: {
+  unitId: number; unitName: string; chart: ChartPost[]; onClose: () => void;
   onDone: (msg: string) => void; onError: (m: string) => void;
 }) {
   const [title, setTitle] = useState("");
@@ -964,13 +966,40 @@ function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
   const [remarks, setRemarks] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // A post with no reporting line is created, saved, and then never drawn:
+  // the chart walks down from the root and simply never reaches it. It looked
+  // exactly like the button not working. So the line is asked for here, and
+  // it defaults to this department's own head, which is the answer almost
+  // every time somebody adds a post from a department page.
+  const head = useMemo(
+    () => chart.find((c) => c.org_unit_id === unitId
+                         && (c.post_type === "DEPARTMENT_HEAD"
+                             || c.post_type === "SITE_HEAD")),
+    [chart, unitId]);
+  const [parent, setParent] = useState<string>(head ? String(head.post_id) : "");
+  useEffect(() => { if (head && !parent) setParent(String(head.post_id)); },
+            [head, parent]);
+
+  const options = useMemo(
+    () => [...chart].sort((a, b) => {
+      // This department first: it is nearly always the answer, and scrolling
+      // 134 posts to find your own head is its own small insult.
+      const mine = (c: ChartPost) => (c.org_unit_id === unitId ? 0 : 1);
+      return mine(a) - mine(b)
+        || (a.person ?? a.title).localeCompare(b.person ?? b.title);
+    }), [chart, unitId]);
+
   const save = async () => {
     setBusy(true);
     try {
       await api.post("/organisation/posts", {
         org_unit_id: unitId, title: title.trim(), post_type: type, remarks,
+        reports_to_post_id: parent ? Number(parent) : null,
       });
-      onDone("Post created. Assign somebody to it when you are ready.");
+      onDone(parent
+        ? "Post created. Assign somebody to it when you are ready."
+        : "Post created with no reporting line, so it will not appear on the "
+          + "chart until you give it one.");
     } catch (e) { onError(errorOf(e, "Could not create that post.")); }
     finally { setBusy(false); }
   };
@@ -986,6 +1015,19 @@ function PostDialog({ unitId, unitName, onClose, onDone, onError }: {
           <select value={type} onChange={(e) => setType(e.target.value)} className={inputClass}>
             {Object.entries(POST_LABEL).map(([v, l]) => (
               <option key={v} value={v}>{l}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Reports to" required
+               hint="Without this the post is saved but never drawn — the chart is built by walking down from the top.">
+          <select value={parent} onChange={(e) => setParent(e.target.value)}
+                  className={inputClass}>
+            <option value="">Nobody yet — it will not appear on the chart</option>
+            {options.map((c) => (
+              <option key={c.post_id} value={c.post_id}>
+                {(c.person ?? "Vacant")} — {c.title}
+                {c.org_unit_id === unitId ? "" : ` · ${c.unit}`}
+              </option>
             ))}
           </select>
         </Field>

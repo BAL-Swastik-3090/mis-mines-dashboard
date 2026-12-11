@@ -230,7 +230,7 @@ function Card({ p, kids, onOpen, onSelect, fnShown, parentLabel,
 
 export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch,
                                       onEditPost }: Props) {
-  const { byId, kids, root } = useMemo(() => {
+  const { byId, kids, root, adrift } = useMemo(() => {
     const byId = new Map(posts.map((p) => [p.post_id, p]));
     const kids = new Map<number, ChartPost[]>();
     posts.forEach((p) => {
@@ -244,9 +244,19 @@ export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch,
       l.sort((a, b) => (a.person ? 0 : 1) - (b.person ? 0 : 1) ||
                        (a.person ?? a.title).localeCompare(b.person ?? b.title));
     }
-    const root = posts.find((p) => p.reports_to_post_id === null ||
-                                   !byId.has(p.reports_to_post_id));
-    return { byId, kids, root };
+    // There should be one post hanging off nothing. When there are more --
+    // a post saved without a reporting line makes a second -- taking the
+    // first in the list is how the whole chart collapses onto a new clerk in
+    // Accounts, because the list is ordered by unit name. Take the one that
+    // actually holds the organisation instead.
+    const size = (id: number): number =>
+      (kids.get(id) ?? []).reduce((n, c) => n + 1 + size(c.post_id), 0);
+    const adrift = posts.filter((p) => p.reports_to_post_id === null
+                                    || !byId.has(p.reports_to_post_id));
+    const root = adrift.length > 1
+      ? adrift.reduce((best, p) => (size(p.post_id) > size(best.post_id) ? p : best))
+      : adrift[0];
+    return { byId, kids, root, adrift };
   }, [posts]);
 
   const [focus, setFocus] = useState<number | null>(null);
@@ -287,6 +297,19 @@ export default function OrgExplorer({ posts, onSelect, opensOn, onAddBranch,
 
   return (
     <div className="px-4 pb-6">
+      {/* Named, not swallowed. A branch the chart cannot reach is still in
+          the database and still somebody's post. */}
+      {adrift.length > 1 && (
+        <div className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-[11.5px] text-amber-900">
+          <strong>{adrift.length - 1} post{adrift.length > 2 ? "s" : ""} not
+          connected to the chart.</strong>{" "}
+          {adrift.filter((a) => a.post_id !== root.post_id)
+                 .map((a) => `${a.title} · ${a.unit}`).join(", ")}
+          {" — "}give {adrift.length > 2 ? "them" : "it"} a reporting line and
+          {adrift.length > 2 ? " they" : " it"} will be drawn.
+        </div>
+      )}
+
       {chain.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center gap-1 text-[11px]">
           <button type="button" onClick={() => root && setFocus(root.post_id)}

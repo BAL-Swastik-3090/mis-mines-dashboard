@@ -349,6 +349,13 @@ def chart(request: Request,
     seats = [r for r in rows if not r["is_body"]]
     held = sum(1 for r in seats if r["person"])
 
+    # Posts hanging off nothing. There should be exactly one — the top — and
+    # any others are branches the chart cannot reach from it. Counted and
+    # returned rather than left for somebody to notice.
+    ids = {r["post_id"] for r in rows}
+    adrift = [r for r in rows
+              if r["reports_to_post_id"] is None or r["reports_to_post_id"] not in ids]
+
     # The post the chart should open on. Not the root: the root is the Board,
     # and this is the mine's dashboard — somebody opening it wants the mine,
     # with the company above it reachable rather than in the way.
@@ -372,6 +379,7 @@ def chart(request: Request,
             "outside_the_mine": sum(1 for r in rows if r["unit_scope"] != "MINE"),
             "functional_lines": sum(
                 1 for r in rows if r["functional_reports_to_post_id"]),
+            "disconnected": max(0, len(adrift) - 1),
         },
     }
 

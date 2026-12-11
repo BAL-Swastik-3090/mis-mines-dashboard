@@ -68,7 +68,7 @@ const TYPE_LABEL: Record<string, string> = {
 };
 
 export default function PeopleChart({ posts, selected, onSelect }: Props) {
-  const { roots, kids, descendants } = useMemo(() => {
+  const { roots, kids, descendants, main } = useMemo(() => {
     const ids = new Set(posts.map((p) => p.post_id));
     const kids = new Map<number | null, ChartPost[]>();
     posts.forEach((p) => {
@@ -94,7 +94,13 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
       return n;
     };
     posts.forEach((p) => count(p.post_id));
-    return { roots: kids.get(null) ?? [], kids, descendants };
+    // The tree draws every root, so a disconnected post does appear here --
+    // but silently, as a second top, which reads as a second organisation.
+    const roots = kids.get(null) ?? [];
+    const main = roots.reduce<ChartPost | null>(
+      (best, r) => (!best || (descendants.get(r.post_id) ?? 0)
+                           > (descendants.get(best.post_id) ?? 0) ? r : best), null);
+    return { roots, kids, descendants, main };
   }, [posts]);
 
   // Open to the department heads, closed below. Anything deeper is a click.
@@ -225,6 +231,15 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
 
   return (
     <div className="pb-4">
+      {roots.length > 1 && main && (
+        <div className="mx-4 mt-2 rounded-lg bg-amber-50 px-3 py-2 text-[11.5px]
+                        text-amber-900">
+          <strong>{roots.length - 1} post{roots.length > 2 ? "s" : ""} not connected
+          to the chart</strong> — shown below as {roots.length > 2 ? "extra tops"
+          : "a second top"}, which is not what {roots.length > 2 ? "they are" : "it is"}.
+          Give {roots.length > 2 ? "them" : "it"} a reporting line.
+        </div>
+      )}
       <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 border-b
                       border-border-light px-4 py-2 text-[10.5px] text-txt-muted">
         <span className="inline-flex items-center gap-1">
