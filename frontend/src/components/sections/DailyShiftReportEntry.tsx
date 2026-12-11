@@ -209,7 +209,13 @@ export default function DailyShiftReportEntry({
   }), [f]);
 
   const cell = useCallback((u: number, fld: string) => typed[ck(u, fld)] ?? stored[ck(u, fld)] ?? "", [typed, stored]);
-  const rep = (k: "shift_incharge" | "remarks") => typedRep[k] ?? storedRep[k];
+  // REMARKS: the shift's own remark once one is saved; until then the box
+  // starts from the sheet's fixed REMARKS:- line (dsr_setting, migration 162),
+  // which the entry person may edit for this shift. Saving stores it on the
+  // shift only — the fixed line under every other shift is unchanged.
+  const baseRep = (k: "shift_incharge" | "remarks") =>
+    k === "remarks" ? (storedRep.remarks || (f?.fixed_remark ?? "")) : storedRep[k];
+  const rep = (k: "shift_incharge" | "remarks") => typedRep[k] ?? baseRep(k);
   const num = useCallback((u: number, fld: string) => {
     const v = cell(u, fld).trim();
     return v !== "" && !Number.isNaN(Number(v)) ? Number(v) : null;
@@ -267,7 +273,7 @@ export default function DailyShiftReportEntry({
   }, [eqUnits, dmUnits, eqCols, dmCols, cellProblem, lossTotal, shiftHours, tol]);
 
   const cellChanges = useMemo(() => Object.keys(typed).filter((k) => typed[k].trim() !== (stored[k] ?? "")), [typed, stored]);
-  const repChanges = (["shift_incharge", "remarks"] as const).filter((k) => typedRep[k] != null && typedRep[k]!.trim() !== storedRep[k]);
+  const repChanges = (["shift_incharge", "remarks"] as const).filter((k) => typedRep[k] != null && typedRep[k]!.trim() !== baseRep(k).trim());
   const changes = cellChanges.length + repChanges.length;
   const canSave = canEdit && !busy && invalid.length === 0 && changes > 0;
 
@@ -714,19 +720,10 @@ export default function DailyShiftReportEntry({
             )}
 
             {/* ── remarks: the sheet's REMARKS:- box, centred under the sheet.
-                 The line is the same under every shift (dsr_setting, migration 162);
-                 before 162 is applied the per-shift box below stands in. ── */}
-            {f.fixed_remark != null ? (
-            <div className="flex justify-center pt-4">
-              <div className="w-full max-w-[640px] rounded-md border border-[#bfbfbf] bg-white shadow-sm px-3 py-2">
-                <span className="block font-bold text-[12px] text-[#0b2545] tracking-wide">REMARKS:-</span>
-                <p className="mt-0.5 text-[12px] font-bold text-navy whitespace-pre-line break-words">{f.fixed_remark}</p>
-              </div>
-            </div>
-            ) : (
+                 Editable per shift; it starts from the fixed line (see baseRep). ── */}
             <div className="flex justify-center pt-4">
               <label className={`block w-full max-w-[640px] rounded-md border shadow-sm px-3 py-2 transition-colors
-                                 ${typedRep.remarks != null && typedRep.remarks.trim() !== storedRep.remarks
+                                 ${typedRep.remarks != null && typedRep.remarks.trim() !== baseRep("remarks").trim()
                                    ? "bg-[#fff8d6] border-[#e6c35c]" : "bg-white border-[#bfbfbf] focus-within:border-[#217346]"}`}>
                 <span className="block font-bold text-[12px] text-[#0b2545] tracking-wide">REMARKS:-</span>
                 <textarea value={rep("remarks")} disabled={!canEdit} maxLength={4000}
@@ -735,7 +732,6 @@ export default function DailyShiftReportEntry({
                           className="block w-full mt-0.5 bg-transparent text-[12px] font-bold text-navy outline-none resize-none" />
               </label>
             </div>
-            )}
 
             <datalist id="dsr-parties">{f.suggest.parties.map((x) => <option key={x} value={x} />)}</datalist>
             <datalist id="dsr-locations">{f.suggest.locations.map((x) => <option key={x} value={x} />)}</datalist>
