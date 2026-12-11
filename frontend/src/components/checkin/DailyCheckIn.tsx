@@ -56,6 +56,63 @@ const FACE: Record<string, { emoji: string; ring: string; bg: string }> = {
  *  the prompt reappearing on every navigation after they closed it. */
 const SKIP_KEY = "checkin-skipped";
 
+/** Where each spark flies and what colour it is. Fixed rather than random so
+ *  the burst is the same every time -- a celebration that looks different on
+ *  each tap reads as a glitch, and two people comparing screens should see the
+ *  same thing. Twelve points on a circle, nudged so it is not a clock face. */
+const SPARKS = [
+  { dx:  0, dy: -46, delay:  0, colour: "#f59e0b" },
+  { dx: 24, dy: -39, delay: 40, colour: "#10b981" },
+  { dx: 41, dy: -21, delay: 80, colour: "#3b82f6" },
+  { dx: 46, dy:   3, delay: 20, colour: "#f43f5e" },
+  { dx: 38, dy:  26, delay: 60, colour: "#8b5cf6" },
+  { dx: 19, dy:  42, delay:  0, colour: "#f59e0b" },
+  { dx: -4, dy:  46, delay: 90, colour: "#10b981" },
+  { dx:-26, dy:  38, delay: 30, colour: "#3b82f6" },
+  { dx:-42, dy:  19, delay: 70, colour: "#f43f5e" },
+  { dx:-46, dy:  -5, delay: 10, colour: "#8b5cf6" },
+  { dx:-36, dy: -28, delay: 50, colour: "#f59e0b" },
+  { dx:-17, dy: -43, delay: 85, colour: "#10b981" },
+];
+
+/** Scoped by class name rather than written as Tailwind arbitrary values,
+ *  because keyframes cannot be expressed in utilities and a one-off animation
+ *  does not earn a place in the shared config.
+ *
+ *  prefers-reduced-motion is honoured properly: the sparks are removed and the
+ *  face simply appears. Something that pops, spins and throws confetti at
+ *  somebody who has asked their machine to stop doing that is not a
+ *  celebration, it is a problem. */
+const CELEBRATION_CSS = `
+@keyframes checkin-pop {
+  0%   { transform: scale(0.3); opacity: 0; }
+  55%  { transform: scale(1.18); opacity: 1; }
+  75%  { transform: scale(0.94); }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes checkin-spark {
+  0%   { transform: translate(0,0) scale(0.4); opacity: 0; }
+  25%  { opacity: 1; }
+  100% { transform: translate(var(--dx), var(--dy)) scale(0.9); opacity: 0; }
+}
+@keyframes checkin-rise {
+  0%   { transform: translateY(7px); opacity: 0; }
+  100% { transform: translateY(0);   opacity: 1; }
+}
+.checkin-pop   { animation: checkin-pop 620ms cubic-bezier(.34,1.56,.64,1) both; }
+.checkin-rise  { animation: checkin-rise 420ms ease-out 260ms both; }
+.checkin-spark {
+  position: absolute; left: 50%; top: 50%;
+  width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px;
+  border-radius: 9999px;
+  animation: checkin-spark 900ms ease-out var(--d) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .checkin-spark { display: none; }
+  .checkin-pop, .checkin-rise { animation: none; opacity: 1; transform: none; }
+}
+`;
+
 export default function DailyCheckIn() {
   const user = useAuth((s) => s.user);
   const [open, setOpen]       = useState(false);
@@ -63,6 +120,8 @@ export default function DailyCheckIn() {
   const [day, setDay]         = useState<string | null>(null);
   const [busy, setBusy]       = useState(false);
   const [done, setDone]       = useState<string | null>(null);
+  const [chosen, setChosen]   = useState<string | null>(null);
+  const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
     if (!user) return;
@@ -88,14 +147,21 @@ export default function DailyCheckIn() {
 
   const answer = useCallback(async (state: string) => {
     setBusy(true);
+    // The face goes up BEFORE the request comes back. A tap that does nothing
+    // for 300ms gets tapped again, and the second tap lands on whichever
+    // option has moved under the finger by then.
+    setChosen(state);
     try {
       const r = await api.post("/checkin", { state });
       setDone(r.data?.message ?? "Thanks.");
-      window.setTimeout(() => setOpen(false), 2200);
     } catch {
-      setOpen(false);     // an unreachable server must never trap anybody
+      setDone("Thanks.");  // an unreachable server must never trap anybody
     } finally {
       setBusy(false);
+      // Hold the celebration, then fade the whole dialog rather than cutting
+      // it: a modal that vanishes on a frame reads as a crash, not an ending.
+      window.setTimeout(() => setLeaving(true), 1700);
+      window.setTimeout(() => setOpen(false), 2150);
     }
   }, []);
 
@@ -104,15 +170,37 @@ export default function DailyCheckIn() {
   const first = (user?.name ?? "").trim().split(/\s+/)[0] ?? "";
 
   return (
-    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-navy/30
-                    backdrop-blur-[2px] px-4"
+    <div className={`fixed inset-0 z-[80] flex items-center justify-center bg-navy/30
+                     backdrop-blur-[2px] px-4 transition-opacity duration-400
+                     ${leaving ? "opacity-0" : "opacity-100"}`}
          role="dialog" aria-modal="true" aria-label="How are you today?">
-      <div className="w-full max-w-lg rounded-2xl bg-white shadow-xl ring-1 ring-slate-200
-                      overflow-hidden">
-        {done ? (
-          <div className="px-7 py-10 text-center">
-            <div className="text-4xl mb-3">🙏</div>
-            <p className="text-[15px] font-semibold text-navy">{done}</p>
+      <div className={`w-full max-w-lg rounded-2xl bg-white shadow-xl ring-1 ring-slate-200
+                       overflow-hidden transition-transform duration-400
+                       ${leaving ? "scale-95" : "scale-100"}`}>
+        <style>{CELEBRATION_CSS}</style>
+        {chosen ? (
+          // THE CELEBRATION. The face they picked comes back bigger, with a
+          // ring of sparks thrown outward from behind it. Everything here is
+          // CSS keyframes rather than a library: it runs once, for under two
+          // seconds, and a dependency for that would outlive the animation by
+          // several years.
+          <div className="relative px-7 py-11 text-center overflow-hidden">
+            <div className="relative mx-auto mb-4 h-[76px] w-[76px]">
+              {SPARKS.map((sp, i) => (
+                <span key={i} aria-hidden
+                      className="checkin-spark"
+                      style={{ "--dx": `${sp.dx}px`, "--dy": `${sp.dy}px`,
+                               "--d": `${sp.delay}ms`,
+                               background: sp.colour } as React.CSSProperties} />
+              ))}
+              <span className="checkin-pop absolute inset-0 flex items-center
+                               justify-center text-[58px] leading-none">
+                {(FACE[chosen] ?? { emoji: "🙂" }).emoji}
+              </span>
+            </div>
+            <p className="checkin-rise text-[15px] font-semibold text-navy">
+              {done ?? "Thanks."}
+            </p>
           </div>
         ) : (
           <>
