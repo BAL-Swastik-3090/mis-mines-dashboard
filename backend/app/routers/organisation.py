@@ -19,6 +19,7 @@ still name the person who was accountable when it was raised.
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
@@ -107,7 +108,7 @@ def units(request: Request,
                AND p.post_type IN ('DEPARTMENT_HEAD', 'SITE_HEAD')
         )
         SELECT u.org_unit_id, u.code, u.name, u.parent_id, u.unit_type,
-               u.status, u.purpose, u.sort_order,
+               u.status, u.purpose, u.sort_order, u.scope,
                pl.code AS plant_code, pl.name AS plant_name,
                COALESCE(c.people, 0) AS people,
                hd.post_id, hd.post_title, hd.holding_id, hd.person AS head_name,
@@ -573,9 +574,36 @@ def create_unit(request: Request, body: dict = Body(...),
 def update_unit(unit_id: int, request: Request, body: dict = Body(...),
                 db: Session = Depends(get_db),
                 pg: Session = Depends(get_minehub_db)) -> dict:
-    """Rename, re-parent, restate the purpose. The code is not editable —
-    other tables and other systems quote it."""
+    """Change anything about a unit: name, code, kind, arm, parent, purpose.
+
+    The code IS editable, which it was not before. Nothing looks a unit up by
+    a particular code at runtime — the only two places that touch it are
+    checking a new one is free — so refusing the edit was protecting a rule
+    that did not exist, and leaving HR with a department permanently named
+    after whatever the September import called it.
+
+    What does quote codes is migration files, which have already run, and any
+    migration written later. So a rename is allowed and validated, not
+    silently blocked; the dialog says what the code is for.
+    """
     _require(db, request, MANAGE)
+
+    code = (body.get("code") or "").strip().upper()
+    if "code" in body:
+        if not code:
+            raise HTTPException(400, "A department needs a code.")
+        if not re.fullmatch(r"[A-Z0-9_]{2,40}", code):
+            raise HTTPException(400, "A code is 2-40 characters: capitals, "
+                                     "numbers and underscores only.")
+        clash = pg.execute(text("""SELECT name FROM org_unit
+                                    WHERE code = :c AND org_unit_id <> :id"""),
+                           {"c": code, "id": unit_id}).scalar()
+        if clash:
+            raise HTTPException(409, f"{clash} already uses that code.")
+
+    scope = (body.get("scope") or "").strip().upper()
+    if scope and scope not in ("MINE", "PLANT", "CORPORATE", "SHARED"):
+        raise HTTPException(400, "scope must be MINE, PLANT, CORPORATE or SHARED.")
 
     if body.get("parent_id") == unit_id:
         raise HTTPException(400, "A unit cannot report to itself.")
@@ -599,6 +627,8 @@ def update_unit(unit_id: int, request: Request, body: dict = Body(...),
     pg.execute(text("""
         UPDATE org_unit
            SET name      = COALESCE(NULLIF(:n, ''), name),
+               code      = COALESCE(NULLIF(:c, ''), code),
+               scope     = COALESCE(NULLIF(:sc, ''), scope),
                parent_id = CASE WHEN :set_parent THEN :p ELSE parent_id END,
                unit_type = COALESCE(:t, unit_type),
                plant_id  = CASE WHEN :set_plant THEN :pl ELSE plant_id END,
@@ -608,6 +638,7 @@ def update_unit(unit_id: int, request: Request, body: dict = Body(...),
                updated_at = now()
          WHERE org_unit_id = :id
     """), {"id": unit_id, "n": (body.get("name") or "").strip(),
+           "c": code, "sc": scope,
            "set_parent": "parent_id" in body, "p": body.get("parent_id"),
            "t": unit_type, "set_plant": "plant_id" in body, "pl": body.get("plant_id"),
            "set_purpose": "purpose" in body, "pu": (body.get("purpose") or "").strip(),

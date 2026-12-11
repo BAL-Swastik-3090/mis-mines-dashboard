@@ -27,6 +27,7 @@ import OrgExplorer from "@/components/organisation/OrgExplorer";
 import PresentationChart from "@/components/organisation/PresentationChart";
 import AddBranchDialog, { type BranchAnchor } from "@/components/organisation/AddBranchDialog";
 import EditPostDialog from "@/components/organisation/EditPostDialog";
+import EditUnitDialog from "@/components/organisation/EditUnitDialog";
 import {
   Building2, Check, ChevronRight, CircleAlert, Crown, ListTree, Loader2,
   MousePointerClick, Network, Presentation, Rows3,
@@ -48,6 +49,7 @@ interface ProposedHead {
 interface Unit {
   org_unit_id: number; code: string; name: string; parent_id: number | null;
   unit_type: string; status: string; purpose: string | null; sort_order: number;
+  scope: string | null;
   plant_code: string | null; plant_name: string | null;
   people: number; posts: number; accountabilities: number;
   vacancies: number; vacancy_oldest_days: number | null;
@@ -175,6 +177,9 @@ export default function OrganisationSection() {
   const [editPost, setEditPost] = useState<ChartPost | null>(null);
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [editUnit, setEditUnit] = useState<Unit | null>(null);
+  const [unitBusy, setUnitBusy] = useState(false);
+  const [unitError, setUnitError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -392,6 +397,9 @@ export default function OrganisationSection() {
             detail={detail} busy={detailBusy} mayManage={mayManage} chart={chart}
             onChanged={(msg) => { setNotice(msg); void refresh(); }}
             onError={setError}
+            onEditUnit={mayManage ? (u) => {
+              setUnitError(null); setEditUnit(u);
+            } : undefined}
             onMovePost={mayManage ? (postId) => {
               // The chart list is where the reporting-line picker gets its
               // candidates, so a post the chart has not loaded cannot be
@@ -437,6 +445,31 @@ export default function OrganisationSection() {
             } catch (e) {
               setBranchError(errorOf(e, "Could not add the post."));
             } finally { setBranchBusy(false); }
+          }} />
+      )}
+
+      {editUnit && (
+        <EditUnitDialog
+          unit={{
+            org_unit_id: editUnit.org_unit_id, name: editUnit.name,
+            code: editUnit.code, unit_type: editUnit.unit_type,
+            scope: editUnit.scope ?? "MINE", parent_id: editUnit.parent_id,
+            purpose: editUnit.purpose ?? null, status: editUnit.status ?? "ACTIVE",
+          }}
+          units={units} busy={unitBusy} error={unitError}
+          onCancel={() => { setEditUnit(null); setUnitError(null); }}
+          onSave={async (body) => {
+            setUnitBusy(true); setUnitError(null);
+            try {
+              const id = editUnit.org_unit_id;
+              await api.patch(`/organisation/units/${id}`, body);
+              setEditUnit(null);
+              setNotice("Department updated.");
+              await load();
+              if (selected === id) await loadDetail(id);
+            } catch (e) {
+              setUnitError(errorOf(e, "Could not save that."));
+            } finally { setUnitBusy(false); }
           }} />
       )}
 
@@ -525,9 +558,11 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
 }
 
 /* ── One department ──────────────────────────────────────────────────────── */
-function UnitPanel({ detail, busy, mayManage, chart, onChanged, onError, onMovePost }: {
+function UnitPanel({ detail, busy, mayManage, chart, onChanged, onError, onMovePost,
+                    onEditUnit }: {
   chart: ChartPost[];
   onMovePost?: (postId: number) => void;
+  onEditUnit?: (u: Unit) => void;
   detail: UnitDetail | null; busy: boolean; mayManage: boolean;
   onChanged: (msg: string) => void; onError: (msg: string) => void;
 }) {
@@ -584,12 +619,22 @@ function UnitPanel({ detail, busy, mayManage, chart, onChanged, onError, onMoveP
               <div className="flex flex-wrap items-center gap-2 mt-2">
                 <Chip tone="slate" dot={false}>{u.code}</Chip>
                 <Chip tone="indigo" dot={false}>{u.unit_type.toLowerCase()}</Chip>
+                {u.scope && u.scope !== "MINE" && (
+                  <Chip tone="amber" dot={false}>{u.scope.toLowerCase()}</Chip>
+                )}
                 {u.parent_name && <Chip tone="slate" dot={false}>under {u.parent_name}</Chip>}
                 {u.plant_name && <Chip tone="teal" dot={false}>{u.plant_name}</Chip>}
                 <Chip tone="navy" dot={false}>{detail.people.length} people</Chip>
               </div>
             </div>
-            {busy && <Loader2 className="w-4 h-4 animate-spin text-txt-light mt-1" />}
+            <div className="flex items-center gap-2 shrink-0">
+              {busy && <Loader2 className="w-4 h-4 animate-spin text-txt-light mt-1" />}
+              {mayManage && onEditUnit && (
+                <Button size="sm" onClick={() => onEditUnit(u)}>
+                  <Pencil className="w-3.5 h-3.5" /> Edit
+                </Button>
+              )}
+            </div>
           </div>
 
           {/* Purpose. Free text on purpose: what a department is for is not
