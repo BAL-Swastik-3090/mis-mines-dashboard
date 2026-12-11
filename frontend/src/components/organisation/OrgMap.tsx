@@ -27,11 +27,12 @@
  */
 
 import React, { useMemo } from "react";
-import { Building2, UserRound, UserRoundX, CircleHelp } from "lucide-react";
+import { Building2, UserRound, UserRoundX, CircleHelp, BriefcaseBusiness } from "lucide-react";
 
 export interface MapUnit {
   org_unit_id: number; name: string; code: string; parent_id: number | null;
   people: number; posts: number;
+  vacancies?: number; vacancy_oldest_days?: number | null;
   head_name: string | null; head_confirmed: boolean;
   proposed_head?: { name?: string | null } | null;
 }
@@ -81,6 +82,17 @@ function Box({ u, selected, onSelect }: { u: MapUnit } & Omit<Props, "units">) {
         {u.people} {u.people === 1 ? "person" : "people"}
         {u.posts > 0 ? ` · ${u.posts} post${u.posts === 1 ? "" : "s"}` : ""}
       </p>
+      {/* The count says there is a gap. The age is what makes anybody act on
+          it, so it is on the box rather than a tab away. */}
+      {(u.vacancies ?? 0) > 0 && (
+        <p className="mt-1 flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5
+                      text-[10px] font-semibold text-amber-700">
+          <BriefcaseBusiness className="w-3 h-3 shrink-0" />
+          {u.vacancies} vacant
+          {typeof u.vacancy_oldest_days === "number" && u.vacancy_oldest_days > 0
+            ? ` · ${u.vacancy_oldest_days}d` : ""}
+        </p>
+      )}
     </button>
   );
 }

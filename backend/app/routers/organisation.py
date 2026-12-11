@@ -101,6 +101,17 @@ def units(request: Request,
                  WHERE p2.org_unit_id = u.org_unit_id AND p2.status = 'ACTIVE') AS posts,
                (SELECT count(*) FROM org_accountability a
                  WHERE a.org_unit_id = u.org_unit_id AND a.status = 'ACTIVE') AS accountabilities,
+               -- Open vacancies, and how long the longest-standing has been
+               -- open. The count says there is a gap; the age is what makes
+               -- anybody do something about it.
+               (SELECT count(*) FROM org_post_vacancy v
+                  JOIN org_post vp ON vp.post_id = v.post_id
+                 WHERE vp.org_unit_id = u.org_unit_id
+                   AND v.status NOT IN ('FILLED', 'DROPPED')) AS vacancies,
+               (SELECT max(CURRENT_DATE - v.vacant_since) FROM org_post_vacancy v
+                  JOIN org_post vp ON vp.post_id = v.post_id
+                 WHERE vp.org_unit_id = u.org_unit_id
+                   AND v.status NOT IN ('FILLED', 'DROPPED')) AS vacancy_oldest_days,
                (SELECT string_agg(s.external_label, ' | ' ORDER BY s.external_label)
                   FROM org_unit_source s
                  WHERE s.org_unit_id = u.org_unit_id AND s.system = 'SAP_DEPT') AS sap_labels

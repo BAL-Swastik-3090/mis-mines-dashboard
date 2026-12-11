@@ -44,6 +44,7 @@ interface Unit {
   unit_type: string; status: string; purpose: string | null; sort_order: number;
   plant_code: string | null; plant_name: string | null;
   people: number; posts: number; accountabilities: number;
+  vacancies: number; vacancy_oldest_days: number | null;
   post_id: number | null; post_title: string | null;
   head_name: string | null; head_emp_id: string | null; head_confirmed: boolean;
   proposed_head: ProposedHead | null;
