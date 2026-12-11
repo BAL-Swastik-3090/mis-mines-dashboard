@@ -86,7 +86,11 @@ def units(request: Request,
                    -- re-read. Fall back to it only when the id resolves
                    -- nowhere, because a name is better than a bare number.
                    COALESCE(v.empname, pa.legal_name) AS person,
-                   v.designation AS person_designation,
+                   COALESCE(
+                       (SELECT e2.designation FROM party_employment e2
+                         WHERE e2.party_id = pa.party_id AND e2.valid_to IS NULL
+                         ORDER BY e2.valid_from DESC LIMIT 1),
+                       v.designation) AS person_designation,
                    -- The payroll's word on whether they still work here.
                    -- Two people were sitting in posts on this chart months
                    -- after leaving, and nothing on the screen said so.
@@ -196,10 +200,14 @@ def unit(unit_id: int, request: Request,
                (v.status = 'Withdrawn') AS person_left,
                (v.empid IS NULL AND h.emp_id IS NOT NULL) AS person_unknown,
                v.department AS person_department,
-               COALESCE(v.designation,
+               -- HR owns the mines structure; the master only knows what
+               -- payroll was told. So a designation HR maintains here wins,
+               -- and the master fills the gap when they have not set one.
+               COALESCE(
                    (SELECT e.designation FROM party_employment e
                      WHERE e.party_id = pa.party_id AND e.valid_to IS NULL
-                     ORDER BY e.valid_from DESC LIMIT 1)) AS designation
+                     ORDER BY e.valid_from DESC LIMIT 1),
+                   v.designation) AS designation
           FROM org_post p
           LEFT JOIN org_post rp ON rp.post_id = p.reports_to_post_id
           LEFT JOIN org_unit ru ON ru.org_unit_id = rp.org_unit_id
@@ -341,24 +349,50 @@ def people(request: Request,
            limit: int = Query(40, ge=1, le=200),
            db: Session = Depends(get_db),
            pg: Session = Depends(get_minehub_db)) -> list[dict]:
-    """Search for a person to put in a post. Employees first, by name or EMPID."""
+    """Search for a person to put in a post.
+
+    SEARCHES THE PAYROLL MASTER, NOT OUR COPY OF IT. This used to read
+    minehub.party, which is a September import holding 483 active people
+    against the master's 968 — so 721 people who work here could not be put
+    in any post, and whether you could be picked depended on whether you
+    happened to be in a spreadsheet three months ago.
+
+    Nothing is filtered by plant, location or cost centre, deliberately.
+    People work across the mine and the plant, and a picker that decides in
+    advance who is eligible is the same bug as the import, just better
+    disguised.
+
+    Identity — empid and name — comes from the master and is not editable
+    here. Designation and department prefer whatever HR maintains in minehub
+    and fall back to the master, because HR owns the mines structure and the
+    master only knows what payroll was told.
+    """
     _require(db, request, VIEW)
 
     return [dict(r) for r in pg.execute(text("""
-        SELECT pa.party_id, pa.legal_name AS name,
-               i.external_code AS emp_id,
-               e.designation, u.org_unit_id, u.name AS unit
-          FROM party pa
-          LEFT JOIN party_identity i ON i.party_id = pa.party_id AND i.system = 'SAP'
-          LEFT JOIN party_employment e ON e.party_id = pa.party_id AND e.valid_to IS NULL
+        SELECT v.empid::text AS emp_id,
+               v.empname     AS name,
+               pa.party_id,
+               COALESCE(e.designation, v.designation) AS designation,
+               COALESCE(u.name, v.department)         AS unit,
+               u.org_unit_id,
+               v.location,
+               (pa.party_id IS NULL) AS is_new
+          FROM balcorpdb.v_employee_master v
+          -- Joined on the SAP code, not the name: two people share a name
+          -- often enough, and a name join silently puts the wrong person in
+          -- a post.
+          LEFT JOIN party_identity i
+                 ON i.external_code = v.empid::text AND i.system = 'SAP'
+          LEFT JOIN party pa ON pa.party_id = i.party_id
+          LEFT JOIN party_employment e
+                 ON e.party_id = pa.party_id AND e.valid_to IS NULL
           LEFT JOIN org_unit u ON u.org_unit_id = e.org_unit_id
-         WHERE pa.party_type = 'PERSON' AND pa.status = 'ACTIVE'
-           AND (:q = '' OR pa.legal_name ILIKE '%' || :q || '%'
-                        OR i.external_code ILIKE :q || '%')
-           -- Cast, or Postgres cannot work out what type a bare NULL is being
-           -- compared against and refuses the whole statement.
+         WHERE v.status <> 'Withdrawn'
+           AND (:q = '' OR v.empname ILIKE '%' || :q || '%'
+                        OR v.empid::text ILIKE :q || '%')
            AND (CAST(:unit AS bigint) IS NULL OR e.org_unit_id = CAST(:unit AS bigint))
-         ORDER BY (i.external_code IS NULL), pa.legal_name
+         ORDER BY v.empname
          LIMIT :lim
     """), {"q": q.strip(), "unit": unit_id, "lim": limit}).mappings()]
 
@@ -561,6 +595,37 @@ def set_holder(post_id: int, request: Request, body: dict = Body(...),
     _require(db, request, MANAGE)
 
     party_id = body.get("party_id")
+    emp_id_in = (body.get("emp_id") or "").strip()
+
+    # The picker now offers all 968 people on the payroll, and most of them
+    # have no party row — party_id is NOT NULL, so without this they could be
+    # found and then not assigned, which is a worse screen than not finding
+    # them. Make the row on first use from the master's own name.
+    if not party_id and emp_id_in:
+        party_id = pg.execute(text("""
+            SELECT i.party_id FROM party_identity i
+             WHERE i.external_code = :e AND i.system = 'SAP' LIMIT 1
+        """), {"e": emp_id_in}).scalar()
+
+    if not party_id and emp_id_in:
+        nm = pg.execute(text("""SELECT empname FROM balcorpdb.v_employee_master
+                                 WHERE empid::text = :e AND status <> 'Withdrawn'"""),
+                        {"e": emp_id_in}).scalar()
+        if not nm:
+            raise HTTPException(400, "That employee is not on the payroll master.")
+        party_id = pg.execute(text("""
+            INSERT INTO party (party_type, legal_name, status, created_by)
+            VALUES ('PERSON', :n, 'ACTIVE', :by) RETURNING party_id
+        """), {"n": nm, "by": _actor(request)}).scalar()
+        # The SAP code is how everything else finds them again. A party row
+        # without it is a duplicate waiting to be made on the next assignment.
+        pg.execute(text("""
+            INSERT INTO party_identity (party_id, system, external_code, is_primary,
+                                        created_by)
+            VALUES (:p, 'SAP', :e, true, :by)
+            ON CONFLICT DO NOTHING
+        """), {"p": party_id, "e": emp_id_in, "by": _actor(request)})
+
     if not party_id:
         raise HTTPException(400, "Choose a person.")
     basis = (body.get("basis") or "SUBSTANTIVE").upper()
@@ -569,7 +634,7 @@ def set_holder(post_id: int, request: Request, body: dict = Body(...),
     start = body.get("valid_from") or date.today().isoformat()
     actor = _actor(request)
 
-    emp_id = pg.execute(text("""SELECT external_code FROM party_identity
+    emp_id = emp_id_in or pg.execute(text("""SELECT external_code FROM party_identity
                                  WHERE party_id = :p AND system = 'SAP'
                                  ORDER BY is_primary DESC LIMIT 1"""),
                         {"p": party_id}).scalar()

@@ -87,8 +87,12 @@ interface Gaps {
   unmapped_to_sap: { org_unit_id: number; name: string }[];
 }
 interface PersonHit {
-  party_id: number; name: string; emp_id: string | null;
+  // party_id is null for most of them: the picker offers everyone on the
+  // payroll master, and a party row is only made when somebody is actually
+  // put in a post. emp_id is what identifies them until then.
+  party_id: number | null; name: string; emp_id: string | null;
   designation: string | null; unit: string | null;
+  location: string | null; is_new: boolean;
 }
 
 /* ── Vocabulary ──────────────────────────────────────────────────────────── */
@@ -718,7 +722,7 @@ function HolderDialog({ post, onClose, onDone, onError }: {
     setBusy(true);
     try {
       await api.post(`/organisation/posts/${post.post_id}/holder`, {
-        party_id: pick.party_id, basis, valid_from: from, remarks,
+        party_id: pick.party_id, emp_id: pick.emp_id, basis, valid_from: from, remarks,
       });
       onDone(`${pick.name} now holds ${post.title}.`);
     } catch (e) { onError(errorOf(e, "Could not save that.")); }
@@ -767,13 +771,17 @@ function HolderDialog({ post, onClose, onDone, onError }: {
               </p>
             )}
             {hits.map((h) => (
-              <button key={h.party_id} onClick={() => setPick(h)}
+              <button key={h.emp_id ?? `p${h.party_id}`} onClick={() => setPick(h)}
                       className="w-full text-left px-3 py-2 flex items-center gap-2.5 hover:bg-bg-section">
                 <Avatar name={h.name} size="sm" />
                 <span className="min-w-0">
                   <span className="block text-[12.5px] font-medium text-txt-primary truncate">{h.name}</span>
                   <span className="block text-[11px] text-txt-light truncate">
-                    {[h.emp_id, h.designation, h.unit].filter(Boolean).join(" · ") || "no employment recorded"}
+                    {/* Location is shown because the picker is no longer
+                        limited to this site: somebody at the plant looks
+                        identical to somebody at the mine without it. */}
+                    {[h.emp_id, h.designation, h.unit, h.location]
+                      .filter(Boolean).join(" · ") || "no employment recorded"}
                   </span>
                 </span>
               </button>
