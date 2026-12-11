@@ -550,6 +550,52 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
     return items;
   }, [f, isHired, isElectric, carriesALoad]);
 
+  /** WHAT STOPS THIS GOING FOR APPROVAL, worked out once.
+   *
+   *  The same five rules were written in three places and agreed in none of
+   *  them: the server refused on all five, the edit-mode check tested all
+   *  five, and the sentence under "Still blank" named three. So the screen
+   *  told people a department was optional and the server then refused the
+   *  submission for exactly that -- which is how a fuel tanker came back with
+   *  "it needs a department" from a form that had said it did not.
+   *
+   *  Now the panel, the button, the warning and the refusal all read this. */
+  const blockers = useMemo(() => {
+    const need: { key: string; label: string; ok: boolean }[] = [
+      { key: "fleet_code",     label: "a fleet code",
+        ok: Boolean(f.fleet_code?.trim()) && !f.fleet_code!.startsWith("DRAFT-") },
+      { key: "asset_type_id",  label: "an equipment type",      ok: Boolean(f.asset_type_id) },
+      { key: "plant_id",       label: "a plant",                ok: Boolean(f.plant_id) },
+      { key: "org_unit_id",    label: "a department",           ok: Boolean(f.org_unit_id) },
+      { key: "owner_party_id", label: "the contractor that owns it",
+        ok: !isHired || Boolean(f.owner_party_id) },
+    ];
+    return need.filter((n) => !n.ok);
+  }, [f, isHired]);
+
+  /** Mark what is missing and put the person in front of it.
+   *
+   *  SHOW, DO NOT TAKE OVER. An earlier go at this disabled the Submit button
+   *  and offered a "fill it in" button that switched the form into edit mode.
+   *  Both were wrong. A disabled button is a dead end -- it refuses the press
+   *  and explains itself only in a tooltip, which on a touchscreen is nothing
+   *  at all -- and a screen that changes mode on its own takes the decision
+   *  away from the person who pressed the button.
+   *
+   *  So the press is allowed, the answer is a red cell where the problem is,
+   *  and Edit stays theirs to press. The marks survive the switch, so the
+   *  cell is still red when they get there. */
+  const showBlockers = useCallback((only?: string) => {
+    if (blockers.length === 0) return;
+    setInvalid(new Set(blockers.map((b) => b.key)));
+    const target = only ?? blockers[0].key;
+    window.setTimeout(() => {
+      const el = document.getElementById(FIELD_INPUT[target]);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (!reading) (el as HTMLElement | null)?.focus?.();
+    }, 60);
+  }, [blockers, reading]);
+
   const doneCount = checklist.filter((i) => i.done).length;
   const filled = Math.round((doneCount / checklist.length) * 100);
   const outstanding = checklist.filter((i) => !i.done).map((i) => i.label);
@@ -585,21 +631,12 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
     // completeness. Saving a draft takes whatever has been typed so far — the
     // rest can be filled in after a walk to the machine.
     if (then === "submit") {
-      const needed: [string, string, boolean][] = [
-        ["fleet_code",     "a fleet code",                Boolean(f.fleet_code?.trim())],
-        ["asset_type_id",  "an equipment type",           Boolean(f.asset_type_id)],
-        ["owner_party_id", "the contractor that owns it", !isHired || Boolean(f.owner_party_id)],
-        ["plant_id",       "a plant",                     Boolean(f.plant_id)],
-        ["org_unit_id",    "a department",                Boolean(f.org_unit_id)],
-      ];
-      const short = needed.filter(([, , ok]) => !ok);
-      if (short.length) {
-        setInvalid(new Set(short.map(([k]) => k)));
-        raise(`Before this can go for approval it needs ${short.map(([, t]) => t).join(", ")}. `
-            + "They are marked below. Save it as a draft meanwhile — nothing typed is lost.");
-        // Take the person to the first one; a mark they cannot see helps nobody.
-        document.getElementById(FIELD_INPUT[short[0][0]])
-          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (blockers.length) {
+        raise(`Before this can go for approval it needs `
+            + blockers.map((b) => b.label).join(", ")
+            + ". They are marked in red below. Save it as a draft meanwhile — "
+            + "nothing typed is lost.");
+        showBlockers();
         return false;
       }
       setInvalid(new Set());
@@ -938,9 +975,9 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
           <span className="font-semibold">Still blank:</span>{" "}
           {outstanding.join(" · ")}
           <span className="block text-[11.5px] text-txt-muted mt-1">
-            None of these stop you saving a draft. Only a fleet code
-            {isHired ? ", an equipment type and the contractor" : " and an equipment type"} are
-            needed to send it for approval.
+            None of these stop you saving a draft. To send it for approval it
+            needs a fleet code, an equipment type, a plant and a department
+            {isHired ? ", and the contractor that owns it" : ""}.
           </span>
         </Alert>
       )}
@@ -1738,9 +1775,54 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
                 : "A draft. It stays off the register until it is approved."}
             </p>
 
+            {/* WHAT IS MISSING, NAMED BEFORE THE BUTTON IS PRESSED -- and
+                each one a link to the cell it is talking about. Being told
+                "it needs a department" on a read-only page with no department
+                field in sight leaves the person to work out that Edit is
+                next, which section it is under, and which of the forty cells
+                it is. Pressing the name takes them to it and turns it red. */}
+            {(status === "DRAFT" || status === "SENT_BACK") && blockers.length > 0 && (
+              <div className="rounded-lg border border-amber-ring bg-amber-bg px-3 py-2.5">
+                <p className="text-[10.5px] font-bold uppercase tracking-[.1em]
+                              text-amber-dark mb-1.5">
+                  Still needed to submit
+                </p>
+                <ul className="space-y-1">
+                  {blockers.map((b) => (
+                    <li key={b.key}>
+                      <button type="button" onClick={() => showBlockers(b.key)}
+                        className="text-[12px] text-txt-primary text-left flex gap-1.5
+                                   hover:text-navy group">
+                        <span className="text-amber-dark">•</span>
+                        <span>
+                          It needs {b.label} —{" "}
+                          <span className="underline decoration-dotted
+                                           group-hover:decoration-solid">show me</span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* NOT DISABLED. The press is how somebody finds out, and a
+                button that refuses to be pressed explains itself only to a
+                mouse hovering over it. Pressing it with something missing
+                marks the cells and goes to the first. */}
             {(status === "DRAFT" || status === "SENT_BACK") && (
               <Button variant="accent" size="md" disabled={busy !== null}
-                className="w-full justify-center" onClick={() => setAsk("submit")}>
+                className="w-full justify-center"
+                onClick={() => {
+                  if (blockers.length) {
+                    raise(`Before this can go for approval it needs `
+                        + blockers.map((b) => b.label).join(", ")
+                        + ". Marked in red below — press Edit to fill it in.");
+                    showBlockers();
+                    return;
+                  }
+                  setAsk("submit");
+                }}>
                 <Send className="w-4 h-4" /> Submit for approval
               </Button>
             )}

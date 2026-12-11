@@ -1720,7 +1720,72 @@ def asset_revisions(asset_id: int, db: Session = Depends(get_minehub_db)) -> lis
     ), {"id": asset_id}).mappings().all()
 
     names = people.names_for(db, [r["changed_by"] for r in rows])
-    return [{**dict(r), "changed_by_name": names.get(r["changed_by"])} for r in rows]
+    out = [{**dict(r), "changed_by_name": names.get(r["changed_by"])} for r in rows]
+    return _name_the_ids(db, out)
+
+
+# Every field in a revision that holds a key rather than a value, and where
+# the thing it points at is named.
+_REFERENCED = {
+    "asset_type_id":     ("asset_type",   "asset_type_id",   "name"),
+    "org_unit_id":       ("org_unit",     "org_unit_id",     "name"),
+    "plant_id":          ("plant",        "plant_id",        "name"),
+    "home_location_id":  ("location",     "location_id",     "name"),
+    "owner_party_id":    ("party",        "party_id",        "display_name"),
+    "supplier_party_id": ("party",        "party_id",        "display_name"),
+    "tipper_class_id":   ("tipper_class", "tipper_class_id", "label"),
+}
+
+
+def _name_the_ids(db: Session, revisions: list[dict]) -> list[dict]:
+    """Put names where the trail recorded keys.
+
+    A HISTORY THAT READS "DEPARTMENT — TO 41" RECORDS NOTHING ANYONE CAN USE.
+    The revision is stored as the column changed and the values either side of
+    it, which for a foreign key means an integer. On the screen that became
+    "Equipment type 0 to 32" -- true, unreadable, and worse than useless to
+    the person asking what somebody changed last Tuesday.
+
+    Resolved here rather than in the browser on purpose. The form's dropdowns
+    carry only what is still selectable, so a department since closed, or a
+    contractor whose row was retired, would stay a number there forever --
+    and the old value in a history is exactly the kind of thing that gets
+    retired. Reading the lookup tables directly keeps the name even then.
+
+    An id with nothing behind it is shown as "#41" rather than silently
+    blanked: a key that points nowhere is itself worth seeing.
+    """
+    wanted: dict[str, set[int]] = {}
+    for rev in revisions:
+        for field, pair in (rev.get("changes") or {}).items():
+            if field not in _REFERENCED or not isinstance(pair, dict):
+                continue
+            for side in ("from", "to"):
+                v = pair.get(side)
+                if isinstance(v, int):
+                    wanted.setdefault(field, set()).add(v)
+    if not wanted:
+        return revisions
+
+    # One query per table, not one per id.
+    found: dict[str, dict[int, str]] = {}
+    for field, ids in wanted.items():
+        table, key, label = _REFERENCED[field]
+        rows = db.execute(
+            text(f"SELECT {key} AS id, {label} AS name FROM {table} WHERE {key} = ANY(:ids)"),
+            {"ids": list(ids)}).mappings().all()
+        found[field] = {r["id"]: r["name"] for r in rows if r["name"]}
+
+    for rev in revisions:
+        changes = rev.get("changes") or {}
+        for field, pair in changes.items():
+            if field not in found or not isinstance(pair, dict):
+                continue
+            for side in ("from", "to"):
+                v = pair.get(side)
+                if isinstance(v, int):
+                    pair[side] = found[field].get(v) or f"#{v}"
+    return revisions
 
 
 # -------------------------------------------------------------- identities

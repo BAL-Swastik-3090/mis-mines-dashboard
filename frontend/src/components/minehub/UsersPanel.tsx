@@ -26,7 +26,37 @@ interface AccessUser {
   granted_by: string | null;
 }
 interface EmployeeHit {
-  emp_id: string; name: string | null; department: string | null; designation: string | null;
+  emp_id: string; name: string | null; department: string | null;
+  designation: string | null; email?: string | null;
+}
+
+/** A person as the search found them. The address is here because the mine
+ *  has six PABITRAs and four RABINDRA PARIDAs, and a name with a department
+ *  does not always settle which one you are about to let in. */
+function Who({ hit }: { hit: EmployeeHit }) {
+  return (
+    <div className="min-w-0 flex-1">
+      <div className="text-[13px] text-txt-primary font-medium truncate">
+        {hit.name ?? hit.emp_id}
+        <span className="text-txt-light font-normal"> · {hit.emp_id}</span>
+      </div>
+      <div className="text-[11.5px] text-txt-muted truncate">
+        {[hit.designation, hit.department].filter(Boolean).join(" · ") || "—"}
+      </div>
+      {hit.email && (
+        <div className="text-[11px] text-txt-light truncate">{hit.email}</div>
+      )}
+    </div>
+  );
+}
+
+function Heading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="font-condensed text-[10px] font-bold uppercase tracking-[.14em]
+                    text-txt-light mt-4">
+      {children}
+    </div>
+  );
 }
 
 export default function UsersPanel() {
@@ -40,10 +70,23 @@ export default function UsersPanel() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // ONE BOX, BECAUSE IT IS ONE QUESTION. There were two: one searched the
+  // employee master for somebody to add, the other filtered the people who
+  // already had access. Typing a GM's employee number into the first one
+  // answered "Nobody new matches 3144" -- because he DID have access, so the
+  // picker had quietly dropped him from its own results and then reported
+  // that as nobody. The state you most want confirmed was the one state it
+  // refused to show. Now the term drives both, and the answer says which.
   const [query, setQuery] = useState("");
-  const [addQuery, setAddQuery] = useState("");
   const [hits, setHits] = useState<EmployeeHit[]>([]);
   const [searching, setSearching] = useState(false);
+  // THE PICKER HAS TO SAY WHAT IT DID. Showing 25 of 30 silently, or showing
+  // a near-spelling as though it were typed, both end with somebody deciding
+  // a colleague has no employee record. `total` is how many matched before
+  // the cut, `fuzzy` is true when nothing matched literally and these are
+  // the closest names instead.
+  const [found, setFound] = useState<{ total: number; fuzzy: boolean }>(
+    { total: 0, fuzzy: false });
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<number[]>([]);
   // "role:CODE" or "group:CODE" — a group tile filters on holding ANY of its
@@ -74,18 +117,23 @@ export default function UsersPanel() {
   }, [notice]);
 
   useEffect(() => {
-    const term = addQuery.trim();
-    if (term.length < 2) { setHits([]); return; }
+    const term = query.trim();
+    if (term.length < 2) { setHits([]); setFound({ total: 0, fuzzy: false }); return; }
     setSearching(true);
     const t = setTimeout(async () => {
       try {
         const r = await api.get("/access/employees", { params: { q: term } });
-        const have = new Set(users.map((u) => u.emp_id));
-        setHits((r.data ?? []).filter((h: EmployeeHit) => !have.has(h.emp_id)));
-      } catch { setHits([]); } finally { setSearching(false); }
+        // Everyone the master matched, whether or not they already have
+        // access. Who is which is decided below, where it can be SAID.
+        setHits(r.data?.results ?? []);
+        setFound({ total: Number(r.data?.total ?? (r.data?.results ?? []).length),
+                   fuzzy: Boolean(r.data?.fuzzy) });
+      } catch {
+        setHits([]); setFound({ total: 0, fuzzy: false });
+      } finally { setSearching(false); }
     }, 350);
     return () => clearTimeout(t);
-  }, [addQuery, users]);
+  }, [query]);
 
   const { loose, groups } = useMemo(() => splitRoleGroups(roles), [roles]);
 
@@ -143,12 +191,31 @@ export default function UsersPanel() {
     });
   }, [users, query, roleFilter, groupOf]);
 
+  /** The search, split by the thing the old screen could not say: whether
+   *  this person can already sign in. `held` carries their roles across so
+   *  the answer is not "yes" but "yes, and this is what they hold". */
+  const { already, fresh } = useMemo(() => {
+    const byId = new Map(users.map((u) => [u.emp_id, u]));
+    const already: { hit: EmployeeHit; user: AccessUser }[] = [];
+    const fresh: EmployeeHit[] = [];
+    hits.forEach((h) => {
+      const u = byId.get(h.emp_id);
+      if (u) already.push({ hit: h, user: u }); else fresh.push(h);
+    });
+    return { already, fresh };
+  }, [hits, users]);
+
   const saveRoles = async (emp_id: string, role_ids: number[]) => {
     setError(null);
     try {
       await api.put(`/access/users/${emp_id}/roles`, { role_ids });
       setNotice(`Access updated for ${emp_id}.`);
-      setEditing(null); setAddQuery(""); setHits([]);
+      // THE SEARCH STAYS. It used to be cleared along with the results, so
+      // granting access made the person you had just looked up vanish off
+      // the screen. Leaving the term alone means the row simply moves out of
+      // "cannot sign in" and into "can sign in today", which is the proof
+      // that the click did what it said.
+      setEditing(null);
       await load();
       if (emp_id === me?.emp_id) await useAuth.getState().refresh();
     } catch (e: unknown) {
@@ -224,81 +291,132 @@ export default function UsersPanel() {
         })}
       </div>
 
-      {/* Grant access */}
-      {mayManage && (
-        <Card>
-          <CardHeader title="Give someone access"
-            subtitle="The dashboard is invite-only — a person who is not listed below cannot sign in at all." />
-          <div className="p-4">
-            <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-txt-light" />
-              <input id="mh-add-user" value={addQuery} onChange={(e) => setAddQuery(e.target.value)}
-                placeholder="Search by name or employee ID…"
-                className={`${inputClass} pl-9`} />
-              {searching && <Loader2 className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-txt-light" />}
-            </div>
+      {/* Find anyone — the one search on this screen */}
+      <Card>
+        <CardHeader
+          title="Find anyone"
+          subtitle="Search every employee, whether or not they can sign in today. The dashboard is invite-only, so somebody not listed below cannot get in at all."
+          icon={Search}
+          tone="gold"
+        />
+        <div className="p-4">
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-txt-light" />
+            <input id="mh-find-user" value={query} onChange={(e) => setQuery(e.target.value)}
+              placeholder="Name, employee ID or email — try a surname on its own"
+              className={`${inputClass} pl-9 pr-9`} />
+            {searching
+              ? <Loader2 className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-txt-light" />
+              : query.trim() !== "" && (
+                  <button onClick={() => setQuery("")} aria-label="Clear the search"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-txt-light hover:text-txt-primary">
+                    <X className="w-4 h-4" />
+                  </button>)}
+          </div>
 
-            {hits.length > 0 && (
-              <ul className="mt-3 border border-border-light rounded divide-y divide-border-light overflow-hidden">
-                {hits.map((h) => (
-                  <li key={h.emp_id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 bg-bg-light">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[13px] text-txt-primary font-medium truncate">
-                        {h.name ?? h.emp_id}
-                        <span className="text-txt-light font-normal"> · {h.emp_id}</span>
-                      </div>
-                      <div className="text-[11.5px] text-txt-muted truncate">
-                        {[h.designation, h.department].filter(Boolean).join(" · ") || "—"}
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {loose.map((r) => (
-                        <Button key={r.role_id} size="sm" variant="secondary"
-                          onClick={() => saveRoles(h.emp_id, [r.role_id])}
-                          title={`Give ${h.name ?? h.emp_id} the ${r.name} role`}>
-                          <UserPlus className="w-3 h-3" />{r.name}
+          {query.trim().length >= 2 && !searching && (
+            <p className="text-[11.5px] text-txt-muted mt-2.5">
+              {hits.length === 0
+                ? `Nobody in the employee master matches “${query.trim()}”.`
+                : found.fuzzy
+                  ? "Nothing spelt exactly like that — these are the closest names."
+                  : found.total > hits.length
+                    ? `Showing ${hits.length} of ${found.total}. Add a surname or the employee ID to narrow it.`
+                    : `${hits.length} ${hits.length === 1 ? "person" : "people"} found.`}
+            </p>
+          )}
+
+          {/* ALREADY IN. This group is the whole point of merging the two
+              searches: "he has access already" is an answer, and the old
+              screen could only say "nobody". */}
+          {already.length > 0 && (
+            <>
+              <Heading>Can sign in today · {already.length}</Heading>
+              <ul className="mt-2 border border-emerald-ring rounded divide-y divide-border-light overflow-hidden">
+                {already.map(({ hit, user }) => (
+                  <li key={hit.emp_id}
+                      className="flex flex-wrap items-center gap-3 px-3 py-2.5 bg-emerald-bg/40">
+                    <Who hit={hit} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {user.roles.length === 0
+                        ? <span className="text-[11.5px] text-txt-muted">no roles</span>
+                        : user.roles.map((r) => (
+                            <span key={r.role_id}
+                              className="text-[11px] font-medium px-2 py-1 rounded bg-bg-base
+                                         border border-border-light text-txt-primary">
+                              {r.name}
+                            </span>))}
+                      {mayManage && (
+                        <Button size="sm" variant="secondary"
+                          onClick={() => { setEditing(hit.emp_id);
+                                           setDraft(user.roles.map((r) => r.role_id)); }}
+                          title={`Change what ${hit.name ?? hit.emp_id} may open`}>
+                          Change
                         </Button>
-                      ))}
-                      {/* A group cannot be granted by one click -- which forms
-                          is the whole question -- so it opens the picker and
-                          saves what comes back. */}
-                      {groups.map((g) => (
-                        <Button key={g.group_code} size="sm" variant="secondary"
-                          onClick={() => setPicker({
-                            group: g, target: h.emp_id, value: [], into: "save",
-                            label: h.name ?? h.emp_id,
-                          })}
-                          title={`Choose which forms ${h.name ?? h.emp_id} files`}>
-                          <UserPlus className="w-3 h-3" />{g.name}…
-                        </Button>
-                      ))}
+                      )}
                     </div>
                   </li>
                 ))}
               </ul>
-            )}
-            {addQuery.trim().length >= 2 && !searching && hits.length === 0 && (
-              <p className="text-[12px] text-txt-muted mt-3">
-                Nobody new matches “{addQuery.trim()}” — they may already have access.
-              </p>
-            )}
-          </div>
-        </Card>
-      )}
+            </>
+          )}
+
+          {/* NOT IN YET. Only an admin sees the grant buttons; everybody with
+              view rights still gets the answer that the person is not in. */}
+          {fresh.length > 0 && (
+            <>
+              <Heading>Cannot sign in · {fresh.length}</Heading>
+              <ul className="mt-2 border border-border-light rounded divide-y divide-border-light overflow-hidden">
+                {fresh.map((h) => (
+                  <li key={h.emp_id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 bg-bg-light">
+                    <Who hit={h} />
+                    {mayManage ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {loose.map((r) => (
+                          <Button key={r.role_id} size="sm" variant="secondary"
+                            onClick={() => saveRoles(h.emp_id, [r.role_id])}
+                            title={`Give ${h.name ?? h.emp_id} the ${r.name} role`}>
+                            <UserPlus className="w-3 h-3" />{r.name}
+                          </Button>
+                        ))}
+                        {/* A group cannot be granted by one click -- which forms
+                            is the whole question -- so it opens the picker and
+                            saves what comes back. */}
+                        {groups.map((g) => (
+                          <Button key={g.group_code} size="sm" variant="secondary"
+                            onClick={() => setPicker({
+                              group: g, target: h.emp_id, value: [], into: "save",
+                              label: h.name ?? h.emp_id,
+                            })}
+                            title={`Choose which forms ${h.name ?? h.emp_id} files`}>
+                            <UserPlus className="w-3 h-3" />{g.name}…
+                          </Button>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-[11.5px] text-txt-muted">no access</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      </Card>
 
       {/* The register */}
       <Card>
         <CardHeader
           title={`People with access · ${visible.length}${visible.length !== users.length ? ` of ${users.length}` : ""}`}
           subtitle="Roles decide what each person may open. Everything is enforced on the data, not just the menu."
-          actions={
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-txt-light" />
-              <input id="mh-filter-user" value={query} onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter…"
-                className="bg-bg-base border border-border rounded pl-8 pr-3 py-1.5 text-[12px] text-txt-primary placeholder:text-txt-light focus:outline-none focus:border-gold w-full sm:w-[320px] lg:w-[440px] xl:w-[520px]" />
-            </div>
-          }
+          /* No search of its own any more. The box above filters this table
+             as well, so there is one place to type and one set of results
+             to read, rather than two that disagree. */
+          actions={query.trim() !== "" ? (
+            <Button variant="secondary" onClick={() => setQuery("")}>
+              <X className="w-3.5 h-3.5" /> Clear “{query.trim().slice(0, 18)}”
+            </Button>
+          ) : undefined}
         />
         <div className="overflow-x-auto">
           <table className="w-full min-w-[620px]">
