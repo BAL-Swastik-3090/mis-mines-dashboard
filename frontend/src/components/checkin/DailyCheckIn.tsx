@@ -8,10 +8,11 @@
  * of fact — somebody who has not slept is a hazard in the way a machine with
  * soft brakes is a hazard, and both are knowable before the shift.
  *
- * FIVE FACES AND NOTHING ELSE. No labels, no shift, no explanation. Asked for
- * deliberately, and it costs less than it looks: the words still reach hover
- * and screen readers through title and aria-label, so the control is named
- * even where it is not captioned.
+ * FIVE FACES AND NOTHING ELSE. No labels, no shift, no explanation, and no
+ * tooltip on hover either. The word survives in exactly one place: aria-label,
+ * which never renders and is only what a screen reader announces. Without it
+ * the five options are unnamed pictures — unusable by keyboard, silent to
+ * anybody who cannot see them.
  *
  * WHAT WENT WITH THEM, so nobody has to rediscover it. The screen used to
  * promise that an answer would not touch somebody's pay, shift, attendance or
@@ -221,14 +222,16 @@ export default function DailyCheckIn() {
               {choices.map((c) => {
                 const f = FACE[c.state] ?? { emoji: "🙂", ring: "", bg: "" };
                 return (
-                  // The word is gone from the face of the button but not from
-                  // the button: title shows it on hover, aria-label is what a
-                  // screen reader announces, and without them the control is
-                  // an unnamed picture that cannot be used without a mouse or
-                  // guessed at by anybody unsure which face means which.
+                  // NO title HERE, DELIBERATELY. title is what paints the
+                  // little tooltip on hover, and the word is not wanted on
+                  // screen in any form. aria-label is the other half of that
+                  // pair and behaves nothing like it: it never renders, it is
+                  // only what a screen reader announces. Dropping it too would
+                  // leave five unnamed pictures that cannot be used without a
+                  // mouse and say nothing to somebody who cannot see them.
                   <button key={c.state} type="button" disabled={busy}
                     onClick={() => void answer(c.state)}
-                    title={c.label} aria-label={c.label}
+                    aria-label={c.label}
                     className={`flex items-center justify-center rounded-xl
                                 py-4 ring-1 ring-slate-200 transition
                                 hover:scale-105 disabled:opacity-50
