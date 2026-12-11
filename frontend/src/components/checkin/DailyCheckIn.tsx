@@ -8,17 +8,26 @@
  * of fact — somebody who has not slept is a hazard in the way a machine with
  * soft brakes is a hazard, and both are knowable before the shift.
  *
- * DESIGN RULES THIS SCREEN KEEPS, each of which is the difference between
- * real data and a table full of OK:
+ * FIVE FACES AND NOTHING ELSE. No labels, no shift, no explanation. Asked for
+ * deliberately, and it costs less than it looks: the words still reach hover
+ * and screen readers through title and aria-label, so the control is named
+ * even where it is not captioned.
+ *
+ * WHAT WENT WITH THEM, so nobody has to rediscover it. The screen used to
+ * promise that an answer would not touch somebody's pay, shift, attendance or
+ * standing with their supervisor. That paragraph was not decoration — it is
+ * the reason a person taps "Unwell" instead of "OK", and without it the
+ * honest answer and the safe answer stop being the same answer. The server
+ * still keeps every promise it made: no endpoint returns one named person's
+ * answers, and counts below five in a group are withheld. The screen simply
+ * no longer tells anybody that, so nobody answering it knows.
+ *
+ * STILL TRUE OF THIS SCREEN:
  *
  *   * It can be dismissed. A prompt that cannot be closed gets answered
  *     at random by somebody in a hurry, and a random answer is worse than a
  *     missing one because nothing marks it as noise. Dismissing asks again
  *     tomorrow, not later today.
- *
- *   * It promises what happens next, in the prompt itself. Nobody says
- *     "Unwell" to a screen that might cost them the shift. If the promise
- *     is not on screen at the moment of answering, it is not believed.
  *
  *   * It does not ask who or why. One tap and it is gone. Anything longer
  *     gets dismissed by the second week, and then the data records who is
@@ -51,7 +60,6 @@ export default function DailyCheckIn() {
   const user = useAuth((s) => s.user);
   const [open, setOpen]       = useState(false);
   const [choices, setChoices] = useState<Choice[]>([]);
-  const [shift, setShift]     = useState<string | null>(null);
   const [day, setDay]         = useState<string | null>(null);
   const [busy, setBusy]       = useState(false);
   const [done, setDone]       = useState<string | null>(null);
@@ -65,7 +73,6 @@ export default function DailyCheckIn() {
       let skipped = false;
       try { skipped = window.localStorage.getItem(SKIP_KEY) === d.day; } catch { /* private window */ }
       setChoices(d.choices ?? []);
-      setShift(d.shift ?? null);
       setDay(d.day ?? null);
       if (!d.answered && !skipped) setOpen(true);
     }).catch(() => { /* never block the dashboard over a check-in */ });
@@ -109,43 +116,51 @@ export default function DailyCheckIn() {
           </div>
         ) : (
           <>
-            <div className="px-7 pt-7 pb-2 text-center">
+            {/* The question and nothing under it. "Asked once a day" still
+                sits in the footer, which is where somebody wondering whether
+                this will interrupt them again goes looking. */}
+            <div className="px-7 pt-7 pb-1 text-center">
               <h2 className="text-[19px] font-bold text-navy">
                 {first ? `Good day, ${first}.` : "Good day."} How are you today?
               </h2>
-              <p className="mt-1.5 text-[12.5px] text-txt-muted">
-                {shift ? `Before your ${shift} shift. ` : ""}One tap, once a day.
-              </p>
             </div>
 
-            <div className="flex flex-wrap justify-center gap-2.5 px-6 py-5">
+            {/* A grid, not a wrapping flex row: five at 88px plus gaps came to
+                more than the dialog's inner width, so the fifth dropped onto a
+                line of its own and the scale read as four options and an
+                afterthought. Five equal columns at any width instead. */}
+            <div className="grid grid-cols-5 gap-2 px-5 py-5">
               {choices.map((c) => {
                 const f = FACE[c.state] ?? { emoji: "🙂", ring: "", bg: "" };
                 return (
+                  // The word is gone from the face of the button but not from
+                  // the button: title shows it on hover, aria-label is what a
+                  // screen reader announces, and without them the control is
+                  // an unnamed picture that cannot be used without a mouse or
+                  // guessed at by anybody unsure which face means which.
                   <button key={c.state} type="button" disabled={busy}
                     onClick={() => void answer(c.state)}
-                    className={`flex w-[88px] flex-col items-center gap-1.5 rounded-xl
-                                px-2 py-3.5 ring-1 ring-slate-200 transition
-                                disabled:opacity-50 ${f.ring} ${f.bg}`}>
-                    <span className="text-[30px] leading-none">{f.emoji}</span>
-                    <span className="text-[12px] font-semibold text-navy">{c.label}</span>
+                    title={c.label} aria-label={c.label}
+                    className={`flex items-center justify-center rounded-xl
+                                py-4 ring-1 ring-slate-200 transition
+                                hover:scale-105 disabled:opacity-50
+                                ${f.ring} ${f.bg}`}>
+                    <span className="text-[34px] leading-none">{f.emoji}</span>
                   </button>
                 );
               })}
             </div>
 
-            {/* THE PROMISE. Not a footnote — the reason the answer above it is
-                worth anything. Nobody taps "Unwell" at a screen that might
-                cost them the shift, so the screen has to say it will not. */}
-            <div className="border-t border-slate-100 bg-slate-50/70 px-7 py-3.5">
-              <p className="text-[11.5px] leading-relaxed text-txt-muted">
-                This is for your safety, not your record. Nobody sees your
-                answer against your name, it never affects your pay, your shift
-                or your attendance, and it is not shown to your supervisor.
-              </p>
-            </div>
-
-            <div className="flex items-center justify-between px-7 py-3">
+            {/* The paragraph that stood here promised the answer would not
+                cost anybody their pay, their shift or a word from their
+                supervisor. Removed on request for now. Worth remembering what
+                it was doing: it is the reason somebody taps "Unwell" rather
+                than "OK", and the server still keeps every promise it made --
+                no endpoint returns a named person's answers, and counts below
+                five in a group are withheld. The screen just no longer says
+                so, so nobody reading it knows. */}
+            <div className="flex items-center justify-between border-t border-slate-100
+                            px-7 py-3">
               <button type="button" onClick={skip}
                 className="text-[12px] font-semibold text-txt-muted hover:text-navy">
                 Not now
