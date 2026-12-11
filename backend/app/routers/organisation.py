@@ -470,6 +470,11 @@ def people(request: Request,
     advance who is eligible is the same bug as the import, just better
     disguised.
 
+    Each hit carries the posts that person already holds, because nothing in
+    the schema stops one person holding two and twelve people currently do.
+    Without it the picker is a trap: you fill a post, the chart draws them in
+    both places, and nothing says why.
+
     Identity — empid and name — comes from the master and is not editable
     here. Designation and department prefer whatever HR maintains in minehub
     and fall back to the master, because HR owns the mines structure and the
@@ -485,7 +490,22 @@ def people(request: Request,
                COALESCE(u.name, v.department)         AS unit,
                u.org_unit_id,
                v.location,
-               (pa.party_id IS NULL) AS is_new
+               (pa.party_id IS NULL) AS is_new,
+               -- Where they already sit. Nothing stops one person holding two
+               -- posts and twelve people currently do, so a picker that does
+               -- not say so is how a thirteenth happens: you put somebody in
+               -- a post, they appear twice on the chart, and no screen
+               -- anywhere mentions the first one.
+               COALESCE((
+                   SELECT json_agg(json_build_object(
+                              'post_id', hp.post_id,
+                              'title',   hp.title,
+                              'unit',    hu.name) ORDER BY hu.name, hp.title)
+                     FROM org_post_holding hh
+                     JOIN org_post hp ON hp.post_id = hh.post_id AND hp.status = 'ACTIVE'
+                     JOIN org_unit hu ON hu.org_unit_id = hp.org_unit_id
+                    WHERE hh.emp_id = v.empid::text AND hh.valid_to IS NULL
+               ), '[]'::json) AS holdings
           FROM balcorpdb.v_employee_master v
           -- Joined on the SAP code, not the name: two people share a name
           -- often enough, and a name join silently puts the wrong person in
@@ -666,6 +686,49 @@ def create_post(request: Request, body: dict = Body(...),
     return {"post_id": post_id}
 
 
+def _party_for_emp(pg: Session, emp_id: str, actor: str) -> tuple[int, str]:
+    """The party row for an SAP employee code, made on first use.
+
+    The picker offers all 968 people on the payroll and most have no party
+    row, while org_post_holding.party_id is NOT NULL — so without this they
+    can be found and then not assigned, which is a worse screen than not
+    finding them at all.
+
+    Shared by every path that places somebody, because two copies of this
+    drift and the second one forgets the identity row, which is how the same
+    person ends up with two party ids and a chart that cannot add them up.
+    """
+    party_id = pg.execute(text("""
+        SELECT i.party_id FROM party_identity i
+         WHERE i.external_code = :e AND i.system = 'SAP' LIMIT 1
+    """), {"e": emp_id}).scalar()
+
+    name = pg.execute(text("""SELECT empname FROM balcorpdb.v_employee_master
+                               WHERE empid::text = :e AND status <> 'Withdrawn'"""),
+                      {"e": emp_id}).scalar()
+    if not name and not party_id:
+        raise HTTPException(400, "That employee is not on the payroll master.")
+
+    if not party_id:
+        party_id = pg.execute(text("""
+            INSERT INTO party (party_type, legal_name, status, created_by)
+            VALUES ('PERSON', :n, 'ACTIVE', :by) RETURNING party_id
+        """), {"n": name, "by": actor}).scalar()
+        # The SAP code is how everything else finds them again. A party row
+        # without it is a duplicate waiting to be made on the next assignment.
+        pg.execute(text("""
+            INSERT INTO party_identity (party_id, system, external_code, is_primary,
+                                        created_by)
+            VALUES (:p, 'SAP', :e, true, :by)
+            ON CONFLICT DO NOTHING
+        """), {"p": party_id, "e": emp_id, "by": actor})
+
+    if not name:
+        name = pg.execute(text("SELECT legal_name FROM party WHERE party_id = :p"),
+                          {"p": party_id}).scalar()
+    return party_id, name
+
+
 @router.post("/posts/branch")
 def add_branch(request: Request, body: dict = Body(...),
                db: Session = Depends(get_db),
@@ -730,9 +793,37 @@ def add_branch(request: Request, body: dict = Body(...),
                             WHERE post_id = :anchor"""),
                    {"new": post_id, "anchor": anchor["post_id"]})
 
+    # Optionally fill it on the way. Adding a post and then hunting for it in
+    # another screen to put somebody in it is two jobs for one decision.
+    placed, moved_from = None, []
+    emp_id = (body.get("emp_id") or "").strip()
+    if emp_id:
+        party_id, name = _party_for_emp(pg, emp_id, _actor(request))
+        for old in (body.get("move_from_post_ids") or []):
+            closed = pg.execute(text("""
+                UPDATE org_post_holding h SET valid_to = CURRENT_DATE,
+                       remarks = concat_ws(' ', h.remarks,
+                           'Closed on ' || CURRENT_DATE || ': moved to another post.')
+                  FROM org_post p
+                 WHERE h.post_id = p.post_id AND h.post_id = :old
+                   AND h.emp_id = :e AND h.valid_to IS NULL
+                RETURNING p.title"""), {"old": old, "e": emp_id}).scalar()
+            if closed:
+                moved_from.append(closed)
+
+        pg.execute(text("""
+            INSERT INTO org_post_holding (post_id, party_id, emp_id, basis, source,
+                                          valid_from, created_by, remarks)
+            VALUES (:p, :pa, :e, 'SUBSTANTIVE', 'DECLARED', CURRENT_DATE, :by,
+                    NULLIF(:rm, ''))
+        """), {"p": post_id, "pa": party_id, "e": emp_id, "by": _actor(request),
+               "rm": (body.get("holder_remarks") or "").strip()})
+        placed = name
+
     pg.commit()
     return {"post_id": post_id, "placement": placement,
-            "reports_to_post_id": parent}
+            "reports_to_post_id": parent, "placed": placed,
+            "moved_from": moved_from}
 
 
 @router.patch("/posts/{post_id}")
@@ -896,29 +987,7 @@ def set_holder(post_id: int, request: Request, body: dict = Body(...),
     # found and then not assigned, which is a worse screen than not finding
     # them. Make the row on first use from the master's own name.
     if not party_id and emp_id_in:
-        party_id = pg.execute(text("""
-            SELECT i.party_id FROM party_identity i
-             WHERE i.external_code = :e AND i.system = 'SAP' LIMIT 1
-        """), {"e": emp_id_in}).scalar()
-
-    if not party_id and emp_id_in:
-        nm = pg.execute(text("""SELECT empname FROM balcorpdb.v_employee_master
-                                 WHERE empid::text = :e AND status <> 'Withdrawn'"""),
-                        {"e": emp_id_in}).scalar()
-        if not nm:
-            raise HTTPException(400, "That employee is not on the payroll master.")
-        party_id = pg.execute(text("""
-            INSERT INTO party (party_type, legal_name, status, created_by)
-            VALUES ('PERSON', :n, 'ACTIVE', :by) RETURNING party_id
-        """), {"n": nm, "by": _actor(request)}).scalar()
-        # The SAP code is how everything else finds them again. A party row
-        # without it is a duplicate waiting to be made on the next assignment.
-        pg.execute(text("""
-            INSERT INTO party_identity (party_id, system, external_code, is_primary,
-                                        created_by)
-            VALUES (:p, 'SAP', :e, true, :by)
-            ON CONFLICT DO NOTHING
-        """), {"p": party_id, "e": emp_id_in, "by": _actor(request)})
+        party_id, _ = _party_for_emp(pg, emp_id_in, _actor(request))
 
     if not party_id:
         raise HTTPException(400, "Choose a person.")

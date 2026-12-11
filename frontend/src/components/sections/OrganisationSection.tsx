@@ -417,9 +417,14 @@ export default function OrganisationSection() {
           onSave={async (body) => {
             setBranchBusy(true); setBranchError(null);
             try {
-              await api.post("/organisation/posts/branch", body);
+              const r = await api.post("/organisation/posts/branch", body);
+              const left: string[] = r.data?.moved_from ?? [];
               setBranchAnchor(null);
-              setNotice(`Added ${body.title}.`);
+              setNotice([
+                `Added ${body.title}.`,
+                r.data?.placed ? `${r.data.placed} is in it.` : null,
+                left.length ? `Left ${left.join(", ")}.` : null,
+              ].filter(Boolean).join(" "));
               await load();
             } catch (e) {
               setBranchError(errorOf(e, "Could not add the post."));
