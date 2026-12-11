@@ -33,7 +33,6 @@ from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db
 from app.services import people
 
@@ -1591,7 +1590,6 @@ def list_shifts(request: Request,
 
 @router.put("/shifts/{shift_id}")
 def set_shift_times(shift_id: int, request: Request, body: dict = Body(...),
-                    db: Session = Depends(get_db),
                     pg: Session = Depends(get_minehub_db)) -> dict:
     """Move a shift's hours.
 
