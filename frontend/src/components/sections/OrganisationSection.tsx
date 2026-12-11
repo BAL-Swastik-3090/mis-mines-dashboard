@@ -392,6 +392,14 @@ export default function OrganisationSection() {
             detail={detail} busy={detailBusy} mayManage={mayManage}
             onChanged={(msg) => { setNotice(msg); void refresh(); }}
             onError={setError}
+            onMovePost={mayManage ? (postId) => {
+              // The chart list is where the reporting-line picker gets its
+              // candidates, so a post the chart has not loaded cannot be
+              // edited here — say so instead of opening an empty dialog.
+              const found = chart.find((c) => c.post_id === postId);
+              if (found) { setEditError(null); setEditPost(found); }
+              else setError("That post is not on the chart yet. Reload the page.");
+            } : undefined}
           />
         </div>
       ) : tab === "attention" ? (
@@ -439,9 +447,11 @@ export default function OrganisationSection() {
             setEditBusy(true); setEditError(null);
             try {
               await api.patch(`/organisation/posts/${editPost.post_id}`, body);
+              const unit = editPost.org_unit_id;
               setEditPost(null);
               setNotice("Post updated.");
               await load();
+              if (selected === unit) await loadDetail(unit);
             } catch (e) {
               setEditError(errorOf(e, "Could not save that."));
             } finally { setEditBusy(false); }
@@ -451,11 +461,13 @@ export default function OrganisationSection() {
             try {
               const r = await api.delete(`/organisation/posts/${editPost.post_id}`);
               const moved: string[] = r.data?.moved_up ?? [];
+              const unit = editPost.org_unit_id;
               setEditPost(null);
               setNotice(moved.length
                 ? `Removed ${r.data?.title}. ${moved.length} post${moved.length > 1 ? "s" : ""} moved up.`
                 : `Removed ${r.data?.title}.`);
               await load();
+              if (selected === unit) await loadDetail(unit);
             } catch (e) {
               setEditError(errorOf(e, "Could not remove that post."));
             } finally { setEditBusy(false); }
@@ -513,7 +525,8 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
 }
 
 /* ── One department ──────────────────────────────────────────────────────── */
-function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
+function UnitPanel({ detail, busy, mayManage, onChanged, onError, onMovePost }: {
+  onMovePost?: (postId: number) => void;
   detail: UnitDetail | null; busy: boolean; mayManage: boolean;
   onChanged: (msg: string) => void; onError: (msg: string) => void;
 }) {
@@ -702,6 +715,15 @@ function UnitPanel({ detail, busy, mayManage, onChanged, onError }: {
                       <Button size="sm" onClick={() => setHolderFor(p)}>
                         {p.person ? "Change" : "Assign"}
                       </Button>
+                      {/* The line this post hangs off was readable here but
+                          not changeable, so the only way to move Accounts
+                          under the CFO was a migration. */}
+                      {onMovePost && (
+                        <Button size="sm" onClick={() => onMovePost(p.post_id)}
+                                title="Change the post, its reporting line, or remove it">
+                          <Pencil className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>

@@ -44,14 +44,16 @@ export default function EditPostDialog(
   const [postType, setPostType] = useState(post.post_type);
   const [fnId, setFnId] = useState<string>(
     post.functional_reports_to_post_id ? String(post.functional_reports_to_post_id) : "");
+  const [repId, setRepId] = useState<string>(
+    post.reports_to_post_id ? String(post.reports_to_post_id) : "");
   const [confirming, setConfirming] = useState(false);
 
   const byId = useMemo(() => new Map(posts.map((p) => [p.post_id, p])), [posts]);
 
-  // Everything below this post is out: a dotted line into your own subtree is
-  // a loop wearing a different name. The solid parent is out too, because the
-  // database refuses a dotted line that duplicates the solid one.
-  const candidates = useMemo(() => {
+  // Everything at or below this post is off limits for either line: pointing
+  // a post at its own descendant cuts that whole branch off the root, and the
+  // chart then simply stops drawing it with nothing to say why.
+  const outside = useMemo(() => {
     const under = new Set<number>([post.post_id]);
     let grew = true;
     while (grew) {
@@ -62,9 +64,16 @@ export default function EditPostDialog(
       });
     }
     return posts
-      .filter((p) => !under.has(p.post_id) && p.post_id !== post.reports_to_post_id)
+      .filter((p) => !under.has(p.post_id))
       .sort((a, b) => (a.person ?? a.title).localeCompare(b.person ?? b.title));
   }, [posts, post]);
+
+  // The dotted line also excludes whoever the solid line points at, because
+  // the database refuses a dotted line that lands on the same post — it would
+  // draw a second line to a box already connected.
+  const candidates = useMemo(
+    () => outside.filter((p) => String(p.post_id) !== repId),
+    [outside, repId]);
 
   const reports = posts.filter((p) => p.reports_to_post_id === post.post_id);
   const parent = post.reports_to_post_id != null ? byId.get(post.reports_to_post_id) : undefined;
@@ -154,6 +163,40 @@ export default function EditPostDialog(
               <label className="block">
                 <span className="mb-1 block text-[11px] font-semibold uppercase
                                  tracking-wide text-txt-light">
+                  Reports to <span className="normal-case text-txt-light">
+                    (the solid line — who runs the day)
+                  </span>
+                </span>
+                <select value={repId} onChange={(e) => {
+                    setRepId(e.target.value);
+                    // A dotted line that just became the solid one is no
+                    // longer a second line, so it goes rather than being
+                    // refused on save with a message about a constraint.
+                    if (e.target.value && e.target.value === fnId) setFnId("");
+                  }}
+                  id="edit-post-reports-to"
+                  disabled={post.reports_to_post_id === null}
+                  className="w-full rounded-lg border border-border-light px-3 py-2
+                             text-[13px] outline-none focus:border-indigo-400
+                             disabled:bg-slate-50 disabled:text-txt-light">
+                  {post.reports_to_post_id === null
+                    ? <option value="">Nobody — this is the top of the chart</option>
+                    : outside.map((c) => (
+                        <option key={c.post_id} value={c.post_id}>
+                          {(c.person ?? "Vacant")} — {c.title} · {c.unit}
+                        </option>
+                      ))}
+                </select>
+                <span className="mt-1 block text-[10.5px] text-txt-light">
+                  {post.reports_to_post_id === null
+                    ? "The top post reports to nobody."
+                    : "Anything reporting into this post moves with it."}
+                </span>
+              </label>
+
+              <label className="block">
+                <span className="mb-1 block text-[11px] font-semibold uppercase
+                                 tracking-wide text-txt-light">
                   Also answers to <span className="normal-case text-txt-light">
                     (the dotted line — who sets how the work is done)
                   </span>
@@ -170,9 +213,8 @@ export default function EditPostDialog(
                   ))}
                 </select>
                 <span className="mt-1 block text-[10.5px] text-txt-light">
-                  {parent
-                    ? `${parent.person ?? parent.title} runs the day and is not listed here.`
-                    : "The post above runs the day."}
+                  Whoever the line above points at is left out of this list:
+                  the two lines have to be different people to mean anything.
                 </span>
               </label>
 
@@ -199,6 +241,8 @@ export default function EditPostDialog(
                   title: title.trim(),
                   post_type: postType,
                   functional_reports_to_post_id: fnId ? Number(fnId) : null,
+                  ...(post.reports_to_post_id !== null && repId
+                    ? { reports_to_post_id: Number(repId) } : {}),
                 })}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-navy px-3 py-1.5
                            text-[12px] font-semibold text-white hover:bg-navy/90
