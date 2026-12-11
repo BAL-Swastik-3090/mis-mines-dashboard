@@ -23,6 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.minehub_db import get_minehub_db
 from app.services.predeployment import shift_now
 
@@ -44,6 +45,22 @@ NEEDS_A_WORD = ("UNWELL", "STRESSED")
 # summary stays useful on an ordinary day, large enough that a reader holding
 # the roster cannot work backwards to a person. Raise it rather than lower it.
 SMALL = 5
+
+
+def _always_ask() -> bool:
+    """Ask again on every sign-in, and let a new answer replace the old one.
+
+    FOR BUILDING AND DEMONSTRATING THIS, NOT FOR RUNNING IT. Once a day is the
+    whole design: it is what makes the answers comparable day to day, and what
+    stops the prompt becoming the thing people click past on the way to work.
+
+    Hung off app_env rather than a flag of its own so it cannot be left on by
+    accident. app_env is already what decides whether the session cookie is
+    marked secure and whether a placeholder signing key is fatal, so a
+    deployment that got it wrong has louder problems than this one -- and in
+    production this returns False without anybody having to remember it.
+    """
+    return get_settings().app_env.lower() != "production"
 
 
 def _actor(request: Request) -> str | None:
@@ -83,7 +100,11 @@ def my_checkin(request: Request, db: Session = Depends(get_minehub_db)) -> dict:
 
     return {
         "day": day.isoformat(),
-        "answered": row is not None,
+        # Outside production, report nothing as answered so the prompt opens
+        # on every sign-in. The row is still there and still readable below.
+        "answered": (row is not None) and not _always_ask(),
+        "really_answered": row is not None,
+        "always_ask": _always_ask(),
         "state": row["state"] if row else None,
         "shift": (row["shift_code"] if row else None) or shift_now(db),
         "choices": [{"state": s, "label": LABEL[s]} for s in STATES],
@@ -112,15 +133,28 @@ def record_checkin(request: Request, body: dict = Body(...),
         ), {"e": emp_id, "d": day, "s": state, "sh": shift})
         db.commit()
     except IntegrityError:
-        # Already answered today. A double-submit from an impatient click is
-        # not an error worth showing anybody -- the answer they already gave
-        # stands, and saying so is the whole of the correct behaviour.
         db.rollback()
-        had = db.execute(text(
-            "SELECT state FROM daily_checkin WHERE emp_id = :e AND for_day = :d"
-        ), {"e": emp_id, "d": day}).scalar()
-        return {"ok": True, "already": True, "state": had,
-                "message": "Thanks — you have already answered today."}
+        if _always_ask():
+            # Building or demonstrating: let the new answer take the old one's
+            # place, so testing the screen twice in a day shows what answering
+            # it actually does rather than the message that says you already
+            # did. The unique index still stands -- this replaces, it does not
+            # accumulate a second row.
+            db.execute(text(
+                "UPDATE daily_checkin SET state = :s, shift_code = :sh, "
+                "       created_at = now() "
+                " WHERE emp_id = :e AND for_day = :d"
+            ), {"s": state, "sh": shift, "e": emp_id, "d": day})
+            db.commit()
+        else:
+            # Already answered today. A double-submit from an impatient click
+            # is not an error worth showing anybody -- the answer they already
+            # gave stands, and saying so is the whole of the correct behaviour.
+            had = db.execute(text(
+                "SELECT state FROM daily_checkin WHERE emp_id = :e AND for_day = :d"
+            ), {"e": emp_id, "d": day}).scalar()
+            return {"ok": True, "already": True, "state": had,
+                    "message": "Thanks — you have already answered today."}
 
     said = {"FRESH":    "Good. Have a safe shift.",
             "OK":       "Thanks. Have a safe shift.",

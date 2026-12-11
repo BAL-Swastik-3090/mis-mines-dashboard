@@ -134,7 +134,12 @@ export default function DailyCheckIn() {
       try { skipped = window.localStorage.getItem(SKIP_KEY) === d.day; } catch { /* private window */ }
       setChoices(d.choices ?? []);
       setDay(d.day ?? null);
-      if (!d.answered && !skipped) setOpen(true);
+      // always_ask comes from the server, which hangs it off app_env — so it
+      // is on while this is being built and off in production without anybody
+      // having to remember to turn it off. A "Not now" is ignored under it
+      // too, otherwise one dismissal would end the day's testing.
+      if (d.always_ask) setOpen(true);
+      else if (!d.answered && !skipped) setOpen(true);
     }).catch(() => { /* never block the dashboard over a check-in */ });
     return () => { gone = true; };
   }, [user]);
