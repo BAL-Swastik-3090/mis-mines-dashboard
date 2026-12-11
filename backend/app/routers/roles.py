@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api/roles", tags=["Roles"])
 
 
 @router.get("")
-def list_roles(db: Session = Depends(get_db)) -> list[dict]:
+def list_roles() -> list[dict]:
     """Everyone with an explicitly assigned role, with their HR details."""
     # array_position where MySQL had FIELD(): same ordering, and both put a
     # role outside the list last. This join only works because BOTH sides are
@@ -41,7 +41,7 @@ def list_roles(db: Session = Depends(get_db)) -> list[dict]:
 
 
 @router.get("/employees")
-def search_employees(q: str = Query("", min_length=0), db: Session = Depends(get_db)) -> list[dict]:
+def search_employees(q: str = Query("", min_length=0)) -> list[dict]:
     """Employee lookup for the assign-role picker. Capped — this table is large."""
     term = (q or "").strip()
     if len(term) < 2:
@@ -105,7 +105,7 @@ def set_role(request: Request, body: dict = Body(...), db: Session = Depends(get
 
 
 @router.delete("/{emp_id}")
-def delete_role(emp_id: str, request: Request, db: Session = Depends(get_db)) -> dict:
+def delete_role(emp_id: str, request: Request) -> dict:
     """Remove someone's access entirely.
 
     Not a demotion: the dashboard is invite-only, so deleting the row means this
@@ -121,7 +121,7 @@ def delete_role(emp_id: str, request: Request, db: Session = Depends(get_db)) ->
 
 # ------------------------------------------------------------------ page access
 @router.get("/pages")
-def get_page_access(db: Session = Depends(get_db)) -> dict:
+def get_page_access() -> dict:
     """The role x page matrix, plus the labels the UI renders.
 
     Any (role, page) with no row is reported as allowed, matching the fallback in
@@ -140,8 +140,7 @@ def get_page_access(db: Session = Depends(get_db)) -> dict:
 
 
 @router.put("/pages")
-def set_page_access(request: Request, body: dict = Body(...),
-                    db: Session = Depends(get_db)) -> dict:
+def set_page_access(request: Request, body: dict = Body(...)) -> dict:
     """Replace the matrix. Body: {"matrix": {role: {page: bool}}}."""
     matrix = body.get("matrix")
     if not isinstance(matrix, dict):

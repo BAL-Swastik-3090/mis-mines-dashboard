@@ -62,7 +62,6 @@ def _slug(label: str) -> str:
 def definitions(request: Request,
                 entity: str = Query(..., description="OPERATOR, ASSET, …"),
                 include_retired: bool = Query(False),
-                db: Session = Depends(get_db),
                 pg: Session = Depends(get_minehub_db)) -> dict:
     """Every field on a register, grouped the way the screen draws them."""
     entity = entity.strip().upper()
@@ -94,7 +93,6 @@ def definitions(request: Request,
 def values(request: Request,
            entity: str = Query(...),
            entity_id: int = Query(...),
-           db: Session = Depends(get_db),
            pg: Session = Depends(get_minehub_db)) -> dict:
     """What one record holds, keyed by field code so a screen can look it up."""
     rows = pg.execute(text("""
@@ -110,7 +108,6 @@ def values(request: Request,
 
 @router.put("/values")
 def set_values(request: Request, body: dict = Body(...),
-               db: Session = Depends(get_db),
                pg: Session = Depends(get_minehub_db)) -> dict:
     """Fill fields in on one record.
 

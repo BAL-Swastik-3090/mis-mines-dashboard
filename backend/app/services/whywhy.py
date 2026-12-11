@@ -1138,7 +1138,7 @@ def audit_numbers(narrative: str, facts_text: str) -> list[str]:
     )
 
 async def generate_narrative(
-    db: Session, from_date: date | None, to_date: date | None
+    db: Session, mh: Session, from_date: date | None, to_date: date | None
 ) -> dict:
     """Ask BAL-AI to interpret the computed figures. Never to compute them.
 
@@ -1150,7 +1150,7 @@ async def generate_narrative(
 
     from app.config import get_settings
 
-    facts = compute_whywhy(db, from_date, to_date)
+    facts = compute_whywhy(db, mh, from_date, to_date)
     if facts["headline"] is None or facts["headline"]["breakdowns"] == 0:
         return {
             "facts": facts,
@@ -1377,7 +1377,7 @@ def _parse_per_breakdown(text: str) -> dict[int, dict]:
 
 
 async def generate_training(
-    db: Session, from_date: date | None, to_date: date | None
+    db: Session, mh: Session, from_date: date | None, to_date: date | None
 ) -> dict:
     """A training topic for every operating-error breakdown in the window."""
     from openai import AsyncOpenAI
@@ -1385,7 +1385,7 @@ async def generate_training(
     from app.config import get_settings
     from app.services import websearch
 
-    facts = compute_whywhy(db, from_date, to_date)
+    facts = compute_whywhy(db, mh, from_date, to_date)
     issues = facts.get("operator_issues")
     if not issues or issues["events"] == 0:
         return {"period": facts["window"], "summary": None, "breakdowns": [],

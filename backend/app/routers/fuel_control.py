@@ -36,7 +36,6 @@ from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
 from app.minehub_db import get_minehub_db
 from app.services.plan_source import plan_rows
 
@@ -847,8 +846,7 @@ def explain(exception_id: int, request: Request, body: dict = Body(...),
 def chain(request: Request,
           day_from: date | None = Query(None),
           day_to: date | None = Query(None),
-          pg: Session = Depends(get_minehub_db),
-          db: Session = Depends(get_db)) -> dict:
+          pg: Session = Depends(get_minehub_db)) -> dict:
     """Where the diesel went, and what it moved.
 
         delivered -> held in tanks -> moved to bowsers -> issued to machines

@@ -650,7 +650,6 @@ def update_accountability(acc_id: int, request: Request, body: dict = Body(...),
 
 @router.get("/me")
 def me(request: Request,
-       db: Session = Depends(get_db),
        pg: Session = Depends(get_minehub_db)) -> dict:
     """Where the signed-in person sits, and what they are accountable for.
 

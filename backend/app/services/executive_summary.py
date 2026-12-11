@@ -51,6 +51,7 @@ from sqlalchemy.orm import Session
 
 from app.services import desilting_plan as desilt_svc
 from app.services import dewatering_entry as dewatering_svc
+from app.services import est_actual
 import contextlib
 import logging
 from app.services.plan_source import plan_one, plan_rows
@@ -283,16 +284,22 @@ class _Qty(NamedTuple):
     """One pass of pp_production, read four ways."""
     ore:      dict[str, tuple[float, float]]   # material -> (td, mtd)
     cob:      tuple[float, float]
-    # DAYS THE MINE HAS POSTED ANYTHING AT ALL, not one set per material.
-    # SAP never posts a zero -- a row exists only where a movement was made --
-    # so "no ore row" cannot be told apart from "ore not entered yet" by
-    # looking at ore alone. What CAN be told apart is whether the mine filed
-    # its day: once plant 1200 has posted any material for a date, that date
-    # has been answered for, and a material with no row against it was not
-    # produced. Keeping separate sets made 16 November 2026 read as unanswered
-    # because only overburden had been posted, and the estimate filled a day
-    # SAP had already closed.
-    mine_days: set[date]   # days SAP has posted ANY material at plant 1200
+    # ONE SET PER MATERIAL, AND A SETTLEMENT WINDOW BEHIND IT.
+    # This was a single "any posting at plant 1200 closes the day" set. That
+    # read a day SAP had answered with ore alone as having answered for
+    # overburden too, so the overburden row went to nought while the mine had
+    # recorded real work -- 8, 9 and 10 December 2026 lost 1,950, 1,680 and
+    # 2,118 CuM that way.
+    #
+    # Asking per material on its own would re-open what the single set was
+    # written to stop: on 16 November 2026 SAP posted overburden and no ore,
+    # and a month later still shows none, so a bare per-material rule would
+    # stand the mine's typed 242 MT in for ever. est_actual.SETTLE_DAYS is
+    # what makes it safe -- inside the window SAP may still be posting, past
+    # it SAP's silence is the answer. See the long note there for the
+    # measurement that chose the number.
+    ore_days: set[date]    # days SAP has posted ORE for (plant 1200)
+    ob_days: set[date]     # days SAP has posted OVERBURDEN for (plant 1200)
     cob_days: set[date]    # days SAP has posted CONCENTRATE for (plant 1210)
 
 
@@ -307,7 +314,8 @@ def _prod_qty(db: Session, mf: date, rd: date) -> _Qty:
     """
     ore: dict[str, tuple[float, float]] = {}
     cob_qty = (0.0, 0.0)
-    mine_days: set[date] = set()
+    ore_days: set[date] = set()
+    ob_days: set[date] = set()
     cob_days: set[date] = set()
     # pp_production, from the feed. balcorpdb has no index on POSTING_DATE and
     # this is the one scan the whole page's tonnage comes from.
@@ -329,18 +337,14 @@ def _prod_qty(db: Session, mf: date, rd: date) -> _Qty:
             k = str(r.material_no)[-8:]
             prev = ore.get(k, (0.0, 0.0))
             ore[k] = (prev[0] + td, prev[1] + mtd)
-            # PRESENCE OF THE DAY, NOT OF THE MATERIAL, AND NOT A NON-ZERO
-            # VALUE. Any row at the mine marks the date as answered: a day that
-            # nets to nought (a shift reversed, or genuinely no work) is still
-            # a day SAP spoke for, and so is a day where overburden went in and
-            # ore did not. A material with no row on an answered day reads as
-            # zero, which is what it is.
-            #
+            # PRESENCE OF A ROW FOR THIS MATERIAL, not a non-zero value: SAP
+            # answering with nought is still SAP answering. Built from the
+            # scan already running, so the split costs nothing.
+            (ob_days if k == _OB_NO else ore_days).add(day)
             # A LATE POSTING STILL CORRECTS ITSELF. Nothing here is stored --
             # every read re-scans pp_production -- so the moment a missing row
             # lands, it is simply part of the answer.
-            mine_days.add(day)
-    return _Qty(ore, cob_qty, mine_days, cob_days)
+    return _Qty(ore, cob_qty, ore_days, ob_days, cob_days)
 
 
 def _production_both(db: Session, mf: date, rd: date,
@@ -376,7 +380,7 @@ def _production_both(db: Session, mf: date, rd: date,
     # loop, because the fallback needs the month's SAP mix across all grades.
     sap_mix = {g: ore.get(PROD_MATERIALS[g], (0.0, 0.0))[1]
                for g in ("HG", "MG", "LG")}
-    split, est_days, split_basis = _ore_split(db, mf, rd, q.mine_days, sap_mix)
+    split, est_days, split_basis = _ore_split(db, mf, rd, q.ore_days, sap_mix)
     gplan = _grade_plan(db, mf, rd)
 
     out: dict[str, list[dict]] = {"td": [], "mtd": []}
@@ -855,8 +859,12 @@ def _ore_split(db: Session, mf: date, rd: date, covered: set[date],
             SELECT data_date AS d, est_actual AS q FROM minehub.prev_day_actual
             WHERE material = 'ORE' AND data_date BETWEEN :mf AND :rd
         """), {"mf": mf, "rd": rd}).fetchall()
+    # Settled days are excluded on the same rule as _estimates -- the grade
+    # split must stand in for exactly the days the total does, or the grades
+    # stop adding up to it.
     pending = [(r.d, float(r.q or 0)) for r in est
-               if r.d not in covered and float(r.q or 0)]
+               if r.d not in covered and float(r.q or 0)
+               and not est_actual.is_settled(r.d)]
     if not pending:
         return {}, 0, ""
 
@@ -898,7 +906,8 @@ def _ore_split(db: Session, mf: date, rd: date, covered: set[date],
 
 
 def _estimates(db: Session, mf: date, rd: date,
-               covered: set[date], material: str) -> tuple[float, float, int]:
+               covered: set[date], material: str,
+               settle: bool = True) -> tuple[float, float, int]:
     """The mine's own figure for the days SAP has not posted yet.
 
     WHY THIS EXISTS. SAP's goods movements land a day or more after the fact —
@@ -916,6 +925,16 @@ def _estimates(db: Session, mf: date, rd: date,
     day, which is exactly why the estimate must give way the moment SAP speaks
     rather than being blended with it.
 
+    `settle` CLOSES A DAY THE FEED HAS HAD LONG ENOUGH FOR -- see
+    est_actual.SETTLE_DAYS. It is right for anything SAP posts, because SAP
+    arrives late and then settles, so an unfilled day eventually means nought
+    rather than "not yet". IT IS WRONG FOR DE-SILTING, and that caller passes
+    False: the IMOS feed stopped filing Variant 4 after 4 November 2026 and
+    nothing has replaced it, so the mine's own entry is not standing in until
+    the feed catches up -- it IS the record, permanently. Settling those days
+    deleted them: the month to 10 December fell from 1,840 CuM to 1,388 and
+    November from 2,986 to 386, which is how this parameter came to exist.
+
     Returns (td, mtd, days_filled).
     """
     with _estimate_db() as pg:
@@ -932,6 +951,13 @@ def _estimates(db: Session, mf: date, rd: date,
     for r in rows:
         if r.d in covered:
             continue                      # SAP has spoken for this day
+        if settle and est_actual.is_settled(r.d):
+            # SAP HAS HAD LONG ENOUGH; its silence is now the answer. Without
+            # this, a day SAP never posted is estimated for ever: 16 November
+            # 2026 has carried no ore row for a month, and the mine's typed
+            # 242 MT would have stood in on every future read of November with
+            # nothing able to replace it. See est_actual.SETTLE_DAYS.
+            continue
         q = float(r.q or 0)
         mtd += q
         filled += 1
@@ -953,7 +979,7 @@ def _source(sap_qty: float, est_qty: float) -> str:
 
 def _excavation(db: Session, mf: date, rd: date,
                 ob_actual: tuple[float, float],
-                mine_days: set[date]) -> dict[str, list[dict]]:
+                ob_days: set[date]) -> dict[str, list[dict]]:
     """Overburden and De-Silting, plan against actual, TD and MTD.
 
     THE SAME FIGURES THE MIS DASHBOARD REPORTS, and a test asserts that against
@@ -981,13 +1007,15 @@ def _excavation(db: Session, mf: date, rd: date,
     """
     ob_td, ob_mtd = ob_actual
 
-    # The mine's own OB figure for days SAP has not posted, on the same rule
-    # as production above -- and on the same SET, deliberately. A day the mine
-    # posted ore for but no overburden is a day that was filed; the missing
-    # material is a nought, not an absence waiting to be guessed at. Overburden
-    # is one material with no grade split, so it needs no apportioning and the
-    # entered figure goes straight onto the row.
-    e_td, e_mtd, ob_est_days = _estimates(db, mf, rd, mine_days, "OB")
+    # The mine's own OB figure for days SAP has not posted OVERBURDEN for --
+    # overburden's own set, not the mine's. A day SAP answered with ore alone
+    # says nothing about whether overburden has been entered: they are separate
+    # postings made at separate times, and reading ore's arrival as overburden's
+    # cost 8, 9 and 10 December 2026 their 1,950, 1,680 and 2,118 CuM.
+    # est_actual.SETTLE_DAYS stops a day SAP has finished with being filled for
+    # ever; see the note there. Overburden is one material with no grade split,
+    # so it needs no apportioning and the entered figure goes straight on.
+    e_td, e_mtd, ob_est_days = _estimates(db, mf, rd, ob_days, "OB")
     ob_td += e_td
     ob_mtd += e_mtd
 
@@ -1040,7 +1068,11 @@ def _excavation(db: Session, mf: date, rd: date,
     # The moment IMOS answers for a day, that day's typed figure stops counting
     # and the row goes back to being the feed's — no intervention, because
     # `silt_days` is recomputed on every request.
-    s_td, s_mtd, _ = _estimates(db, mf, rd, silt_days, "SILT")
+    # NO SETTLEMENT WINDOW HERE. The IMOS feed stopped after 4 November 2026,
+    # so there is no late arrival to wait for and no silence to interpret --
+    # the mine's entry is the only de-silting figure that will ever exist for
+    # these days. See the note on `settle` in _estimates.
+    s_td, s_mtd, _ = _estimates(db, mf, rd, silt_days, "SILT", settle=False)
     silt_td = (silt_td_sap or 0.0) + s_td or None
     silt_mtd = (silt_mtd_sap or 0.0) + s_mtd or None
 
@@ -1170,7 +1202,7 @@ def get_executive_summary(db: Session, report_day: date,
     prod = _production_both(db, mtd_from, report_day, qty)
     # Overburden comes out of the scan `qty` already did — see _excavation.
     exca = _excavation(db, mtd_from, report_day,
-                       qty.ore.get(_OB_NO, (0.0, 0.0)), qty.mine_days)
+                       qty.ore.get(_OB_NO, (0.0, 0.0)), qty.ob_days)
     desp = _despatch_both(db, mtd_from, report_day)
     plant = _plant_both(db, mtd_from, report_day)
 

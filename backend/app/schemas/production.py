@@ -41,18 +41,27 @@ class ProductionSummary(BaseModel):
 
 # ── Day-wise row (for charts + summary table) ────────────────
 class ProductionDayRow(BaseModel):
+    # KEEP THE THREE *_source FIELDS DECLARED. response_model drops any key
+    # this class does not name, silently, so leaving them out would strip the
+    # labels off the wire while the service went on computing them -- and the
+    # screen would show the mine's own estimate as though SAP had posted it.
+    # "sap" = SAP posted that day; "manual" = the mine's own figure standing
+    # in because SAP has not reached the day yet; None = no figure at all.
     date:           date
     # Ore
     ore_actual:     Optional[float] = None
+    ore_source:     Optional[str] = None
     ore_plan:       Optional[float] = None
     ore_hg:         Optional[float] = None
     ore_mg:         Optional[float] = None
     ore_lg:         Optional[float] = None
     # OB
     ob_actual:      Optional[float] = None
+    ob_source:      Optional[str] = None
     ob_plan:        Optional[float] = None
     # COB
     cob_actual:     Optional[float] = None
+    cob_source:     Optional[str] = None
     cob_plan:       Optional[float] = None
     # De-silt (pending)
     silt_actual:    Optional[float] = None

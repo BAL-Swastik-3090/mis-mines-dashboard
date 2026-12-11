@@ -26,6 +26,7 @@ silence is an operator who cannot be deployed for a reason nobody can see.
 from __future__ import annotations
 
 import logging
+import socket
 from collections import OrderedDict
 from datetime import date, timedelta
 
@@ -55,9 +56,45 @@ def configured() -> bool:
     return bool(settings.frs_host and settings.frs_user)
 
 
+# How long to wait on the reader's host before giving up on it. Short, because
+# this runs in front of a page somebody is waiting on.
+_REACH_TIMEOUT = 3.0
+
+
 def _connect():
     import pymssql                     # imported here so a missing driver is a
                                        # feature being off, not the app failing
+
+    # BOUND THE WAIT BEFORE pymssql OPENS A SOCKET AT ALL.
+    #
+    # The two timeouts below look like they cover this and do not. `timeout`
+    # bounds a query once connected; `login_timeout` bounds the login handshake
+    # once TCP is up. NEITHER bounds the TCP connect itself, and that is the
+    # one that hangs: a host that REFUSES the connection fails in milliseconds,
+    # but a host that silently DROPS the SYN -- a firewall rule, a VPN down, a
+    # machine that moved -- leaves the OS retrying on its own schedule, about
+    # two minutes on Windows, with nothing in this file able to cut it short.
+    #
+    # The caller's try/except cannot fire until that finishes, so the request
+    # is held for the whole two minutes and a worker with it. Found on 11 Dec
+    # 2026: /api/ops/attendance/preview ran past 120s from a machine that
+    # cannot route to the reader, while every timeout in sight read as covered.
+    # A page that polls it would take the backend down one worker at a time.
+    #
+    # A plain socket with its own timeout settles it in three seconds and
+    # raises the same way an unreachable reader already did, so every caller
+    # keeps the handling it has.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(_REACH_TIMEOUT)
+    try:
+        probe.connect((settings.frs_host, int(settings.frs_port)))
+    except OSError as exc:
+        raise ConnectionError(
+            f"Attendance reader {settings.frs_host}:{settings.frs_port} "
+            f"did not answer within {_REACH_TIMEOUT:g}s ({exc})") from exc
+    finally:
+        probe.close()
+
     return pymssql.connect(
         server=settings.frs_host, port=settings.frs_port,
         user=settings.frs_user, password=settings.frs_password,
@@ -81,23 +118,55 @@ def punches_for(day: date | str, emp_nos: list[str]) -> dict[str, dict]:
     if not wanted:
         return {}
 
-    placeholders = ", ".join(["%s"] * len(wanted))
-    sql = f"""
-        SELECT e.EmpNo,
-               e.Name,
-               MIN(CASE WHEN a.InOutMode = 1 THEN a.PunchTime END) AS first_in,
-               MAX(CASE WHEN a.InOutMode = 2 THEN a.PunchTime END) AS last_out,
-               COUNT(*)                                            AS punches
-        FROM Attendance.tblTAttendanceData a
-        JOIN dbo.tblMEmployee e ON e.ID = a.EmployeeID
-        WHERE a.AttendanceDate = %s AND e.EmpNo IN ({placeholders})
-        GROUP BY e.EmpNo, e.Name
-    """
+    # BOUND PunchTime, AND FILTER ON THE ID RATHER THAN THE EMPLOYEE NUMBER.
+    #
+    # This read ONE day for thirty-two people in OVER TWO MINUTES, while
+    # punch_days below reads a whole MONTH for the same roll in twelve seconds.
+    # Two things were wrong, and the obvious one was not the one that mattered:
+    #
+    #   `e.EmpNo IN (...)` cannot be answered until the whole attendance table
+    #   has been joined to the employee table, because the column being
+    #   filtered lives on the far side of the join.
+    #
+    #   `a.AttendanceDate = ?` was the only bound on the attendance table, and
+    #   it is not what the table is indexed on. EVERY other query in this file
+    #   bounds `a.PunchTime` as well -- that is what `_punch_from`/`_punch_to`
+    #   above are for, and this was the one query that did not use them.
+    #
+    # MEASURED, because the first guess was wrong: moving the filter to
+    # `a.EmployeeID` on its own left it still over 120s. Adding the PunchTime
+    # bound took it to 2.06s. The id filter is kept because it is correct and
+    # free, but the PunchTime bound is what fixed it.
+    #
+    # `timeout=30` on the connection does not rescue any of this -- it never
+    # fired. Found 11 Dec 2026; it is why /api/ops/attendance/preview hung.
+    #
+    # _employee_ids is the same cached lookup punch_days uses, so the mapping
+    # costs nothing after the first call. The join stays, because EmpNo and
+    # Name are still wanted on the way out.
+    on_d = day if isinstance(day, date) else date.fromisoformat(on)
 
     try:
         with _connect() as conn:
             with conn.cursor(as_dict=True) as cur:
-                cur.execute(sql, tuple([on] + wanted))
+                ids = _employee_ids(cur)
+                mine = [ids[e] for e in wanted if e in ids]
+                if not mine:
+                    return {}
+                placeholders = ", ".join(["%d"] * len(mine))
+                cur.execute(f"""
+                    SELECT e.EmpNo,
+                           e.Name,
+                           MIN(CASE WHEN a.InOutMode = 1 THEN a.PunchTime END) AS first_in,
+                           MAX(CASE WHEN a.InOutMode = 2 THEN a.PunchTime END) AS last_out,
+                           COUNT(*)                                            AS punches
+                    FROM Attendance.tblTAttendanceData a
+                    JOIN dbo.tblMEmployee e ON e.ID = a.EmployeeID
+                    WHERE a.EmployeeID IN ({placeholders})
+                      AND a.PunchTime >= %s AND a.PunchTime < %s
+                      AND a.AttendanceDate = %s
+                    GROUP BY e.EmpNo, e.Name
+                """, tuple(mine + [_punch_from(on_d), _punch_to(on_d), on]))
                 rows = cur.fetchall()
     except Exception:                  # noqa: BLE001 — the board still works
         logger.warning("Attendance readers unreachable for %s", on, exc_info=True)

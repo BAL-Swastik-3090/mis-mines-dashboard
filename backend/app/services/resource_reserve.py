@@ -163,7 +163,10 @@ def depletion(db: Session, frm: date, to: date) -> dict:
            for g in GRADES}
 
     # The ungraded estimate, spread the same way every other screen spreads it.
-    split, est_days, basis = es._ore_split(db, frm, to, q.mine_days, sap)
+    # ORE's OWN posted days. _Qty carried one "any material at the mine" set
+    # until 11 December 2026; it now carries a set per material, because SAP
+    # posting overburden says nothing about whether ore has been entered.
+    split, est_days, basis = es._ore_split(db, frm, to, q.ore_days, sap)
 
     out: dict[str, dict] = {}
     for g in GRADES:

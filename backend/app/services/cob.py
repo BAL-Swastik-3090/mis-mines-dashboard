@@ -17,6 +17,7 @@ from sqlalchemy import text
 # against 2,360. See sap_movement.
 from app.services.sap_movement import PRODUCTION_QTY, CONSUMPTION_QTY
 from app.services.plan_source import plan_rows
+from app.services import est_actual
 
 
 # ── COB plant constants ───────────────────────────────────────
@@ -261,6 +262,34 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
             "output_cr2o3_plan":_f(p.get("output_cr2o3_plan")),
         })
 
+    # ── The mine's own concentrate figure, where SAP has not posted ───
+    # The rule the Executive Summary follows, from est_actual. Without it
+    # this card read 560 MT of concentrate for 1-10 December 2026 against
+    # the Executive Summary's 621, the 61 MT being the 10th.
+    #
+    # ONLY THE CONCENTRATE IS FILLED, BECAUSE ONLY THE CONCENTRATE IS TYPED.
+    # prev_day_actual holds COB and no plant feed, so a filled day has an
+    # output and no input. Yield and the input/output ratio are therefore
+    # computed over the POSTED days alone -- adding concentrate to the
+    # numerator while the denominator stayed at SAP's feed would have lifted
+    # the month's yield every time SAP ran a day late, which is the kind of
+    # drift nobody questions because it moves the figure the right way.
+    posted = est_actual.posted_days_by_material(db, from_date, to_date)
+    cob_days = posted[est_actual.MAT_COB]
+    cob_fill = est_actual.fill_by_day(from_date, to_date, (est_actual.MAT_COB,),
+                                      posted)
+    for r in rows:
+        if r["date"] in cob_days:
+            r["cob_source"] = "sap"
+            continue
+        q = cob_fill.get((r["date"], est_actual.MAT_COB))
+        r["cob_source"] = "manual" if q is not None else None
+        if q is not None:
+            r["cob_actual"] = q
+            # The day has no feed, so neither derived figure is computable.
+            r["yield_pct"] = None
+            r["io_ratio"] = None
+
     # ── MTD quantities ────────────────────────────────────────
     mtd_feed     = sum(r["feed_actual"]    or 0 for r in rows)
     mtd_cob      = sum(r["cob_actual"]     or 0 for r in rows)
@@ -270,9 +299,13 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
     mtd_tail_p   = sum(r["tailings_plan"]  or 0 for r in rows)
 
     # ── MTD derived ───────────────────────────────────────────
-    mtd_yield     = _pct(mtd_cob,  mtd_feed)
+    # Posted days only — see the note above the fill.
+    _posted      = [r for r in rows if r.get("cob_source") != "manual"]
+    _pf          = sum(r["feed_actual"] or 0 for r in _posted)
+    _pc          = sum(r["cob_actual"]  or 0 for r in _posted)
+    mtd_yield     = _pct(_pc, _pf)
     mtd_yield_p   = _pct(mtd_cob_p, mtd_feed_p)
-    mtd_io        = round(mtd_feed / mtd_cob, 3) if mtd_cob else None
+    mtd_io        = round(_pf / _pc, 3) if _pc else None
 
     # ── Quality averages (exclude nulls) ──────────────────────
     avg_in_cr   = _avg([r["input_cr2o3"]    for r in rows])
@@ -286,6 +319,14 @@ def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
         "mtd_feed_actual":     round(mtd_feed, 2),
         "mtd_feed_plan":       round(mtd_feed_p, 2),
         "mtd_cob_actual":      round(mtd_cob, 2),
+        # THE SAME FIGURE WITH NOTHING STOOD IN -- SAP's postings alone.
+        # The card above wants the filled total, because it is reported beside
+        # the Executive Summary and the two must agree. A MASS BALANCE WANTS
+        # THIS ONE: prev_day_actual carries concentrate and no plant feed, so
+        # a filled day puts an output into the balance that no input accounts
+        # for, and the difference comes out as a loss nobody can trace. AMIRA
+        # reads this field for exactly that reason.
+        "mtd_cob_actual_posted": round(_pc, 2),
         "mtd_cob_plan":        round(mtd_cob_p, 2),
         "mtd_tailings_actual": round(mtd_tailings, 2),
         "mtd_tailings_plan":   round(mtd_tail_p, 2),
