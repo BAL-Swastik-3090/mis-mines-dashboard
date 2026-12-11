@@ -102,6 +102,7 @@ async def why_why_narrative(
     from_date: date = None,
     to_date:   date = None,
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
     """BAL-AI's reading of the Why-Why figures, returned with the figures.
 
@@ -111,7 +112,7 @@ async def why_why_narrative(
     claim can be checked against the numbers that produced it.
     """
     try:
-        return await ww_svc.generate_narrative(db, from_date, to_date)
+        return await ww_svc.generate_narrative(db, mh, from_date, to_date)
     except Exception as e:
         from app.config import get_settings
         cfg = get_settings()
@@ -126,6 +127,7 @@ async def why_why_training(
     from_date: date = None,
     to_date:   date = None,
     db: Session = Depends(get_db),
+    mh: Session = Depends(get_minehub_db),
 ):
     """Training topics derived from the operating-error breakdowns themselves.
 
@@ -135,7 +137,7 @@ async def why_why_training(
     the evidence, not the people present at them.
     """
     try:
-        return await ww_svc.generate_training(db, from_date, to_date)
+        return await ww_svc.generate_training(db, mh, from_date, to_date)
     except Exception as e:
         from app.config import get_settings
         cfg = get_settings()
