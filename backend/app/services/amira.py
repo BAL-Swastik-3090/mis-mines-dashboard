@@ -691,7 +691,13 @@ def _cob_plant(db: Session, frm: date, to: date,
             "moisture": _weighted(rows, "feed_moisture_lab", "feed_actual"),
         },
         "cob_production": {
-            "ore_qty":  cob.get("mtd_cob_actual") or None,
+            # POSTED ONLY, NEVER THE FILLED TOTAL. The COB card stands the
+            # mine's own concentrate figure in for a day SAP has not reached,
+            # so its headline agrees with the Executive Summary -- but
+            # prev_day_actual holds no plant feed, so taking that total here
+            # would weigh an estimated output against a posted input and show
+            # the shortfall as a loss. See mtd_cob_actual_posted in cob.py.
+            "ore_qty":  cob.get("mtd_cob_actual_posted") or None,
             "cr2o3":    _weighted(rows, "output_cr2o3", "cob_actual"),
             "moisture": _weighted(rows, "output_moisture", "cob_actual"),
         },

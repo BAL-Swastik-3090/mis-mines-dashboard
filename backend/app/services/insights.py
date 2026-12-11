@@ -217,48 +217,27 @@ def _production_mtd(db: Session, from_date: date, to_date: date) -> dict:
         WHERE POSTING_DATE BETWEEN :f AND :t
     """), {"f": from_date, "t": to_date})
     # ── WHICH DAYS THE MINE HAS BEEN POSTED FOR ─────────────────────
-    # ONE SET FOR THE WHOLE MINE, not one per material. This is the rule the
-    # Executive Summary settled on, and reading it the same way here is the
-    # point: the two pages quote the same ore actual or they are not two views
-    # of one month.
+    # FROM THE SHARED RULE, NOT A COPY OF IT. This page quotes the same ore,
+    # overburden and concentrate actuals as the Executive Summary and the MIS
+    # Dashboard, so it must decide "has SAP answered this day" exactly as they
+    # do -- or the three are not three views of one month.
     #
-    # SAP NEVER POSTS A ZERO -- a row exists only where a movement was made --
-    # so "no ore row" cannot be told apart from "ore not keyed in yet" by
-    # looking at ore alone. What CAN be told apart is whether the mine filed
-    # its day at all: once plant 1200 has posted ANY material for a date, that
-    # date has been answered for, and a material with no row against it was
-    # not produced. 16 November 2026 is the case that proves it -- 2,586 CuM
-    # of overburden went in and no ore did, and a per-material set read that
-    # as an unanswered day and let the mine's own 242 MT stand in on a day SAP
-    # had already closed.
-    #
-    # CONCENTRATE KEEPS ITS OWN SET. It is made at plant 1210, a different
-    # place filing its own day, so a posting at the mine says nothing about
-    # whether the plant has reported.
-    mine_days: set[date] = set()
-    cob_days: set[date] = set()
-    for r in sap_rows(db, text("""
-        SELECT POSTING_DATE AS d,
-               SUM(CASE WHEN PLANT='1200' THEN 1 ELSE 0 END) AS mine,
-               SUM(CASE WHEN PLANT='1210'
-                        AND MATERIAL_DESC='CONCENTRATE WITH STD MOISTURE'
-                        THEN 1 ELSE 0 END) AS cob
-          FROM pp_production
-         WHERE POSTING_DATE BETWEEN :f AND :t
-         GROUP BY POSTING_DATE
-    """), {"f": from_date, "t": to_date}):
-        if r.mine:
-            mine_days.add(r.d)
-        if r.cob:
-            cob_days.add(r.d)
-    cov = {"ore": mine_days, "ob": mine_days, "cob": cob_days}
+    # It used to build its own set here, one for the whole mine rather than
+    # one per material, mirroring what the Executive Summary did at the time.
+    # Both have since moved: a day SAP answered with ore alone was reading as
+    # having answered for overburden too, which sent the overburden figure to
+    # nought while the mine had recorded real work. est_actual now holds the
+    # one rule -- per material, with a settlement window so a day SAP has
+    # finished with is not estimated for ever. See the note there, and the
+    # 16 November 2026 case it turns on.
+    cov = est_actual.posted_days_by_material(db, from_date, to_date)
 
     out = {}
     for key, material in (("ore", est_actual.MAT_ORE),
                           ("ob",  est_actual.MAT_OB),
                           ("cob", est_actual.MAT_COB)):
         sap = _f(getattr(row, key))
-        est = est_actual.estimate(from_date, to_date, material, cov[key])
+        est = est_actual.estimate(from_date, to_date, material, cov[material])
         out[key] = sap + est["qty"]
         # Kept alongside so the table can say which it is showing. A day with
         # NEITHER a posting nor a typed figure stays absent from both -- there
@@ -531,17 +510,24 @@ def _production_daily_rows(db: Session, from_date: date, to_date: date) -> list[
     # A day with NEITHER a posting nor a typed figure keeps no row at all, as
     # before. There is nothing to stand in with, and a fabricated zero is the
     # thing this is fixing.
+    # THE COVERED TEST IS THE SHARED ONE, NOT A NON-ZERO VALUE. This built its
+    # own set from `v[key]` being truthy, which made a day SAP had posted as
+    # nought look unanswered and let a typed figure argue with it -- the exact
+    # thing "the estimate stands in, it does not compete" forbids. It also had
+    # no settlement window, so a day SAP has finished with (16 November 2026,
+    # 242 MT typed against no ore posting) would have been stood in for in
+    # this trend for ever, while the total above it had long since settled.
     by_day = {r.dt: {"ore": _f(r.ore), "ob": _f(r.ob), "cob": _f(r.cob)}
               for r in rows}
-    for key, material in (("ore", est_actual.MAT_ORE),
-                          ("ob",  est_actual.MAT_OB),
-                          ("cob", est_actual.MAT_COB)):
-        covered = {d for d, v in by_day.items() if v[key]}
-        for d, _m, q in est_actual.rows(from_date, to_date, (material,)):
-            if d in covered:
-                continue                  # SAP has spoken for this day
-            by_day.setdefault(d, {"ore": 0.0, "ob": 0.0, "cob": 0.0})
-            by_day[d][key] = float(q or 0)
+    posted = est_actual.posted_days_by_material(db, from_date, to_date)
+    fill = est_actual.fill_by_day(
+        from_date, to_date,
+        (est_actual.MAT_ORE, est_actual.MAT_OB, est_actual.MAT_COB), posted)
+    _KEY = {est_actual.MAT_ORE: "ore", est_actual.MAT_OB: "ob",
+            est_actual.MAT_COB: "cob"}
+    for (d, material), q in fill.items():
+        by_day.setdefault(d, {"ore": 0.0, "ob": 0.0, "cob": 0.0})
+        by_day[d][_KEY[material]] = q
 
     return [
         {

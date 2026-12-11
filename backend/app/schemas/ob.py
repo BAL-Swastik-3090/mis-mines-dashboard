@@ -4,8 +4,12 @@ from typing import Optional
 
 
 class ObDayRow(BaseModel):
+    # KEEP bal_source DECLARED -- response_model drops any key this class does
+    # not name, silently. "sap" = SAP posted that day; "manual" = the mine's
+    # own figure standing in because SAP has not reached the day.
     date:      date
     bal_actual: Optional[float] = None
+    bal_source: Optional[str] = None
     ob_plan:    Optional[float] = None
 
 

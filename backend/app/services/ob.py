@@ -11,6 +11,7 @@ from sqlalchemy import text
 from app.services.sap_movement import PRODUCTION_QTY
 from app.services.plan_source import plan_rows
 from app.services.sap_source import sap_rows
+from app.services import est_actual
 
 OB_MATERIAL_NO = "000000000016000009"   # OVERBURDEN in SAP pp_production
 OB_PLANT       = "1200"
@@ -42,8 +43,12 @@ def _get_bal_and_plan(db: Session, from_date: date, to_date: date):
     # climb. It is a per-shift-per-face quantity at the same grain as ORE_QTY, so
     # it sums. MAX kept one row per day and understated the plan ~4x.
     sql_plan = text("""
+        -- NOT ROUNDED PER DAY. Rounding each day and then summing gave this
+        -- card 17,506.11 CuM for 1-10 December 2026 where the Executive
+        -- Summary and the day-wise table both read 17,506.07, because ten
+        -- half-paise roundings accumulate. The total is rounded once, below.
         SELECT Prod_date AS dt,
-               ROUND(COALESCE(SUM(OB_QTY_Cum), 0), 2) AS ob_plan
+               COALESCE(SUM(OB_QTY_Cum), 0) AS ob_plan
         FROM minehub.excavation_plan
         WHERE Prod_date BETWEEN :f AND :t
         GROUP BY Prod_date ORDER BY Prod_date
@@ -54,8 +59,24 @@ def _get_bal_and_plan(db: Session, from_date: date, to_date: date):
     plan_map = {r.dt: float(r.ob_plan or 0)
                 for r in plan_rows(sql_plan, {"f": from_date, "t": to_date})}
 
+    # The mine's own overburden figure for days SAP has not posted, on the
+    # rule the Executive Summary follows -- see est_actual. Without it this
+    # card read 8,208 CuM for 1-10 December 2026 where the Executive Summary
+    # read 10,326, the difference being the 10th, which only the mine had a
+    # figure for. The two are the same statement and must not disagree.
+    posted = est_actual.posted_days_by_material(db, from_date, to_date)
+    ob_days = posted[est_actual.MAT_OB]
+    fill = est_actual.fill_by_day(from_date, to_date, (est_actual.MAT_OB,),
+                                  posted)
+    for (dt, _m), qty in fill.items():
+        bal_map[dt] = qty
+
     all_dates = _date_spine(from_date, to_date)
-    rows = [{"date": dt, "bal_actual": bal_map.get(dt), "ob_plan": plan_map.get(dt)}
+    rows = [{"date": dt, "bal_actual": bal_map.get(dt), "ob_plan": plan_map.get(dt),
+             # Which source that day's figure came from, so the card can mark
+             # an estimated day rather than passing it off as posted.
+             "bal_source": ("sap" if dt in ob_days
+                            else ("manual" if dt in {d for d, _ in fill} else None))}
             for dt in all_dates]
 
     mtd_bal  = sum(bal_map.values())

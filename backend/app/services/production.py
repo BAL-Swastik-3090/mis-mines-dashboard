@@ -12,7 +12,7 @@ from sqlalchemy import text
 from app.services.sap_source import sap_one, sap_rows, sap_session
 from app.services.sap_movement import PRODUCTION_QTY
 # The de-silting plan, the one figure on this page that is not in balcorpdb.
-from app.services import desilting_plan
+from app.services import desilting_plan, est_actual
 from app.services.plan_source import plan_one, plan_rows
 
 
@@ -202,21 +202,58 @@ def get_production_daywise(db: Session, from_date: date, to_date: date) -> list[
 
     all_dates = _date_spine(from_date, to_date)
 
+    # ── The mine's own figure, for days SAP has not posted ──────────────
+    # THE SAME RULE THE EXECUTIVE SUMMARY APPLIES, FROM THE SAME MODULE.
+    # Without this the two screens disagreed on every window whose last day
+    # SAP had not reached: for 1-10 December 2026 the Executive Summary
+    # reported 6,829 MT of ore and this table 5,578, the whole 1,251 MT
+    # difference being the 10th, which SAP had not posted and only the mine
+    # had a figure for. Overburden (2,118 CuM) and COB (61 MT) were out by
+    # the same day. De-silting already stood its own figure in, which is why
+    # that one row agreed while the three beside it did not.
+    #
+    # A FILLED DAY IS MARKED, NOT DISGUISED. `*_source` says "sap" or
+    # "manual" per day so the screen can show which it is; a reader must be
+    # able to tell a posted figure from the mine's own, because they differ
+    # by 37% on the average day (see est_actual's note).
+    posted = est_actual.posted_days_by_material(db, from_date, to_date)
+    ore_days = posted[est_actual.MAT_ORE]
+    ob_days = posted[est_actual.MAT_OB]
+    cob_days = posted[est_actual.MAT_COB]
+    fill = est_actual.fill_by_day(
+        from_date, to_date,
+        (est_actual.MAT_ORE, est_actual.MAT_OB, est_actual.MAT_COB), posted)
+
     rows = []
     for dt in all_dates:
         a  = actuals.get(dt, {})
         op = ore_plan.get(dt, {})
         cp = cob_plan.get(dt, {})
+        ore_sap, ob_sap = _f(a.get("ore_total")), _f(a.get("ob_qty"))
+        cob_sap = _f(a.get("cob_qty"))
+        ore_est = fill.get((dt, est_actual.MAT_ORE))
+        ob_est  = fill.get((dt, est_actual.MAT_OB))
+        cob_est = fill.get((dt, est_actual.MAT_COB))
+        # The grade split belongs to SAP alone: prev_day_actual stores one
+        # ORE figure with no HG/MG/LG of its own, so a filled day carries a
+        # total and leaves the three grade cells as they were. Inventing a
+        # split here would make the grades stop adding up to the total.
         rows.append({
             "date":        dt,
-            "ore_actual":  _f(a.get("ore_total")),
+            "ore_actual":  ore_sap if dt in ore_days else ore_est,
+            "ore_source":  "sap" if dt in ore_days else
+                           ("manual" if ore_est is not None else None),
             "ore_plan":    _f(op.get("ore_plan")),
             "ore_hg":      _f(a.get("ore_hg")),
             "ore_mg":      _f(a.get("ore_mg")),
             "ore_lg":      _f(a.get("ore_lg")),
-            "ob_actual":   _f(a.get("ob_qty")),
+            "ob_actual":   ob_sap if dt in ob_days else ob_est,
+            "ob_source":   "sap" if dt in ob_days else
+                           ("manual" if ob_est is not None else None),
             "ob_plan":     _f(op.get("ob_plan")),
-            "cob_actual":  _f(a.get("cob_qty")),
+            "cob_actual":  cob_sap if dt in cob_days else cob_est,
+            "cob_source":  "sap" if dt in cob_days else
+                           ("manual" if cob_est is not None else None),
             "cob_plan":    _f(cp.get("cob_plan")),
             "hg_plan":     _f(op.get("hg_plan")),
             "mg_plan":     _f(op.get("mg_plan")),
@@ -279,14 +316,37 @@ def get_mtd_totals(db: Session, from_date: date, to_date: date) -> dict:
     """)
     cr = plan_one(sql_cob_plan, {"from_date": from_date, "to_date": to_date})
 
+    # ── The same stand-in the day-wise rows apply ──────────────────────
+    # THREE ENDPOINTS READ THIS: /production/summary, /production/grade and
+    # the MTD fields of /production/daywise itself. Leaving it on SAP alone
+    # made that last one contradict its own rows -- they summed to 13,956 CuM
+    # of overburden for 1-10 December 2026 while mtd_ob_actual beside them
+    # said 8,208, a gap of 5,748 inside a single response. A reader totalling
+    # the column got one answer and the headline gave another.
+    #
+    # The grade totals below are deliberately NOT filled: prev_day_actual
+    # holds one ORE figure with no HG/MG/LG of its own, so there is nothing
+    # to add to them. The Executive Summary apportions its estimate across
+    # grades by the day's plan, which is a derived split and says so; doing it
+    # here would make hg+mg+lg stop reconciling to the SAP grade rows this
+    # same call returns. They stay SAP's, and ore_actual carries the total.
+    posted = est_actual.posted_days_by_material(db, from_date, to_date)
+    fill = est_actual.fill_by_day(
+        from_date, to_date,
+        (est_actual.MAT_ORE, est_actual.MAT_OB, est_actual.MAT_COB), posted)
+    add = {est_actual.MAT_ORE: 0.0, est_actual.MAT_OB: 0.0,
+           est_actual.MAT_COB: 0.0}
+    for (_d, mat), qty in fill.items():
+        add[mat] += qty
+
     # _f() can return None when SQL SUM returns NULL (empty date range).
     # Use "or 0.0" to ensure every MTD field is always a float.
     return {
-        "ore_actual": _f(ar.ore_mtd)  or 0.0,
+        "ore_actual": (_f(ar.ore_mtd) or 0.0) + add[est_actual.MAT_ORE],
         "ore_plan":   _f(pr.ore_plan) or 0.0,
-        "ob_actual":  _f(ar.ob_mtd)   or 0.0,
+        "ob_actual":  (_f(ar.ob_mtd)  or 0.0) + add[est_actual.MAT_OB],
         "ob_plan":    _f(pr.ob_plan)  or 0.0,
-        "cob_actual": _f(ar.cob_mtd)  or 0.0,
+        "cob_actual": (_f(ar.cob_mtd) or 0.0) + add[est_actual.MAT_COB],
         "cob_plan":   _f(cr.cob_plan) or 0.0,
         "hg_actual":  _f(ar.hg_mtd)   or 0.0,
         "mg_actual":  _f(ar.mg_mtd)   or 0.0,
