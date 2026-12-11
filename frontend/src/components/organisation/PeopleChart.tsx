@@ -34,6 +34,12 @@ export interface ChartPost {
   post_id: number; title: string; post_type: string;
   reports_to_post_id: number | null;
   org_unit_id: number; unit: string; unit_code: string;
+  // Which arm of the company the UNIT belongs to, and -- separately -- whether
+  // the PERSON is stationed somewhere other than the mine. A corporate unit
+  // full of mine-based staff and a mine department staffed from Balasore are
+  // both real here, so one flag could not carry both.
+  unit_scope: "MINE" | "PLANT" | "CORPORATE" | "SHARED";
+  away_from_mine: boolean;
   emp_id: string | null; person: string | null;
   person_left: boolean; person_unknown: boolean;
   designation: string | null; location: string | null;
@@ -125,7 +131,8 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
                     : proposed ? <CircleHelp className="w-3 h-3 shrink-0 text-amber-500" />
                                : <UserRound className="w-3 h-3 shrink-0 text-emerald-600" />}
                   <span className={`text-[12.5px] font-semibold
-                    ${left ? "text-rose-700 line-through decoration-rose-400" : "text-navy"}`}>
+                    ${left ? "text-rose-700 line-through decoration-rose-400"
+                      : p.away_from_mine ? "text-txt-muted" : "text-navy"}`}>
                     {p.person}
                   </span>
                 </>
@@ -147,6 +154,11 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
               {left && (
                 <span className="rounded bg-rose-100 px-1 text-[9.5px] font-bold text-rose-700">
                   has left
+                </span>
+              )}
+              {p.away_from_mine && !left && (
+                <span className="rounded bg-slate-200 px-1 text-[9.5px] font-semibold text-txt-muted">
+                  {p.location ?? "not at the mine"}
                 </span>
               )}
               {p.person_unknown && (
@@ -207,6 +219,9 @@ export default function PeopleChart({ posts, selected, onSelect }: Props) {
           <UserRoundX className="w-2.5 h-2.5 text-rose-500" /> vacant
         </span>
         {/* ~ marks a vacancy date that is a stand-in. Every one is, today. */}
+        <span className="inline-flex items-center gap-1">
+          <span className="h-2 w-2 rounded-sm bg-slate-300" /> not stationed at the mine
+        </span>
         <span className="text-txt-light">~ means the date is a stand-in</span>
         <span className="ml-auto inline-flex gap-1.5">
           <button type="button" onClick={expandAll}

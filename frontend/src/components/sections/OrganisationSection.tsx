@@ -163,6 +163,7 @@ export default function OrganisationSection() {
   // Two readings of the same tree, behind one button. Explore answers "who
   // does this person work with"; the full tree answers "how big is this".
   const [chartMode, setChartMode] = useState<"explore" | "tree">("explore");
+  const [opensOn, setOpensOn] = useState<number | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -176,6 +177,7 @@ export default function OrganisationSection() {
       setSummary(u.data?.summary ?? {});
       setGaps(g.data ?? null);
       setChart(c.data?.posts ?? []);
+      setOpensOn(c.data?.opens_on ?? null);
     } catch (e) {
       setError(errorOf(e, "Could not load the organisation."));
     } finally { setLoading(false); }
@@ -338,12 +340,12 @@ export default function OrganisationSection() {
                   </span>
                   <span className="text-[11px] text-txt-light">
                     {chartMode === "explore"
-                      ? "Click the count on a card to move the chart onto that person."
+                      ? "Opens on the mine. Grey is somebody not stationed here."
                       : "Open a branch to see who reports into it."}
                   </span>
                 </div>
                 {chartMode === "explore"
-                  ? <OrgExplorer posts={chart} onSelect={setSelected} />
+                  ? <OrgExplorer posts={chart} onSelect={setSelected} opensOn={opensOn} />
                   : <PeopleChart posts={chart} selected={selected} onSelect={setSelected} />}
               </>
             ) : view === "map" ? (

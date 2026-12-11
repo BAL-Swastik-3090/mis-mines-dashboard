@@ -280,6 +280,13 @@ def chart(request: Request,
     incharge reporting to a mines manager, and that is most of what an
     organisation chart is for.
 
+    Balasore Alloys is mines, plant and corporate, so the tree does not all
+    hang off the mine: a finance person stationed at Kaliapani reports to the
+    CFO, and drawing them under the mines head would state a line that does
+    not exist. unit_scope says which arm a unit belongs to; away_from_mine
+    says the person is not stationed at the mine, which is a different
+    question with a different answer and is read from the payroll master.
+
     Identity comes from the payroll master: name, and whether they still work
     here. Designation prefers what HR maintains in minehub and falls back to
     the master. Everything the screen needs to be honest about a node —
@@ -290,7 +297,13 @@ def chart(request: Request,
 
     rows = [dict(r) for r in pg.execute(text("""
         SELECT p.post_id, p.title, p.post_type, p.reports_to_post_id,
-               u.org_unit_id, u.name AS unit, u.code AS unit_code,
+               u.org_unit_id, u.name AS unit, u.code AS unit_code, u.scope AS unit_scope,
+               -- Where somebody is stationed is a fact of the payroll master,
+               -- not of this unit. A person at Balasore inside a mine
+               -- department is still not a mine person, and that is exactly
+               -- the case the chart has to be able to show.
+               (v.location IS NOT NULL AND v.location NOT ILIKE '%Sukinda Mines%')
+                   AS away_from_mine,
                h.holding_id, h.emp_id, h.basis, h.source,
                h.confirmed_at IS NOT NULL AS confirmed,
                COALESCE(v.empname, pa.legal_name) AS person,
@@ -321,14 +334,27 @@ def chart(request: Request,
     """)).mappings()]
 
     held = sum(1 for r in rows if r["person"])
+
+    # The post the chart should open on. Not the root: the root is the Board,
+    # and this is the mine's dashboard — somebody opening it wants the mine,
+    # with the company above it reachable rather than in the way.
+    opens_on = next(
+        (r["post_id"] for r in rows
+         if r["unit_code"] == "SUKINDA_MINES" and r["post_type"] == "SITE_HEAD"),
+        next((r["post_id"] for r in rows if r["reports_to_post_id"] is None), None),
+    )
+
     return {
         "posts": rows,
+        "opens_on": opens_on,
         "summary": {
             "posts": len(rows),
             "filled": held,
             "vacant": len(rows) - held,
             "confirmed": sum(1 for r in rows if r["confirmed"]),
             "departed": sum(1 for r in rows if r["person_left"]),
+            "away_from_mine": sum(1 for r in rows if r["away_from_mine"]),
+            "outside_the_mine": sum(1 for r in rows if r["unit_scope"] != "MINE"),
         },
     }
 

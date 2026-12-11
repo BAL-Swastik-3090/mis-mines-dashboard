@@ -26,13 +26,16 @@
 import React, { useMemo, useState, useEffect } from "react";
 import {
   ChevronRight, Home, UserRound, UserRoundX, UserRoundMinus, CircleHelp,
-  Users, Clock, CornerLeftUp,
+  Users, Clock, CornerLeftUp, Mountain,
 } from "lucide-react";
 import type { ChartPost } from "./PeopleChart";
 
 interface Props {
   posts: ChartPost[];
   onSelect: (unitId: number) => void;
+  // Which post to open on. The mine, not the Board -- this is the mine's
+  // dashboard, and the company above it should be reachable, not in the way.
+  opensOn?: number | null;
 }
 
 function initials(name: string) {
@@ -43,6 +46,10 @@ function initials(name: string) {
 function state(p: ChartPost) {
   if (!p.person) return "vacant" as const;
   if (p.person_left) return "left" as const;
+  // Somebody stationed away from the mine is drawn grey whatever else is true
+  // of them: the question the chart is being asked here is "is this one of
+  // mine", and for them the answer is no.
+  if (p.away_from_mine) return "away" as const;
   if (!p.confirmed) return "proposed" as const;
   return "confirmed" as const;
 }
@@ -50,12 +57,17 @@ function state(p: ChartPost) {
 const RING: Record<string, string> = {
   vacant: "border border-dashed border-rose-300 bg-rose-50/40",
   left: "ring-1 ring-rose-300 bg-rose-50/50",
+  away: "ring-1 ring-slate-200 bg-slate-100/70",
   proposed: "ring-1 ring-amber-200 bg-white",
   confirmed: "ring-1 ring-emerald-200 bg-white",
 };
 const DOT: Record<string, string> = {
   vacant: "bg-rose-100 text-rose-600", left: "bg-rose-100 text-rose-700",
+  away: "bg-slate-200 text-txt-muted",
   proposed: "bg-amber-100 text-amber-800", confirmed: "bg-emerald-100 text-emerald-800",
+};
+const SCOPE_LABEL: Record<string, string> = {
+  CORPORATE: "Corporate", PLANT: "Plant", SHARED: "Shared function", MINE: "",
 };
 
 function Card({ p, kids, onOpen, onSelect, big = false }: {
@@ -76,7 +88,8 @@ function Card({ p, kids, onOpen, onSelect, big = false }: {
                   className="block w-full text-left">
             <p className={`font-bold leading-tight ${big ? "text-[14px]" : "text-[12px]"}
                 ${st === "left" ? "text-rose-700 line-through decoration-rose-400"
-                : st === "vacant" ? "text-rose-600" : "text-navy"}`}>
+                : st === "vacant" ? "text-rose-600"
+                : st === "away" ? "text-txt-muted" : "text-navy"}`}>
               {p.person ?? "Vacant"}
             </p>
             <p className={`leading-tight text-txt-muted ${big ? "text-[11.5px]" : "text-[10.5px]"}`}>
@@ -96,6 +109,17 @@ function Card({ p, kids, onOpen, onSelect, big = false }: {
         {st === "left" && (
           <span className="rounded bg-rose-100 px-1 text-[9.5px] font-bold text-rose-700">
             has left the company
+          </span>
+        )}
+        {st === "away" && (
+          <span className="rounded bg-slate-200 px-1 text-[9.5px] font-semibold text-txt-muted">
+            {p.location ?? "away from the mine"}
+          </span>
+        )}
+        {SCOPE_LABEL[p.unit_scope] && (
+          <span className="rounded border border-slate-300 px-1 text-[9.5px]
+                           font-semibold text-txt-muted">
+            {SCOPE_LABEL[p.unit_scope]}
           </span>
         )}
         {st === "proposed" && (
@@ -136,7 +160,7 @@ function Card({ p, kids, onOpen, onSelect, big = false }: {
   );
 }
 
-export default function OrgExplorer({ posts, onSelect }: Props) {
+export default function OrgExplorer({ posts, onSelect, opensOn }: Props) {
   const { byId, kids, root } = useMemo(() => {
     const byId = new Map(posts.map((p) => [p.post_id, p]));
     const kids = new Map<number, ChartPost[]>();
@@ -157,8 +181,11 @@ export default function OrgExplorer({ posts, onSelect }: Props) {
   }, [posts]);
 
   const [focus, setFocus] = useState<number | null>(null);
-  useEffect(() => { if (focus === null && root) setFocus(root.post_id); },
-            [root, focus]);
+  useEffect(() => {
+    if (focus !== null) return;
+    const start = opensOn != null && byId.has(opensOn) ? opensOn : root?.post_id;
+    if (start != null) setFocus(start);
+  }, [root, focus, opensOn, byId]);
 
   const here = focus !== null ? byId.get(focus) : undefined;
   if (!here) {
@@ -184,8 +211,15 @@ export default function OrgExplorer({ posts, onSelect }: Props) {
           <button type="button" onClick={() => root && setFocus(root.post_id)}
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5
                              font-semibold text-indigo-600 hover:bg-indigo-50">
-            <Home className="w-3 h-3" />Top
+            <Home className="w-3 h-3" />Board
           </button>
+          {opensOn != null && byId.has(opensOn) && focus !== opensOn && (
+            <button type="button" onClick={() => setFocus(opensOn)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5
+                               font-semibold text-indigo-600 hover:bg-indigo-50">
+              <Mountain className="w-3 h-3" />The mine
+            </button>
+          )}
           {chain.map((c) => (
             <React.Fragment key={c.post_id}>
               <ChevronRight className="w-3 h-3 shrink-0 text-txt-light" />
