@@ -81,12 +81,24 @@ def units(request: Request,
                    h.source,
                    h.confirmed_at,
                    h.derived_note,
-                   pa.legal_name AS person
+                   -- The master is the source of truth for who an employee
+                   -- is; minehub.party is a September import that was never
+                   -- re-read. Fall back to it only when the id resolves
+                   -- nowhere, because a name is better than a bare number.
+                   COALESCE(v.empname, pa.legal_name) AS person,
+                   v.designation AS person_designation,
+                   -- The payroll's word on whether they still work here.
+                   -- Two people were sitting in posts on this chart months
+                   -- after leaving, and nothing on the screen said so.
+                   (v.status = 'Withdrawn') AS person_left,
+                   (v.empid IS NULL AND h.emp_id IS NOT NULL) AS person_unknown
               FROM org_post p
               LEFT JOIN org_post_holding h
                      ON h.post_id = p.post_id AND h.valid_to IS NULL
                     AND h.basis = 'SUBSTANTIVE'
               LEFT JOIN party pa ON pa.party_id = h.party_id
+              LEFT JOIN balcorpdb.v_employee_master v
+                     ON v.empid::text = h.emp_id
              WHERE p.status = 'ACTIVE'
                AND p.post_type IN ('DEPARTMENT_HEAD', 'SITE_HEAD')
         )
@@ -95,6 +107,8 @@ def units(request: Request,
                pl.code AS plant_code, pl.name AS plant_name,
                COALESCE(c.people, 0) AS people,
                hd.post_id, hd.post_title, hd.holding_id, hd.person AS head_name,
+               hd.person_left AS head_left, hd.person_unknown AS head_unknown,
+               hd.person_designation AS head_designation,
                hd.emp_id AS head_emp_id, hd.confirmed_at IS NOT NULL AS head_confirmed,
                hd.source AS head_source, hd.derived_note AS head_note,
                (SELECT count(*) FROM org_post p2
@@ -173,16 +187,26 @@ def unit(unit_id: int, request: Request,
                ru.name AS reports_to_unit,
                h.holding_id, h.emp_id, h.basis, h.valid_from, h.source,
                h.derived_note, h.confirmed_by, h.confirmed_at,
-               pa.party_id, pa.legal_name AS person, pa.email, pa.phone,
-               (SELECT e.designation FROM party_employment e
-                 WHERE e.party_id = pa.party_id AND e.valid_to IS NULL
-                 ORDER BY e.valid_from DESC LIMIT 1) AS designation
+               pa.party_id,
+               COALESCE(v.empname, pa.legal_name) AS person,
+               -- The September import holds 69 emails against the master's
+               -- 642, and some of the 69 disagree with it. Prefer the master.
+               COALESCE(NULLIF(v.email, 'NA'), pa.email) AS email,
+               pa.phone,
+               (v.status = 'Withdrawn') AS person_left,
+               (v.empid IS NULL AND h.emp_id IS NOT NULL) AS person_unknown,
+               v.department AS person_department,
+               COALESCE(v.designation,
+                   (SELECT e.designation FROM party_employment e
+                     WHERE e.party_id = pa.party_id AND e.valid_to IS NULL
+                     ORDER BY e.valid_from DESC LIMIT 1)) AS designation
           FROM org_post p
           LEFT JOIN org_post rp ON rp.post_id = p.reports_to_post_id
           LEFT JOIN org_unit ru ON ru.org_unit_id = rp.org_unit_id
           LEFT JOIN org_post_holding h
                  ON h.post_id = p.post_id AND h.valid_to IS NULL
           LEFT JOIN party pa ON pa.party_id = h.party_id
+          LEFT JOIN balcorpdb.v_employee_master v ON v.empid::text = h.emp_id
          WHERE p.org_unit_id = :id
          ORDER BY CASE p.post_type
                     WHEN 'SITE_HEAD' THEN 1 WHEN 'FUNCTIONAL_HEAD' THEN 2

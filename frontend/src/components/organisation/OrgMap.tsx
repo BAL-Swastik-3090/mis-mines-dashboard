@@ -27,13 +27,15 @@
  */
 
 import React, { useMemo } from "react";
-import { Building2, UserRound, UserRoundX, CircleHelp, BriefcaseBusiness } from "lucide-react";
+import { Building2, UserRound, UserRoundX, CircleHelp, BriefcaseBusiness,
+         UserRoundMinus } from "lucide-react";
 
 export interface MapUnit {
   org_unit_id: number; name: string; code: string; parent_id: number | null;
   people: number; posts: number;
   vacancies?: number; vacancy_oldest_days?: number | null;
   head_name: string | null; head_confirmed: boolean;
+  head_left?: boolean; head_unknown?: boolean;
   proposed_head?: { name?: string | null } | null;
 }
 
@@ -47,14 +49,20 @@ interface Props {
  *  sideways, which is the shape this data actually makes. */
 function Box({ u, selected, onSelect }: { u: MapUnit } & Omit<Props, "units">) {
   const name = u.head_name ?? u.proposed_head?.name ?? null;
-  const proposed = Boolean(name) && !u.head_confirmed;
+  // Someone the payroll says has left is not in the post, whatever the
+  // register still records -- so that outranks "proposed" on the box.
+  const left = Boolean(name) && Boolean(u.head_left);
+  const proposed = Boolean(name) && !left && !u.head_confirmed;
   const isSel = selected === u.org_unit_id;
 
   return (
     <button
       type="button"
       onClick={() => onSelect(u.org_unit_id)}
-      title={`${u.name} — ${name ? (proposed ? `${name} (proposed)` : name) : "no head recorded"}`}
+      title={`${u.name} — ${name
+        ? left ? `${name} (has left the company)`
+        : proposed ? `${name} (proposed)` : name
+        : "no head recorded"}`}
       className={`w-[168px] shrink-0 rounded-xl px-3 py-2.5 text-left transition
                   ${isSel ? "ring-2 ring-indigo-400 bg-indigo-50/60"
                           : name ? "ring-1 ring-slate-200 bg-white hover:ring-indigo-300"
@@ -64,11 +72,13 @@ function Box({ u, selected, onSelect }: { u: MapUnit } & Omit<Props, "units">) {
       <p className="mt-1 flex items-center gap-1 text-[10.5px] leading-tight">
         {name ? (
           <>
-            {proposed
-              ? <CircleHelp className="w-3 h-3 shrink-0 text-amber-500" />
-              : <UserRound className="w-3 h-3 shrink-0 text-emerald-600" />}
-            <span className={`truncate ${proposed ? "text-amber-700" : "text-emerald-700"}`}>
-              {name}{proposed ? " · proposed" : ""}
+            {left ? <UserRoundMinus className="w-3 h-3 shrink-0 text-rose-600" />
+              : proposed
+                ? <CircleHelp className="w-3 h-3 shrink-0 text-amber-500" />
+                : <UserRound className="w-3 h-3 shrink-0 text-emerald-600" />}
+            <span className={`truncate ${left ? "text-rose-700 line-through decoration-rose-400"
+                                              : proposed ? "text-amber-700" : "text-emerald-700"}`}>
+              {name}{left ? "" : proposed ? " · proposed" : ""}
             </span>
           </>
         ) : (
@@ -82,6 +92,18 @@ function Box({ u, selected, onSelect }: { u: MapUnit } & Omit<Props, "units">) {
         {u.people} {u.people === 1 ? "person" : "people"}
         {u.posts > 0 ? ` · ${u.posts} post${u.posts === 1 ? "" : "s"}` : ""}
       </p>
+      {left && (
+        <p className="mt-1 rounded bg-rose-50 px-1.5 py-0.5 text-[10px]
+                      font-semibold text-rose-700">
+          Has left — post is really empty
+        </p>
+      )}
+      {u.head_unknown && (
+        <p className="mt-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px]
+                      font-semibold text-txt-muted">
+          Not on the payroll master
+        </p>
+      )}
       {/* The count says there is a gap. The age is what makes anybody act on
           it, so it is on the box rather than a tab away. */}
       {(u.vacancies ?? 0) > 0 && (
@@ -164,6 +186,9 @@ export default function OrgMap({ units, selected, onSelect }: Props) {
         <span className="inline-flex items-center gap-1.5">
           <span className="inline-block h-3 w-4 rounded border-2 border-dashed border-rose-300" />
           no head at all
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <UserRoundMinus className="w-3 h-3 text-rose-600" /> has left the company
         </span>
         {roots.length > 1 && (
           <span className="font-semibold text-rose-600">

@@ -47,6 +47,7 @@ interface Unit {
   vacancies: number; vacancy_oldest_days: number | null;
   post_id: number | null; post_title: string | null;
   head_name: string | null; head_emp_id: string | null; head_confirmed: boolean;
+  head_left: boolean; head_unknown: boolean; head_designation: string | null;
   proposed_head: ProposedHead | null;
   sap_labels: string | null;
 }
