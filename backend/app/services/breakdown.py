@@ -86,7 +86,25 @@ from typing import Any, Iterable, Sequence
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services.sap_source import sap_rows, sap_session
+
 TABLE = "zpm_iw29_notifications"
+
+# ── READ ON THE FEED, AND DECIDE THE DIALECT FROM THE SAME SESSION ──────────
+# This table lives in BOTH databases, and until 10 December 2026 every read
+# here went to balcorpdb -- not by decision, but because these three queries
+# were the ones nobody wrapped. Being named in sap_source.AVAILABLE routed
+# nothing; that set is a note with no code reading it.
+#
+# THE WRAPPING CANNOT BE JUST THE execute(). _stamps() picks MySQL or Postgres
+# SQL from the session it is handed, and db_now() reads that database's clock.
+# Hand those the MySQL session while the query runs on Postgres and the SQL is
+# built in the wrong dialect -- so each function below opens the feed session
+# ONCE and asks all three the same question.
+#
+# Proved equal before the move, over 967 machines: 0 differed, and Dec 1-9 2026
+# came to 208,240.01 hours on both. The 11 rows balcorpdb has that the feed
+# lacks are 2023 orphans with no DESC_TECH_OBJECT, which no window can reach.
 
 # AN EVENT BELONGS TO EVERY WINDOW IT OVERLAPS, and each window counts only
 # the hours that fall inside it. A fault raised on 24 September and still open
@@ -264,16 +282,21 @@ def spans_by(
     `key` is a SQL expression (a column, usually EQUIPMENT or
     DESC_TECH_OBJECT); `where` is the caller's own filter, ANDed on.
     """
-    w_start, w_end = window(from_date, to_date, now=db_now(db))
-    _start, _end = _stamps(db)
-    sql = text(f"""
-        SELECT {key} AS bd_key, {_start} AS bd_s, {_end} AS bd_e
-        FROM {TABLE}
-        WHERE {OVERLAP_WHERE}
-        {("AND " + where) if where else ""}
-    """)
+    with sap_session(db) as sap:
+        w_start, w_end = window(from_date, to_date, now=db_now(sap))
+        _start, _end = _stamps(sap)
+        sql = text(f"""
+            SELECT {key} AS bd_key, {_start} AS bd_s, {_end} AS bd_e
+            FROM {TABLE}
+            WHERE {OVERLAP_WHERE}
+            {("AND " + where) if where else ""}
+        """)
+        # Drained inside the session; the clipping below needs no connection.
+        rows = sap.execute(
+            sql, {**params(from_date, to_date), **(bind or {})}).fetchall()
+
     out: dict[Any, list[tuple[datetime, datetime]]] = defaultdict(list)
-    for r in db.execute(sql, {**params(from_date, to_date), **(bind or {})}):
+    for r in rows:
         start = r.bd_s
         if start is None:
             continue
@@ -351,11 +374,13 @@ def counts_by(
         {("AND " + where) if where else ""}
         GROUP BY {key}
     """)
+    # No dialect split in this one -- OVERLAP_WHERE and IS_OPEN are plain SQL
+    # both engines read the same way -- so it needs the feed, not the session.
     return {
         r.bd_key: {"events": int(r.n_all or 0),
                    "closed": int(r.n_closed or 0),
                    "open": int(r.n_open or 0)}
-        for r in db.execute(sql, {**params(from_date, to_date), **(bind or {})})
+        for r in sap_rows(db, sql, {**params(from_date, to_date), **(bind or {})})
     }
 
 
@@ -380,19 +405,27 @@ def event_rows(
     for a list — each is a real fault — and wrong for a sum. Callers wanting a
     total must use hours_by or total_hours.
     """
-    w_start, w_end = window(from_date, to_date, now=db_now(db))
-    _start, _end = _stamps(db)
-    cols = ("".join(f", {e}" for e in extra)) if extra else ""
-    sql = text(f"""
-        SELECT {_start} AS bd_s, {_end} AS bd_e,
-               {IS_OPEN} AS bd_open{cols}
-        FROM {TABLE}
-        WHERE {OVERLAP_WHERE}
-        {("AND " + where) if where else ""}
-        ORDER BY {order}
-    """)
+    with sap_session(db) as sap:
+        w_start, w_end = window(from_date, to_date, now=db_now(sap))
+        _start, _end = _stamps(sap)
+        cols = ("".join(f", {e}" for e in extra)) if extra else ""
+        sql = text(f"""
+            SELECT {_start} AS bd_s, {_end} AS bd_e,
+                   {IS_OPEN} AS bd_open{cols}
+            FROM {TABLE}
+            WHERE {OVERLAP_WHERE}
+            {("AND " + where) if where else ""}
+            ORDER BY {order}
+        """)
+        # `extra` is the caller's own column list. Postgres folds an unquoted
+        # identifier to lower case, so an un-aliased name would come back under
+        # a key the caller does not look for -- equipment.py already aliases
+        # both of its columns, which is what makes this safe.
+        rows = sap.execute(
+            sql, {**params(from_date, to_date), **(bind or {})}).fetchall()
+
     out: list[dict[str, Any]] = []
-    for r in db.execute(sql, {**params(from_date, to_date), **(bind or {})}):
+    for r in rows:
         m = dict(r._mapping)
         start, end = m.pop("bd_s"), m.pop("bd_e")
         if start is None:

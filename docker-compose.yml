@@ -67,6 +67,51 @@ services:
       - mines_network
     restart: unless-stopped
 
+  # ── REPORTER (scheduled Executive Summary · no port) ─────────────
+  #
+  # Its own container because it carries Chromium: ~400 MB of image the API has
+  # no use for, and a render that holds hundreds of megabytes while it runs.
+  # Beside the API workers that would come out of the memory serving the page
+  # people are reading.
+  #
+  # And because the API runs TWO gunicorn workers. A scheduler inside it would
+  # exist twice and post the mine's figures twice. migration 150's unique index
+  # would catch that -- but a design that depends on a constraint catching it is
+  # wrong and surviving by luck.
+  reporter:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.reporter
+    container_name: mines_reporter
+    env_file:
+      - .env
+    environment:
+      - TZ=${TZ:-Asia/Kolkata}
+      # ITS OWN ADDRESS, over this network. Never a URL a caller supplies: a
+      # renderer that opens whatever address it is handed is an SSRF engine
+      # pointed at the inside of the network. The service name, not localhost
+      # -- inside a container localhost is the container.
+      - REPORT_DASHBOARD_URL=http://frontend:3333
+    # NO `ports` AND NO `expose`. Nothing reaches this container; it reaches
+    # out. A browser anybody on the network could aim is the thing to avoid.
+    depends_on:
+      - backend
+      - frontend
+    # THE CAP IS THE POINT. Chromium will use whatever it is given; told it has
+    # 1 GB it renders in a few hundred megabytes and stays there. Without a cap
+    # a bad render can take the host down, which is the "pressure on the
+    # server" this container exists to avoid.
+    mem_limit: 1g
+    mem_reservation: 256m
+    # Chromium writes its renderer heap to /dev/shm. Docker's default is 64 MB,
+    # which it silently overruns on a page this size -- the symptom is a blank
+    # render, not an error. --disable-dev-shm-usage in the renderer covers this
+    # too; both, because either alone has been known to not be enough.
+    shm_size: 512m
+    networks:
+      - mines_network
+    restart: unless-stopped
+
   # ── CACHE (Redis) ────────────────────────────────────────────────
   redis:
     image: redis:7-alpine

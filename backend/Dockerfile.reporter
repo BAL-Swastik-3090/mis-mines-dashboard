@@ -1,0 +1,61 @@
+# The reporter: renders the Executive Summary and posts it.
+#
+# A SEPARATE IMAGE FROM THE API, on purpose. This one carries Chromium and its
+# font and graphics libraries -- several hundred megabytes that the API has no
+# use for. Building them into the API image would put that weight on every
+# deploy of the dashboard, and a render's memory spike beside the workers
+# serving the page people are reading.
+#
+# It shares the same ./app source, so the schedule, the recipient list and the
+# mailer are literally the same code the screen uses. Two implementations of
+# "who is on the list" is how a screen comes to show a list the 14:00 mail is
+# no longer using.
+
+# PINNED TO BOOKWORM (Debian 12), not plain python:3.12-slim.
+#
+# The unpinned tag now resolves to Debian 13 (trixie), where the font packages
+# `playwright install --with-deps` asks for were renamed -- ttf-unifont became
+# fonts-unifont, ttf-ubuntu-font-family became fonts-ubuntu. Playwright
+# 1.49.1's dependency list still names the old ones, so the build dies with
+# "E: Package 'ttf-unifont' has no installation candidate".
+#
+# The real defect was the floating base: the image this builds changed under
+# us without a line of this file changing. Pinning the Debian release is what
+# makes the build reproducible; upgrading Playwright would fix today's error
+# and leave the next base-image jump to fail the same way.
+FROM python:3.12-slim-bookworm
+
+# Same reasoning as backend/Dockerfile: every figure here is Odisha wall-clock,
+# and the send time is read in local time. A container on UTC would send the
+# 10:30 report at 16:00.
+ENV TZ=Asia/Kolkata
+ENV PYTHONUNBUFFERED=1
+
+# Playwright keeps its browsers under the user's home by default, which is not
+# where a rebuilt layer would find them. Pinned so the download below and the
+# lookup at runtime agree.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime \
+    && echo $TZ > /etc/timezone \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Chromium AND its system libraries. `--with-deps` is what installs the second
+# half; without it the browser is present and fails to start, which presents as
+# a blank render rather than a missing file.
+RUN pip install --no-cache-dir playwright==1.49.1 \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY ./app ./app
+
+# No port. Nothing reaches this container; it reaches out. A renderer that
+# accepted requests would be a browser anybody on the network could aim.
+CMD ["python", "-m", "app.reporter"]

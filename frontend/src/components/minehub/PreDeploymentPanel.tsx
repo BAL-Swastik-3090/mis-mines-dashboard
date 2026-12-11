@@ -28,12 +28,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle, CalendarDays, CheckCircle2, Download, Info, Layers, Loader2,
-  Search, Truck, Wrench, X,
+  Search, Tags, Truck, Wrench, X,
 } from "lucide-react";
 
 import api from "@/lib/api";
 import { useAuth } from "@/contexts/useAuth";
 import MachineDrawer from "./MachineDrawer";
+import {
+  inClass as inClassOf, LABEL_TOTAL, matches, UNLABELLED, wearsLabel,
+} from "./preDeploymentFilter";
 import {
   Alert, Button, Card, CardHeader, Chip, EmptyRow, filterSelectClass,
   inputClass, Td, Th, Tile, type Tone,
@@ -83,7 +86,12 @@ interface Machine {
   elsewhere_source: string | null;
   elsewhere_days: number | null;
   disagrees: boolean;
+  // What the mine calls this machine. The same labels the Equipment Registry
+  // applies, not a second vocabulary — add one there and it turns up here.
+  labels: MachineLabel[];
 }
+
+interface MachineLabel { code: string; label: string; tone: Tone }
 
 interface Box {
   owner: string; kind: string;
@@ -96,6 +104,16 @@ interface ClassBox {
   hired: number;
 }
 
+/** A row of the By label table. Two codes are not labels at all:
+ *  `__none__` is the machines wearing none, `__total__` is the total row —
+ *  which counts DISTINCT machines and so does not equal the column above it. */
+interface LabelRow {
+  code: string; label: string; tone: Tone;
+  total: number; running: number; down: number; long_down: number;
+  hired: number;
+  double_counted?: number;
+}
+
 interface Sheet {
   day: string; shift: string | null;
   machines: Machine[]; summary: Box[];
@@ -103,10 +121,22 @@ interface Sheet {
   // browser: the figures have to agree with the export and the summary, and
   // three places counting the same machines is three places to disagree.
   classes: ClassBox[];
+  // Counted by label, including an Unlabelled row. Server-side for the same
+  // reason the classes are: the screen, the export and the summary have to
+  // agree, and three places counting the same machines is three places to
+  // disagree.
+  labels: LabelRow[];
+  // Defined in Manage labels but on no machine in service. A footer, not
+  // rows of zero — a table of empty rows reads as a broken table.
+  unused_labels: string[];
   disagreements: number;
 }
 
 const SHIFTS = ["A", "B", "C", "GENERAL"];
+
+/** The server's two non-label rows, named once so the table, the filter and
+ *  the chip strip cannot drift apart on a magic string. */
+
 
 function today(): string {
   const d = new Date();
@@ -140,6 +170,10 @@ export default function PreDeploymentPanel() {
   // One equipment class, or all of them. Set by clicking a class card, which
   // is what makes those cards worth the space they take.
   const [cls, setCls] = useState<string | null>(null);
+  // Which label is being looked at. Independent of the class filter on
+  // purpose: "the Old tippers that are down" is three narrowings of the same
+  // list, and each one has to survive the other two.
+  const [lbl, setLbl] = useState<string | null>(null);
   const [saving, setSaving] = useState<number | null>(null);
 
   // Which machine's history is open beside the sheet. The row opens it; the
@@ -171,20 +205,16 @@ export default function PreDeploymentPanel() {
 
   useEffect(() => { void load(); }, [load]);
 
-  const machines = useMemo(() => {
-    const q = find.trim().toLowerCase();
-    return (sheet?.machines ?? []).filter((m) => {
-      if (only === "down" && m.declaration === "READY") return false;
-      // "Not looked at yet" — carried over from a previous day and nobody has
-      // confirmed it today. This is the list somebody actually works through.
-      if (only === "todo" && !m.carried_over) return false;
-      if (only === "clash" && !m.disagrees) return false;
-      if (cls && (m.type_name || "Unclassified") !== cls) return false;
-      if (!q) return true;
-      return [m.fleet_code, m.asset_ref, m.type_name, m.reason]
-        .some((v) => (v ?? "").toLowerCase().includes(q));
-    });
-  }, [sheet, find, only, cls]);
+  /* THE TABLE AND THE COUNTS ABOVE IT NARROW THE SAME WAY, FROM ONE PLACE.
+     They did not. The rows were filtered here and the chip counts in a second
+     memo below, and when the label filter was added to only one of them,
+     clicking a label lit the row up, changed every count, and left the table
+     underneath showing the whole fleet. Two filters over the same list is two
+     filters to keep in step, and this is what it costs when they slip. */
+  const machines = useMemo(
+    () => (sheet?.machines ?? []).filter(
+      (m) => matches(m, { only, cls, lbl, find })),
+    [sheet, find, only, cls, lbl]);
 
   const tippers = machines.filter((m) => m.is_tipper);
   const rest = machines.filter((m) => !m.is_tipper);
@@ -263,13 +293,17 @@ export default function PreDeploymentPanel() {
   // class cards and these buttons narrow different things, so counting the
   // whole sheet here meant selecting Dozer and still reading "Everything · 78"
   // above three rows.
+  // The chip counts narrow by class and label but NOT by the chips
+  // themselves -- "Not working · 8" has to count the 8 within the current
+  // class and label, or pressing it shows a number that was never true.
   const inClass = useMemo(
     () => (sheet?.machines ?? []).filter(
-      (m) => !cls || (m.type_name || "Unclassified") === cls),
-    [sheet, cls]);
+      (m) => inClassOf(m, cls) && wearsLabel(m, lbl)),
+    [sheet, cls, lbl]);
 
   // Is anything at all narrowing the list right now?
-  const narrowed = Boolean(cls) || only !== "all" || find.trim() !== "";
+  const narrowed = Boolean(cls) || Boolean(lbl) || only !== "all"
+                || find.trim() !== "";
 
   const down = inClass.filter((m) => m.declaration !== "READY");
   const todo = inClass.filter((m) => m.carried_over);
@@ -377,6 +411,16 @@ export default function PreDeploymentPanel() {
         </Card>
       )}
 
+      {/* ── by label ──────────────────────────────────────────────────── */}
+      {(sheet?.labels?.length ?? 0) > 1 && (
+        <LabelTable
+          rows={sheet!.labels}
+          unused={sheet?.unused_labels ?? []}
+          on={lbl}
+          onPick={(code) => setLbl(lbl === code ? null : code)}
+        />
+      )}
+
       {said && (
         <Alert tone={said.clash ? "warning" : "success"}>{said.text}</Alert>
       )}
@@ -393,6 +437,34 @@ export default function PreDeploymentPanel() {
             className={inputClass + " pl-9"}
           />
         </div>
+        {/* WHAT IS NARROWING THIS LIST, BESIDE THE LIST. The By class and By
+            label cards sit a screen-height above the table; with the page
+            scrolled to the rows, a filter set up there is invisible, and a
+            short list reads as a short fleet. These say so where the rows
+            are, and clear from here too. */}
+        {cls && (
+          <button onClick={() => setCls(null)}
+            title="Stop filtering by class"
+            className="inline-flex items-center gap-1.5 rounded-full border
+                       border-indigo/40 bg-indigo/10 px-3 py-1 text-[12px]
+                       font-medium text-indigo hover:bg-indigo/20">
+            <Layers className="w-3.5 h-3.5" /> {cls}
+            <X className="w-3.5 h-3.5 opacity-70" />
+          </button>
+        )}
+        {lbl && (
+          <button onClick={() => setLbl(null)}
+            title="Stop filtering by label"
+            className="inline-flex items-center gap-1.5 rounded-full border
+                       border-violet/40 bg-violet/10 px-3 py-1 text-[12px]
+                       font-medium text-violet hover:bg-violet/20">
+            <Tags className="w-3.5 h-3.5" />
+            {lbl === UNLABELLED
+              ? "Unlabelled"
+              : (sheet?.labels ?? []).find((r) => r.code === lbl)?.label ?? lbl}
+            <X className="w-3.5 h-3.5 opacity-70" />
+          </button>
+        )}
         <button onClick={() => setOnly("all")} className={filterSelectClass(only === "all")}>
           Everything · {inClass.length}
         </button>
@@ -484,6 +556,154 @@ export default function PreDeploymentPanel() {
 }
 
 /* ── one class, as a card you can press ───────────────────────────────────── */
+
+/* ── the fleet, counted by what the mine calls it ──────────────────────────
+ *
+ *  A TABLE, NOT CARDS. The class cards work because there are thirteen of
+ *  them and you scan for red; labels are few, each row carries six figures,
+ *  and the point is comparing one row against another. "New 95% available,
+ *  Old 61%" is a replacement case, and until this table existed it needed a
+ *  spreadsheet to make.
+ *
+ *  THE ROWS DO NOT ADD UP TO THE FLEET, AND THEY SHOULD NOT. A machine may
+ *  carry several labels — New AND fitted with an Eddy pump are both true — so
+ *  it is counted under each. Rather than hide that, the total row counts
+ *  distinct machines and a line underneath says how many are doubled. Summing
+ *  the column would print 79 machines out of 78 and lose the table its
+ *  credibility on the first morning anybody checked it.
+ */
+function LabelTable({ rows, unused, on, onPick }: {
+  rows: LabelRow[];
+  unused: string[];
+  on: string | null;
+  onPick: (code: string) => void;
+}) {
+  const total = rows.find((r) => r.code === LABEL_TOTAL);
+  const body = rows.filter((r) => r.code !== LABEL_TOTAL);
+  const doubled = total?.double_counted ?? 0;
+
+  const pct = (r: LabelRow) =>
+    r.total ? Math.round((100 * r.running) / r.total) : null;
+
+  return (
+    <Card>
+      <CardHeader
+        title="By label"
+        subtitle="The same machines counted by what the mine calls them. Labels come from the Equipment Registry — add one there and it appears here. Click a row to see only those machines."
+        subtitleOnIcon
+        icon={Tags}
+        tone="violet"
+        actions={on ? (
+          <Button variant="secondary" onClick={() => onPick(on)}>
+            <X className="w-3.5 h-3.5" /> All labels
+          </Button>
+        ) : undefined}
+      />
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr>
+              <Th>Label</Th>
+              <Th className="text-right">Machines</Th>
+              <Th className="text-right">Working</Th>
+              <Th className="text-right">Not working</Th>
+              <Th className="text-right">Long B/D</Th>
+              <Th className="text-right">Hired</Th>
+              <Th className="text-right">Available</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {body.map((r) => {
+              const p = pct(r);
+              const active = on === r.code;
+              return (
+                <tr
+                  key={r.code}
+                  onClick={() => onPick(r.code)}
+                  title={`Show only the ${r.label.toLowerCase()} machines`}
+                  className={`cursor-pointer transition-colors
+                    ${active ? "bg-gold/10" : "hover:bg-bg-light/60"}`}
+                >
+                  <Td>
+                    <div className="flex items-center gap-2">
+                      <Chip tone={r.tone} dot={r.code !== UNLABELLED}>
+                        {r.label}
+                      </Chip>
+                      {active && (
+                        <span className="text-[10.5px] text-gold font-semibold">
+                          showing
+                        </span>
+                      )}
+                    </div>
+                  </Td>
+                  <Td className="text-right tabular-nums font-medium">{r.total}</Td>
+                  <Td className="text-right tabular-nums text-emerald">{r.running}</Td>
+                  <Td className={`text-right tabular-nums ${r.down ? "text-danger font-medium" : "text-txt-light"}`}>
+                    {r.down || "—"}
+                  </Td>
+                  {/* Counted apart because it is the figure that changes a
+                      plan: a long breakdown is not coming back this week. */}
+                  <Td className={`text-right tabular-nums ${r.long_down ? "text-danger font-semibold" : "text-txt-light"}`}>
+                    {r.long_down || "—"}
+                  </Td>
+                  <Td className="text-right tabular-nums text-txt-muted">
+                    {r.hired || "—"}
+                  </Td>
+                  <Td className="text-right tabular-nums font-semibold">
+                    {p === null ? "—" : (
+                      <span className={p >= 85 ? "text-emerald"
+                                     : p >= 70 ? "text-warning" : "text-danger"}>
+                        {p}%
+                      </span>
+                    )}
+                  </Td>
+                </tr>
+              );
+            })}
+
+            {total && (
+              <tr className="border-t-2 border-border bg-bg-light/70 font-semibold">
+                <Td>{total.label}</Td>
+                <Td className="text-right tabular-nums">{total.total}</Td>
+                <Td className="text-right tabular-nums text-emerald">{total.running}</Td>
+                <Td className="text-right tabular-nums text-danger">{total.down}</Td>
+                <Td className="text-right tabular-nums text-danger">{total.long_down}</Td>
+                <Td className="text-right tabular-nums text-txt-muted">{total.hired}</Td>
+                <Td className="text-right tabular-nums">
+                  {pct(total) === null ? "—" : `${pct(total)}%`}
+                </Td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* WHY THE COLUMN DOES NOT ADD UP, NEXT TO THE COLUMN. Left unsaid, the
+          first person to sum it finds a machine that is not there and stops
+          trusting the rest of the screen. */}
+      {(doubled > 0 || unused.length > 0) && (
+        <div className="px-5 py-2.5 border-t border-border-light bg-bg-light
+                        text-[11.5px] text-txt-muted space-y-1">
+          {doubled > 0 && (
+            <div>
+              {doubled === 1
+                ? "1 machine carries more than one label and is counted on each row"
+                : `${doubled} machines carry more than one label and are counted on each row`}
+              , so the rows above total more than the fleet. The total counts each
+              machine once.
+            </div>
+          )}
+          {unused.length > 0 && (
+            <div>
+              Defined but on no machine in service:{" "}
+              <span className="text-txt-secondary">{unused.join(", ")}</span>.
+            </div>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 function ClassCard({ box, on, onClick }: {
   box: ClassBox; on: boolean; onClick: () => void;
@@ -757,6 +977,20 @@ function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
             {m.fleet_code}
           </button>
           <div className="text-[11px] text-txt-light">{m.type_name}</div>
+          {/* WHY THIS ROW IS IN THIS LIST. Filtered to Old, the labels are
+              what let somebody spot the machine that is labelled wrongly —
+              which is the commonest fault in a tagged fleet and invisible
+              without them. */}
+          {(m.labels?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap gap-1 mt-1">
+              {m.labels.map((t) => (
+                <Chip key={t.code} tone={t.tone} dot={false}
+                      className="text-[10px] px-1.5 py-0">
+                  {t.label}
+                </Chip>
+              ))}
+            </div>
+          )}
         </Td>
         <Td>
           <div className="flex items-center gap-1.5">

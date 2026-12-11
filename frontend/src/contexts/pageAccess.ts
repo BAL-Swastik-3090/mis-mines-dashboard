@@ -213,6 +213,20 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   // Unlike AMIRA there is no narrower audience to separate, so a permission of
   // its own would be a row to seed per role for no gain.
   "executive-summary": ["dashboard.mis"],
+  // GATED ON THE REGISTRY, NOT ON dashboard.mis, even though it sits between
+  // two pages that use it. The list is .some() -- any one of these opens the
+  // page -- so adding dashboard.mis here would not narrow anything, it would
+  // show every machine's breakdown reason to everyone who can read the MIS
+  // dashboard.
+  //
+  // registry.VIEW, not registry.browse, by the mine's decision on 10 December
+  // 2026. The board shows what the Pre-deployment tab shows, and browse is
+  // what that tab asks for -- but availability is read by people who never
+  // open the register: the shift viewers and the approvers who need to know
+  // what can work today without being able to change a machine's record.
+  // view is held by all fifteen who held browse and five more, so this
+  // widened the page and took it from nobody.
+  "equipment-availability": ["platform.registry.view"],
   // Gated on the MIS dashboard's own permission. Inventing
   // dashboard.product-costing would mean seeding a row per role in
   // mines_role_page_access before a single person could see the screen. The
@@ -274,6 +288,9 @@ const LANDING_RANK: Record<AppPage, number> = {
   // Above MIS, where the mine asked for it: the one-screen management view
   // comes before the operational detail it summarises.
   "executive-summary": 5,
+  // Between the one-screen management view and the operational dashboard,
+  // where the mine asked for it: what can run today, before what it produced.
+  "equipment-availability": 7,
   "mis": 10,
   "oee": 20,
   // Directly below OEE, where it was before it had a page of its own.

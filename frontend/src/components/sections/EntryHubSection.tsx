@@ -134,6 +134,20 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
     void qc.invalidateQueries({ queryKey: ["rom-range"] });
     void qc.invalidateQueries({ queryKey: ["rom-pending"] });
     void qc.invalidateQueries({ queryKey: ["rom-locations"] });
+    // AND AMIRA, WHICH IS BUILT OUT OF THIS TABLE. Its Block Model and ROM
+    // columns are mines_rom_entry weighted by tonnage, so a block grade filed
+    // here moves them -- but nothing on this screen reads ["amira"], so the
+    // cache was never touched and the dashboard went on serving the figures
+    // it had.
+    //
+    // IT LOOKED INTERMITTENT, WHICH IS WHY IT SURVIVED. The client holds a
+    // query fresh for five minutes (providers.tsx staleTime). File a grade
+    // inside that window and AMIRA shows nothing; file one after it and the
+    // next mount refetches and everything saved since appears at once. On
+    // 10 Dec 2026 a block grade was filed at 15:20:16 and did not show, the
+    // next at 15:28:44 and both did -- eight minutes apart, straddling the
+    // five-minute line, and reported as a broken entry screen.
+    void qc.invalidateQueries({ queryKey: ["amira"] });
   }, [qc]);
 
   // A saved stack changes the stacks and how much of each ROM sample is left
@@ -143,6 +157,10 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
   const afterStack = useCallback(() => {
     void qc.invalidateQueries({ queryKey: ["rom-stack"] });
     void qc.invalidateQueries({ queryKey: ["rom-stack-samples"] });
+    // AMIRA's ROM Stack column IS these stacks, on both chains -- ore from the
+    // stack lines, COB from the stack itself -- so a saved stack moves it for
+    // the same reason a saved ROM sample moves the two columns before it.
+    void qc.invalidateQueries({ queryKey: ["amira"] });
   }, [qc]);
 
   // The de-silting plan feeds the KPI card in the production section, the

@@ -46,6 +46,7 @@ from typing import Any, Iterable
 
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
+from app.services.sap_source import is_postgres as sap_is_postgres, sap_rows
 
 # SAP plant codes. 1100 smelts on five furnaces, 1110 on one.
 PLANTS: tuple[tuple[str, str], ...] = (
@@ -72,10 +73,35 @@ CHARS: dict[str, str] = {
 PARAMS = ("cr", "si", "c", "p", "s")
 
 # The production day, dug out of the identity and tolerant of the colon typo.
-_PROD_DAY = (
+# ── THE SAMPLE'S OWN DAY, SPELLED FOR EACH ENGINE ───────────────────────────
+# SAMPLEIDENTITY carries the date: "F1/COMP/13.10.2026". Pulling it out needs
+# two functions neither engine shares with the other -- MySQL has
+# SUBSTRING_INDEX and STR_TO_DATE, Postgres has neither -- so unlike the
+# furnace match above there is no single spelling to fall back on. The SQL has
+# to know which engine it is about to run on; sap_source.is_postgres() is there
+# for exactly this, and answers the same question sap_session() is about to.
+#
+# regexp_replace with a GREEDY '^.*' is the Postgres reading of
+# SUBSTRING_INDEX(.., -1): everything after the LAST '/COMP/'. split_part
+# would take the second field instead, which is the same thing only while no
+# identity carries two -- none does today, and this does not depend on it.
+_PROD_DAY_MY = (
     "STR_TO_DATE("
     "REPLACE(SUBSTRING_INDEX(SAMPLEIDENTITY, '/COMP/', -1), ':', '.'),"
     " '%d.%m.%Y')"
+)
+# A CAPTURE, NOT A STRIP, AND IT MATTERS. Postgres does not promise to apply
+# the WHERE before the SELECT list, so this expression meets rows the
+# LIKE '%/COMP/%' was supposed to have removed -- and to_date('F1') raises,
+# taking the whole page with it. substring() returns NULL when the pattern
+# does not match, and to_date(NULL) is NULL, so an unparseable identity drops
+# out of the BETWEEN exactly as MySQL's STR_TO_DATE already made it.
+# The pattern insists on dd.mm.yyyy for the same reason: 783 identities carry
+# /COMP/ followed by something that is not a date.
+_PROD_DAY_PG = (
+    "to_date(replace(substring(SAMPLEIDENTITY from "
+    r"'/COMP/([0-9]{2}[.:][0-9]{2}[.:][0-9]{4})$'"
+    "), ':', '.'), 'DD.MM.YYYY')"
 )
 
 _YIELD_SQL = text("""
@@ -106,21 +132,39 @@ _YIELD_SQL = text("""
      GROUP BY d, plant, work_center
 """).bindparams(bindparam("plants", expanding=True))
 
-_ANALYSIS_SQL = text(f"""
-    SELECT PLANT              AS plant,
-           SAMPLELOCATION     AS furnace,
-           {_PROD_DAY}        AS d,
-           UPPER(SHORTTEXTCHARA) AS chara,
-           RESULT             AS val
-      FROM qm_inprocess_inspect_result
-     WHERE SHIFT = :shift
-       AND PLANT IN :plants
-       AND SAMPLEIDENTITY LIKE '%/COMP/%'
-       AND SAMPLELOCATION REGEXP '^F[0-9]+$'
-       AND UPPER(SHORTTEXTCHARA) IN :chars
-       AND {_PROD_DAY} BETWEEN :frm AND :to
+# The furnace codes SAMPLELOCATION may carry, replacing a MySQL REGEXP.
+# F1-F9 rather than the five that exist today: a sixth furnace should appear
+# when it is commissioned, not wait for somebody to remember this list. The
+# chart only ever draws the furnaces the data actually contains.
+FURNACE_CODES = [f"F{i}" for i in range(1, 10)]
+
+def _analysis_sql(prod_day: str):
+    """The composite-assay read, spelled for one engine."""
+    return text(f"""
+        SELECT PLANT              AS plant,
+               SAMPLELOCATION     AS furnace,
+               {prod_day}        AS d,
+               UPPER(SHORTTEXTCHARA) AS chara,
+               RESULT             AS val
+          FROM qm_inprocess_inspect_result
+         WHERE SHIFT = :shift
+           AND PLANT IN :plants
+           AND SAMPLEIDENTITY LIKE '%/COMP/%'
+           -- REGEXP IS MySQL-ONLY. Postgres spells it `~`, and there is no
+           -- operator both accept, so the pattern is enumerated instead.
+           -- It must keep rejecting ' F1' -- a real value in this column, with a
+           -- leading space -- which '^F[0-9]+$' rejected by anchoring at F.
+           -- An IN list rejects it for the same reason, by exact match.
+           AND SAMPLELOCATION IN :furnaces
+           AND UPPER(SHORTTEXTCHARA) IN :chars
+           AND {prod_day} BETWEEN :frm AND :to
 """).bindparams(bindparam("plants", expanding=True),
-                bindparam("chars", expanding=True))
+                    bindparam("chars", expanding=True),
+                    bindparam("furnaces", expanding=True))
+
+
+_ANALYSIS_SQL_MY = _analysis_sql(_PROD_DAY_MY)
+_ANALYSIS_SQL_PG = _analysis_sql(_PROD_DAY_PG)
 
 
 def _f(v: Any) -> float | None:
@@ -165,15 +209,18 @@ def get_plant_output(db: Session, frm: date, to: date) -> dict:
     """Ferrochrome produced per furnace per day, with the day's composite assay."""
     plants = [code for code, _ in PLANTS]
 
-    produced = db.execute(_YIELD_SQL, {
+    produced = sap_rows(db, _YIELD_SQL, {
         "frm": frm, "to": to, "plants": plants,
-    }).fetchall()
+    })
 
     analysis: dict[tuple, dict] = defaultdict(dict)
-    for r in db.execute(_ANALYSIS_SQL, {
+    # Which engine will answer decides which spelling is sent.
+    analysis_sql = (_ANALYSIS_SQL_PG if sap_is_postgres(db) else _ANALYSIS_SQL_MY)
+    for r in sap_rows(db, analysis_sql, {
         "frm": frm, "to": to, "plants": plants,
         "shift": COMPOSITE_SHIFT, "chars": list(CHARS),
-    }).fetchall():
+        "furnaces": FURNACE_CODES,
+    }):
         key = (r.plant, r.d, r.furnace)
         analysis[key][CHARS[r.chara]] = _f(r.val)
 

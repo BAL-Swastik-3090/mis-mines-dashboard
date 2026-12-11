@@ -8,6 +8,7 @@ Actuals only — no plan data.
 from datetime import date
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from app.services.sap_source import sap_rows
 
 
 def get_plant_performance(db: Session, from_date: date, to_date: date) -> dict:
@@ -25,8 +26,13 @@ def get_plant_performance(db: Session, from_date: date, to_date: date) -> dict:
         -- It is in so that pointing this query at the feed later cannot
         -- silently double plant output. get_rehandling_daywise already
         -- deduplicates the same table on the same key.
+        -- ALIASED IN LOWER CASE, DELIBERATELY. MySQL hands the column back
+        -- spelled as written, PLANT; Postgres folds an unquoted identifier to
+        -- lower case and hands back `plant`. `r.PLANT` therefore raises
+        -- "could not locate column" the moment this read goes to the feed.
+        -- An explicit lower-case alias is the one spelling both return.
         SELECT
-            PLANT,
+            PLANT                              AS plant,
             ROUND(SUM(CONFIRMED_YIELD), 2)     AS total,
             COUNT(DISTINCT POSTING_DATE)        AS days
         FROM (
@@ -43,7 +49,7 @@ def get_plant_performance(db: Session, from_date: date, to_date: date) -> dict:
         GROUP BY PLANT
     """)
 
-    rows = db.execute(sql, {"from_date": from_date, "to_date": to_date}).fetchall()
+    rows = sap_rows(db, sql, {"from_date": from_date, "to_date": to_date})
 
     bal_total = 0.0
     suk_total = 0.0
@@ -51,10 +57,10 @@ def get_plant_performance(db: Session, from_date: date, to_date: date) -> dict:
     suk_days  = 0
 
     for r in rows:
-        if r.PLANT == "1100":
+        if r.plant == "1100":
             bal_total = float(r.total or 0)
             bal_days  = int(r.days or 0)
-        elif r.PLANT == "1110":
+        elif r.plant == "1110":
             suk_total = float(r.total or 0)
             suk_days  = int(r.days or 0)
 

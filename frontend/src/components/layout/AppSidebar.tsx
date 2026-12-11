@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Sparkles, Timer, Users, Zap } from "lucide-react";
+import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Forklift, Sparkles, Timer, Users, Zap } from "lucide-react";
 import { useAppPage, type AppPage } from "@/contexts/useAppPage";
 import { canOpen } from "@/contexts/pageAccess";
 import { useSidebar }               from "@/contexts/useSidebar";
@@ -44,6 +44,7 @@ export type NavItem =
 
 const NAV_ITEMS: NavItem[] = [
   { kind: "page", id: "executive-summary", label: "Executive Summary",        icon: ClipboardCheck  },
+  { kind: "page", id: "equipment-availability", label: "Equipment Availability", icon: Forklift },
   { kind: "page", id: "mis",             label: "MIS Dashboard",              icon: LayoutDashboard },
   { kind: "page", id: "weather",         label: "Weather Forecast",           icon: CloudSun        },
   { kind: "page", id: "oee",             label: "OEE",                        icon: Activity        },

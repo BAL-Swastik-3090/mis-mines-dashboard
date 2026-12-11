@@ -47,6 +47,7 @@ const ROW_TONE: Record<DataHealthStatus, string> = {
 
 const SECTION_LABEL: Record<string, string> = {
   "executive-summary": "Executive Summary",
+  "equipment-availability": "Equipment Availability",
   "mis": "MIS Dashboard",
   "oee": "OEE",
   "lcm": "LCM",

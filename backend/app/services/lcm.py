@@ -28,7 +28,7 @@ import math
 from datetime import date
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from app.services.sap_source import sap_one
+from app.services.sap_source import sap_one, sap_rows
 
 from app.services import breakdown as bd
 from app.services import ibm_rates
@@ -480,12 +480,12 @@ def _sap_pm(db: Session, machines: list[dict], fd: date, td: date) -> float:
     params: dict = {"fd": fd, "td": td, "plant": PLANT, "wc": WORK_CENTRE}
     for i, m in enumerate(machines):
         params[f"e{i}"] = m["sap_eq"]
-    row = db.execute(text(f"""
+    row = sap_one(db, text(f"""
         SELECT COALESCE(SUM(WORK_HOURS), 0) AS hrs
         FROM mm_plant_maint_calibration
         WHERE ORDER_TYPE = 'BA03' AND PLANT = :plant AND MAIN_WORK_CTR = :wc
           AND EQUIPMENT_NO IN ({ph}) AND BASIC_START_DATE BETWEEN :fd AND :td
-    """), params).fetchone()
+    """), params)
     return _n(row.hrs) if row else 0.0
 
 
@@ -570,7 +570,7 @@ def _plan_actual(db: Session, fd: date, td: date) -> dict:
     # One scan, because the two are posted independently: in October SAP had
     # ore for every day but was missing overburden on five of them.
     covered_ore, covered_ob = set(), set()
-    for r in db.execute(text(f"""
+    for r in sap_rows(db, text(f"""
         SELECT POSTING_DATE AS d,
                SUM(CASE WHEN MATERIAL_NO IN ({ph}) THEN 1 ELSE 0 END) AS ore_rows,
                SUM(CASE WHEN MATERIAL_NO = :obmat THEN 1 ELSE 0 END) AS ob_rows

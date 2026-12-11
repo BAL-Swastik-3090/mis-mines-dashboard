@@ -226,6 +226,23 @@ def grade_plan(db: Session, fd: date, td: date) -> list[dict]:
     """Planned Cr2O3 % and Cr:Fe by grade for the months in the period,
     tonnage-weighted. A range such as "40-52" contributes its lower bound,
     which is how a grade floor is read."""
+    # STILL ON balcorpdb, AND IT CANNOT MOVE YET -- the one reader of the
+    # monthly plan that the daily plan cannot replace.
+    #
+    # insights._ore_ob_full_month_plan dropped this table on 10 December 2026
+    # because it wanted TONNAGE, and tonnage sums out of minehub.excavation_plan
+    # (lcm._grade_plan already reads HG_QTY/MG_QTY/LG_QTY there). This function
+    # wants the planned QUALITY per grade as well -- Cr2O3_Percentage and
+    # CrFe_Ratio -- and there is no daily equivalent: excavation_plan carries
+    # the three grade tonnages and no assay columns at all. minehub.grade_spec
+    # is shaped for exactly this and is EMPTY.
+    #
+    # So moving only the tonnage would change this figure without removing the
+    # MySQL read, which is churn with risk and no gain. It moves when the mine
+    # either puts Cr2O3/Cr:Fe on the daily Excavation Plan screen or fills
+    # grade_spec -- both a schema decision, not a code one.
+    #
+    # NOTE THE TABLE IS GOING STALE: it has no row after November 2026.
     rows = _my_rows(db, """
         SELECT Grade, Tonnage, Cr2O3_Percentage, CrFe_Ratio FROM mines_monthly_excavation_plan
         WHERE Mode = 'ORE' AND Prod_Month BETWEEN :fm AND :tm AND Tonnage > 0""",

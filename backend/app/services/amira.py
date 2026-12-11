@@ -152,6 +152,9 @@ _ROM_SQL = text("""
             AS moisture,
         -- THE BLOCK HALF, WEIGHTED BY THE SAME TONNAGE. See _block_model().
         SUM(CASE WHEN block_cr2o3_pct IS NOT NULL THEN 1 ELSE 0 END) AS n_block,
+        -- THE TONNAGE THE BLOCK GRADE COVERS, so a part-filled period can say
+        -- how much of itself is missing instead of only how many rows.
+        SUM(CASE WHEN block_cr2o3_pct IS NOT NULL THEN qty_mt END) AS block_qty,
         SUM(CASE WHEN block_cr2o3_pct IS NOT NULL THEN qty_mt * block_cr2o3_pct END)
           / NULLIF(SUM(CASE WHEN block_cr2o3_pct IS NOT NULL THEN qty_mt END), 0)
             AS block_cr2o3
@@ -224,7 +227,35 @@ def _mine_entry(frm: date, to: date,
         "moisture": (float(r.moisture)
                      if full(r.n_moisture) and r.moisture is not None else None),
     }
-    return {"block_model": _block_model(r, full, rom), "rom": rom}
+    block = _block_model(r, full, rom)
+    return {"block_model": block, "rom": rom,
+            "pending": {} if block else {"block_model": _block_pending(r)}}
+
+
+def _block_pending(r) -> str:
+    """Why the Block Model column is empty, in the period's own numbers.
+
+    THE COLUMN IS ALL-OR-NOTHING ON PURPOSE (see _block_model), so a reader
+    who has just filed a block grade and still sees nothing has no way to
+    tell a rule from a fault. On 10 December 2026 that cost a round trip: two
+    of December's fifteen ROM samples carried a grade, the column stayed
+    blank, and the entry screen -- which had saved both correctly -- was
+    reported as broken.
+
+    EVERY FIGURE HERE IS COUNTED, none is written in. The sentence is built
+    from the same row the column itself is decided on, so it cannot drift
+    from the rule it explains.
+    """
+    n, got = int(r.samples), int(r.n_block or 0)
+    if not got:
+        return (f"no block grade has been filed against any of this "
+                f"period\u2019s {n} ROM samples")
+    qty = float(r.ore_qty or 0) or None
+    bq = float(r.block_qty or 0)
+    share = f" \u2014 {bq:,.2f} MT of {qty:,.2f}" if qty else ""
+    return (f"block grade filed on {got} of {n} ROM samples{share}. "
+            f"The column fills when every sample carries one, so that the "
+            f"grade cannot move each time another row is filed")
 
 
 def _block_model(r, full, rom: dict) -> dict[str, float | None]:
@@ -1008,6 +1039,13 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
         return {}
     try:
         rows = pg.execute(_STACK_SQL, {"frm": frm, "to": to}).mappings().all()
+        # Counted here rather than inferred from an empty result, so the
+        # screen can tell "nobody stacked in this period" from "minehub could
+        # not be read" -- which look identical in an empty dict.
+        n_stacks = pg.execute(text(
+            "SELECT count(*) FROM minehub.mines_rom_stack "
+            " WHERE created_on BETWEEN :frm AND :to"),
+            {"frm": frm, "to": to}).scalar() or 0
     except Exception:                                       # noqa: BLE001
         logger.warning("the ROM stack stage could not be read", exc_info=True)
         return {}
@@ -1034,6 +1072,15 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
             "moisture_imputed": int(r["imputed"]),
             "stacks": int(r["lines"]),
         }
+    # WHY THE ORE COLUMN IS EMPTY, when it is. The ore side is assembled from
+    # stack LINES, so "a stack exists" and "the column can be built" are two
+    # different statements and the reader needs to know which failed.
+    if "ore" not in out:
+        out["pending"] = {"rom_stack": (
+            "no stack was created in this period"
+            if not n_stacks else
+            f"{n_stacks} stack(s) created in this period, none of them "
+            f"ore (HG, MG or LG) with lines behind it")}
     return out
 
 
@@ -1044,13 +1091,14 @@ def _rom_stack(frm: date, to: date) -> dict[str, dict[str, float | None]]:
 ORE_QUALITY_VARIANCE: frozenset[str] = frozenset({"rom_stack", "mine_despatch"})
 
 
-def _build_chain(stage_defs: tuple[tuple[str, str], ...],
+def _build_chain(stage_defs: tuple[tuple[str, str], ...],  # noqa: C901
                  built: tuple[str, ...],
                  figures: dict[str, dict[str, float | None]],
                  chain_from: str | None = None,
                  shared: tuple[str, ...] = (),
                  rate: dict[str, Any] | None = None,
                  quality_variance: frozenset[str] = frozenset(),
+                 pending: dict[str, str] | None = None,
                  ) -> tuple[list[dict[str, Any]], dict[str, float | None]]:
     """One chain: its stages in order, and the Total column beneath them.
 
@@ -1182,6 +1230,13 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],
             "chromium_loss": _round(loss),
             "contribution_loss": _round(_contribution(loss, rate)),
             "loss_against": loss_against,
+            # WHY THIS COLUMN IS EMPTY, when its source could say. Set only on
+            # a stage with no figures, and only by the source that knows --
+            # the chain cannot work it out from an empty dict. Without it the
+            # screen prints "not yet sourced" over a column the mine has been
+            # filling in, which reads as a fault in the entry screen.
+            "pending_reason": (None if available
+                               else (pending or {}).get(key)),
         })
         # Only a stage that HAS a figure becomes the next one's baseline. An
         # unsourced stage is stepped over rather than resetting the chain, and
@@ -1255,6 +1310,9 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
     # ORE_ROM_DESTINATION still decides which samples this one counts.
     ore_mine = _mine_entry(frm, to, ORE_ROM_DESTINATION)
     stack = _rom_stack(frm, to)
+    # Each source explains its own empty columns; neither knows about the
+    # other's, so they are merged here and nowhere else.
+    ore_pending = {**ore_mine.get("pending", {}), **stack.get("pending", {})}
 
     # ONE RATE FOR THE WHOLE REPORT, picked on the month it ENDS in, and both
     # chains get the same object. Reading it per chain would be two round
@@ -1266,6 +1324,7 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
         STAGES, BUILT,
         {**ore_mine, "rom_stack": stack.get("ore", {}), **_ends(ore_tot)},
         rate=rate,
+        pending=ore_pending,
         # ORE ONLY. ROM Stack and Mines Despatch charge the quality variance;
         # ROM and Plant Receipt keep the ordinary rule, and the COB chain
         # below passes nothing and keeps it throughout (the mine, 4 Dec 2026).

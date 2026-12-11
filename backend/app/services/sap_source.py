@@ -310,6 +310,18 @@ def is_postgres(db: Session) -> bool:
         return False
 
 
+def sap_rows_mapped(db: Session, sql, params: dict | None = None) -> list:
+    """sap_rows(), but rows come back as mappings rather than tuples.
+
+    Exists because a caller that reads columns by NAME cannot use sap_rows: it
+    would have to keep the session open to call .mappings(), which is the one
+    thing these helpers are here to avoid. Same rule as sap_rows -- SAP tables
+    only, and the session is chosen before the query runs.
+    """
+    with sap_session(db) as sap:
+        return sap.execute(sql, params or {}).mappings().all()
+
+
 def sap_one(db: Session, sql, params: dict | None = None):
     """The first row of a SAP read, or None. Same rules as sap_rows()."""
     with sap_session(db) as sap:

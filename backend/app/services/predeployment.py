@@ -187,7 +187,13 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
                o.down_kind  AS other_kind,
                o.reason     AS other_reason,
                o.source     AS other_source,
-               (CURRENT_DATE - o.started_at::date) AS other_days
+               (CURRENT_DATE - o.started_at::date) AS other_days,
+               tg.tags,
+               a.propulsion,
+               -- WHOSE MACHINE IT IS. Only meaningful for a hired one, and
+               -- every hired machine in service names a party, so the column
+               -- is never the thing that is missing.
+               COALESCE(p.display_name, p.legal_name) AS vendor
           FROM asset a
           JOIN asset_type t ON t.asset_type_id = a.asset_type_id
           -- WHAT THIS SHEET ITSELF HAS DECLARED. Scoped to its own source:
@@ -224,6 +230,27 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
                  ORDER BY e.started_at DESC
                  LIMIT 1
           ) o ON TRUE
+          -- WHAT THE MINE CALLS THIS MACHINE. The same labels the Equipment
+          -- Registry applies (migration 157), read here rather than kept in
+          -- step: a label added in Manage labels appears on this sheet the
+          -- next time it loads, with no change to this file.
+          --
+          -- RETIRED LABELS ARE LEFT OUT. is_active FALSE means the mine has
+          -- stopped using a label but did not strip it from the machines
+          -- carrying it, which is the whole reason it retires rather than
+          -- deletes. Counting those would resurrect a vocabulary the mine
+          -- deliberately put down.
+          LEFT JOIN (
+                SELECT l.asset_id,
+                       json_agg(json_build_object(
+                           'code', g.code, 'label', g.label, 'tone', g.tone)
+                           ORDER BY g.label) AS tags
+                  FROM asset_tag_link l
+                  JOIN asset_tag g ON g.asset_tag_id = l.asset_tag_id
+                 WHERE g.is_active
+                 GROUP BY l.asset_id
+          ) tg ON tg.asset_id = a.asset_id
+          LEFT JOIN party p ON p.party_id = a.owner_party_id
          WHERE a.status = ANY(:live)
          ORDER BY (t.category = :tipper) DESC, a.fleet_code
     """), {"tipper": TIPPER_CATEGORY, "live": list(IN_SERVICE),
@@ -245,6 +272,17 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
             "category": r["category"],
             "is_tipper": bool(r["is_tipper"]),
             "hired": r["ownership"] == "HIRED",
+            # [] not null when a machine wears none. The screen groups these
+            # under "Unlabelled" rather than dropping them, which is not a
+            # nicety: 23 of the 78 machines in service carry no label at all,
+            # and a table that quietly omitted a third of the fleet would not
+            # add up to the counts in the boxes above it.
+            "labels": list(r["tags"] or []),
+            "ev": r["propulsion"] == "EV",
+            # Named only when it is somebody else's machine. On an owned one
+            # the party is us, and printing our own name in a Vendor column
+            # on fifty-five rows is noise.
+            "vendor": (r["vendor"] if r["ownership"] == "HIRED" else None),
             "declaration": said,
             "reason": r["reason"] or r["remarks"] or "",
             "since": r["started_at"].isoformat() if r["started_at"] else None,
@@ -288,10 +326,101 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
         # them: 28 of 30 tippers, 8 of 9 excavators. The owned/hired split
         # answers a commercial question; this one answers the morning's.
         "classes": _by_class(machines),
+        # The same machines counted by what the mine CALLS them -- new, old,
+        # carrying an eddy pump. Availability by label is the one reading this
+        # screen could never give: "New 89%, Old 61%" is a replacement case,
+        # and until now it needed a spreadsheet to make.
+        "labels": _by_label(machines),
+        # Labels the mine has defined but put on nobody. Named in a footer
+        # rather than shown as rows of zero: a table of empty rows reads as a
+        # broken table, and a sentence reads as an invitation.
+        "unused_labels": _unused_labels(db, machines),
         # The number worth a look every morning: how many machines the sheet
         # and the handover describe differently.
         "disagreements": sum(1 for m in machines if m["disagrees"]),
     }
+
+
+UNLABELLED = "__none__"
+
+
+def _by_label(machines: list[dict]) -> list[dict]:
+    """One row per label the mine actually uses, plus the machines wearing none.
+
+    THESE ROWS DO NOT ADD UP TO THE FLEET, AND THAT IS CORRECT. A machine may
+    carry several labels at once -- an excavator can be New AND fitted with an
+    Eddy pump, both true -- so it is counted under each. One machine does this
+    today; the moment somebody tags in earnest there will be dozens.
+
+    The screen states the overlap rather than hiding it, and the total row
+    counts DISTINCT machines instead of summing the column above it. Summing
+    it would print a fleet of 79 out of 78 and cost the table its credibility
+    on the first morning somebody checked.
+
+    Ordered by what is broken, the same way _by_class is: a label with nothing
+    wrong under it is the one nobody needs to look at.
+    """
+    seen: dict[str, dict] = {}
+
+    def box(key: str, label: str, tone: str) -> dict:
+        return seen.setdefault(key, {
+            "code": key, "label": label, "tone": tone,
+            "total": 0, "running": 0, "down": 0, "long_down": 0, "hired": 0,
+        })
+
+    for m in machines:
+        worn = m.get("labels") or []
+        boxes = ([box(t["code"], t["label"], t.get("tone") or "slate")
+                  for t in worn]
+                 if worn else [box(UNLABELLED, "Unlabelled", "slate")])
+        for b in boxes:
+            b["total"] += 1
+            b["hired"] += 1 if m["hired"] else 0
+            if m["declaration"] in (RUNNING_BD, LONG_BD, MAINTENANCE):
+                b["down"] += 1
+                if m["declaration"] == LONG_BD:
+                    b["long_down"] += 1
+            else:
+                b["running"] += 1
+
+    rows = sorted(seen.values(),
+                  key=lambda b: (b["code"] == UNLABELLED,      # always last
+                                 -b["long_down"], -b["down"], -b["total"],
+                                 b["label"]))
+
+    # The total, counted the only way that is true: distinct machines.
+    down = [m for m in machines
+            if m["declaration"] in (RUNNING_BD, LONG_BD, MAINTENANCE)]
+    rows.append({
+        "code": "__total__", "label": "Total (distinct machines)",
+        "tone": "navy",
+        "total": len(machines),
+        "running": len(machines) - len(down),
+        "down": len(down),
+        "long_down": len([m for m in machines
+                          if m["declaration"] == LONG_BD]),
+        "hired": len([m for m in machines if m["hired"]]),
+        # How many machines are counted on more than one row above. Zero
+        # most days; when it is not, it is the explanation for why the
+        # column does not add up, sitting next to the column.
+        "double_counted": len([m for m in machines
+                               if len(m.get("labels") or []) > 1]),
+    })
+    return rows
+
+
+def _unused_labels(db: Session, machines: list[dict]) -> list[str]:
+    """Active labels that no machine ON THIS SHEET is wearing.
+
+    Not "worn by nobody in the database". A label may sit on machines that are
+    all retired, and from this screen's point of view that is the same as
+    unused -- the sheet only ever shows what is in service.
+    """
+    worn = {t["code"] for m in machines for t in (m.get("labels") or [])}
+    rows = db.execute(text(
+        "SELECT code, label FROM asset_tag WHERE is_active ORDER BY label"
+    )).mappings().all()
+    return [r["label"] for r in rows if r["code"] not in worn]
 
 
 def _by_class(machines: list[dict]) -> list[dict]:
@@ -643,7 +772,7 @@ def to_xlsx(data: dict):
     box = Border(left=thin, right=thin, top=thin, bottom=thin)
     mid = Alignment(horizontal="center", vertical="center")
 
-    ws.merge_cells("A1:E1")
+    ws.merge_cells("A1:F1")
     ws["A1"] = "Pre-deployment Equipment status for mining Operation"
     ws["A1"].font = title
     ws["A1"].alignment = mid
@@ -659,14 +788,18 @@ def to_xlsx(data: dict):
 
     def section(label: str) -> None:
         nonlocal row
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=6)
         cell = ws.cell(row=row, column=1, value=label)
         cell.font = head
         cell.fill = band
         cell.alignment = mid
         row += 1
+        # LABEL GOES LAST, NOT WHERE IT READS BEST. The five columns before
+        # it are the mine's own sheet, in the mine's own order, and people
+        # have read it that way long enough that moving one would make them
+        # check this file against the old one. Appending costs them nothing.
         for i, h in enumerate(("Machine", "Type", "Status", "Reason",
-                               "Down for"), start=1):
+                               "Down for", "Label"), start=1):
             c = ws.cell(row=row, column=i, value=h)
             c.font = head
             c.border = box
@@ -678,7 +811,8 @@ def to_xlsx(data: dict):
             days = m.get("down_days")
             c = [m["fleet_code"], m.get("type_name") or "",
                  _sheet_word(m["declaration"]), m.get("reason") or "",
-                 f"{days} days" if days else ""]
+                 f"{days} days" if days else "",
+                 ", ".join(t["label"] for t in (m.get("labels") or []))]
             for i, v in enumerate(c, start=1):
                 cell = ws.cell(row=row, column=i, value=v)
                 cell.border = box
@@ -701,7 +835,7 @@ def to_xlsx(data: dict):
     section("HIRE VEHICLE DETAILS")
     write(sorted(hired, key=lambda m: (not m["is_tipper"], m["fleet_code"])))
 
-    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=6)
     c = ws.cell(row=row, column=1, value="SUMMARY")
     c.font = head; c.fill = band; c.alignment = mid
     row += 1
@@ -717,7 +851,60 @@ def to_xlsx(data: dict):
             cell.border = box
         row += 1
 
-    for col, w in zip("ABCDE", (30, 24, 16, 42, 12)):
+    # ── BY LABEL ───────────────────────────────────────────────────────
+    # Here because somebody who filters the screen to Old and then presses
+    # Excel should get a file that answers the question they were asking. A
+    # file that cannot be read the same way as the screen it came from is how
+    # two versions of a number start circulating.
+    rows_l = data.get("labels") or []
+    if len(rows_l) > 1:                       # the total row alone is not a table
+        row += 1
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=6)
+        c = ws.cell(row=row, column=1, value="BY LABEL")
+        c.font = head; c.fill = band; c.alignment = mid
+        row += 1
+        for i, h in enumerate(("Label", "Total", "Running", "B/D",
+                               "Long B/D", "Available"), start=1):
+            cell = ws.cell(row=row, column=i, value=h)
+            cell.font = head; cell.border = box
+        row += 1
+        for r_ in rows_l:
+            pct = (round(100 * r_["running"] / r_["total"]) / 100
+                   if r_["total"] else None)
+            vals = (r_["label"], r_["total"], r_["running"], r_["down"],
+                    r_["long_down"], pct)
+            for i, v in enumerate(vals, start=1):
+                cell = ws.cell(row=row, column=i, value=v)
+                cell.border = box
+                if i == 6 and v is not None:
+                    cell.number_format = "0%"
+                if r_["code"] == "__total__":
+                    cell.font = head
+            row += 1
+        # THE OVERLAP, SAID IN THE FILE TOO. Without this line the column
+        # above visibly fails to add up and the reader has no way to learn
+        # why -- which is worse in a spreadsheet than on screen, because a
+        # spreadsheet invites them to sum it.
+        over = next((r_.get("double_counted") or 0 for r_ in rows_l
+                     if r_["code"] == "__total__"), 0)
+        if over:
+            ws.cell(row=row, column=1,
+                    value=(f"{over} machine{'s' if over > 1 else ''} "
+                           f"{'carry' if over > 1 else 'carries'} more than one "
+                           "label and is counted on each row, so the rows above "
+                           "total more than the fleet."
+                           if over == 1 else
+                           f"{over} machines carry more than one label and are "
+                           "counted on each row, so the rows above total more "
+                           "than the fleet."))
+            row += 1
+        if data.get("unused_labels"):
+            ws.cell(row=row, column=1,
+                    value="Defined but on no machine in service: "
+                          + ", ".join(data["unused_labels"]))
+            row += 1
+
+    for col, w in zip("ABCDEF", (30, 24, 16, 42, 12, 22)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A4"
 
