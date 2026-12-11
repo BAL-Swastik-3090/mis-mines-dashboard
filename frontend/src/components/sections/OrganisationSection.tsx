@@ -548,6 +548,11 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
                 <span className={`block text-[13px] font-semibold truncate
                                   ${on ? "text-navy" : "text-txt-primary"}`}>
                   {u.name}
+                  {u.unit_type === "SECTION" && (
+                    <span className="ml-1.5 text-[10px] font-medium text-txt-light">
+                      section
+                    </span>
+                  )}
                 </span>
                 <span className="block text-[11px] text-txt-light truncate">
                   {u.head_name
@@ -556,6 +561,12 @@ function Branch({ childrenOf, parent, depth, selected, onSelect }: {
                       ? `${u.proposed_head.name} — proposed`
                       : u.unit_type === "SITE" ? "No site head recorded" : "No head recorded"}
                 </span>
+                {depth === 0 && u.unit_type === "DEPARTMENT" && (
+                  <span className="mt-0.5 inline-block rounded bg-amber-50 px-1.5
+                                   text-[10px] font-semibold text-amber-800">
+                    nothing above it
+                  </span>
+                )}
               </span>
               <span className="text-[11px] text-txt-light tabular-nums shrink-0">{u.people}</span>
               <ChevronRight className={`w-3.5 h-3.5 shrink-0 ${on ? "text-indigo" : "text-txt-light"}`} />
@@ -1161,7 +1172,15 @@ function AccountabilityDialog({ unitId, unitName, posts, onClose, onDone, onErro
 function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => void }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
+  // Defaulting to nothing made every new department a second root of the unit
+  // tree. Effluent Treatment Plant is sitting there now with no parent and no
+  // posts — created that way, and nothing ever said so. The mine is the right
+  // answer for 30 of the 31 departments that exist.
+  const site = useMemo(() => units.find((u) => u.unit_type === "SITE"), [units]);
   const [parent, setParent] = useState<string>("");
+  useEffect(() => {
+    if (open && !parent && site) setParent(String(site.org_unit_id));
+  }, [open, parent, site]);
   const [type, setType] = useState("DEPARTMENT");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1174,7 +1193,10 @@ function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => vo
         parent_id: parent ? Number(parent) : null,
       });
       setOpen(false); setName(""); setParent("");
-      onDone("Department created.");
+      onDone(parent
+        ? "Department created."
+        : "Department created with nothing above it, so it stands on its own "
+          + "rather than sitting in the mine.");
     } catch (e) { setErr(errorOf(e, "Could not create that.")); }
     finally { setBusy(false); }
   };
@@ -1200,17 +1222,23 @@ function NewUnit({ units, onDone }: { units: Unit[]; onDone: (msg: string) => vo
                   <option value="SITE">Site</option>
                 </select>
               </Field>
-              <Field label="Reports to">
+              <Field label="Sits under"
+                     hint="Pick a department here and this becomes a sub-department of it.">
                 <SearchSelect field value={parent} onChange={setParent}
-                  allLabel="Nothing above it" searchPlaceholder="Type a unit…"
+                  allLabel="Nothing above it — stands alone"
+                  searchPlaceholder="Type a unit…"
                   options={units.map((u) => ({
-                    value: String(u.org_unit_id), label: u.name,
+                    value: String(u.org_unit_id),
+                    label: u.unit_type === "SITE" || u.unit_type === "DIVISION"
+                      ? u.name : `${u.name} (sub-department)`,
                   }))} />
               </Field>
             </div>
             <p className="text-[11.5px] text-txt-muted leading-relaxed">
-              The code is generated from the name and cannot be changed afterwards —
-              other systems quote it.
+              The code is generated from the name. You can change it afterwards
+              from Edit on the department, though migrations and the SAP mapping
+              quote it, so it is more than a label.
+              {type === "SECTION" && " A section sits inside the department you pick above."}
             </p>
           </div>
         </Dialog>
