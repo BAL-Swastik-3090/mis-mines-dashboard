@@ -101,6 +101,19 @@ def royalty(request: Request,
     """
     _require(db, request, VIEW)
 
+    # SAY WHICH INPUT IS WRONG, RATHER THAN BLAMING THE DATABASE.
+    # `period` goes into a comparison against a date column, so anything that
+    # is not a date -- '2026-11' instead of '2026-11-01' being the obvious
+    # slip, since the rest of the platform names a period that way -- came
+    # back as 503 "MineHub database error". That sends whoever is diagnosing
+    # it to look at a database that is perfectly healthy. Found 11 Dec 2026.
+    if period:
+        try:
+            date.fromisoformat(period)
+        except ValueError:
+            raise HTTPException(
+                400, "period is yyyy-mm-01 — a full date, not yyyy-mm.")
+
     rates = [dict(r) for r in pg.execute(text("""
         SELECT code, name, percent, basis, effective_from, note
           FROM royalty_rate
