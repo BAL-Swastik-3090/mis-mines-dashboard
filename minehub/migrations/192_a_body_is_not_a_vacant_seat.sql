@@ -1,4 +1,4 @@
--- 190: a body is not a vacant seat
+-- 192: a body is not a vacant seat
 --
 -- The Board drew as "Vacant", because the chart knows one kind of post —
 -- a seat, with one person in it — and an empty seat is a vacancy. A board is
