@@ -82,6 +82,14 @@ def save_shift(request: Request, report_date: date = Query(...), shift: str = SH
     return _write(lambda: svc.save(pg, report_date, shift, body, _actor(request)), "shift report", pg)
 
 
+@router.get("/employees")
+def search_employees(request: Request, q: str = Query("", max_length=60),
+                     limit: int = Query(20, ge=1, le=50), pg: Session = Depends(get_minehub_db)) -> dict:
+    """Names for the Shift Incharge box, from the employee master."""
+    perm.require_any(request, (VIEW, EDIT), "read the daily shift report")
+    return {"employees": svc.employees(pg, q, _actor(request), limit)}
+
+
 @router.get("/history")
 def history(request: Request, report_date: date = Query(...), shift: str = SHIFT,
             limit: int = Query(300, ge=1, le=2000), pg: Session = Depends(get_minehub_db)) -> dict:

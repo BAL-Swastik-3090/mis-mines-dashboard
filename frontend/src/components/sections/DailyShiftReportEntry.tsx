@@ -1,7 +1,8 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Check, ClipboardList, Download, History, Loader2, Plus, Save, Settings2, Undo2, X } from "lucide-react";
+import { AlertTriangle, Check, ClipboardList, Download, History, Loader2, Plus, RotateCcw, Save, Settings2, Undo2, X } from "lucide-react";
 import api from "@/lib/api";
 import FormShell from "@/components/ui/FormShell";
 import { useAuth } from "@/contexts/useAuth";
@@ -16,7 +17,10 @@ import { useAuth } from "@/contexts/useAuth";
  *   · the dumper block: vehicle, OMR, CMR, run hours, trips, total;
  *   · the shift's remarks under the shift incharge's name;
  *   · Enter / Shift+Enter, arrows, Tab move; Esc undoes a cell; Ctrl+D copies
- *     the cell above; Ctrl+V pastes a block copied from Excel; Ctrl+S saves.
+ *     the cell above; Ctrl+V pastes a block copied from Excel; Ctrl+S saves;
+ *   · a block of cells, as in Excel: drag, Shift+click or Shift+arrows to
+ *     select it; Ctrl+C / Ctrl+X copy or cut it (it pastes into Excel as it
+ *     is); Delete clears it; Ctrl+V of one value fills it.
  *
  * NOTHING IS FIXED HERE. The shifts come from the shift calendar, the
  * machines from dsr_unit, the material and loss columns from their masters
@@ -109,6 +113,99 @@ function currentShift(list: Shift[], day: string): string {
   return (hit ?? list[0]).code;
 }
 const isUncontrollable = (t: string | null) => !!t && /^(un|non)/i.test(t.trim());
+
+/* ── Shift Incharge: a person from the employee master ──────────────────────
+ * Management maps the incharge to an employee. Typing a name (or an employee
+ * id) offers matches from balcorpdb.v_employee_master; picking one fills the
+ * box as "NAME (EMPID)", which is what is saved and what the workbook prints.
+ * A changed incharge that was not picked from the list is not saved. */
+const EMP_ID_TAIL = /\(([^()]+)\)\s*$/;
+interface Emp { empid: string; name: string; designation: string | null; department: string | null; plant_name: string | null }
+
+function InchargePicker({ value, onChange, disabled, className, title }: {
+  value: string; onChange: (v: string) => void; disabled?: boolean; className?: string; title?: string;
+}) {
+  const box = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [hi, setHi] = useState(0);
+  const [term, setTerm] = useState("");
+  const [pos, setPos] = useState<{ top: number; left: number; width: number } | null>(null);
+
+  // Search on what was typed, without the "(id)" of an earlier pick; wait for a pause in typing.
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(value.replace(EMP_ID_TAIL, "").trim()), 250);
+    return () => clearTimeout(t);
+  }, [value]);
+  useEffect(() => setHi(0), [term]);
+
+  const q = useQuery({
+    queryKey: ["dsr-employees", term],
+    queryFn: async () => (await api.get("/daily-shift-report/employees", { params: { q: term } })).data.employees as Emp[],
+    enabled: open && term.length >= 2,
+    staleTime: 5 * 60_000,
+  });
+  const list = useMemo(() => (term.length >= 2 ? q.data ?? [] : []), [q.data, term]);
+
+  // The list floats over the sheet (a portal), so no scrolling box can clip it.
+  const place = useCallback(() => {
+    const r = box.current?.getBoundingClientRect();
+    if (r) setPos({ top: r.bottom + 2, left: r.left, width: Math.max(r.width, 380) });
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [open, place]);
+
+  const pick = (e: Emp) => { onChange(`${e.name.trim()} (${e.empid})`); setOpen(false); };
+  const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); setOpen(true); setHi((h) => Math.min(h + 1, Math.max(list.length - 1, 0))); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)); }
+    else if (e.key === "Enter" && open && list[hi]) { e.preventDefault(); pick(list[hi]); }
+    else if (e.key === "Escape" && open) { e.preventDefault(); setOpen(false); }
+  };
+
+  return (
+    <>
+      <input ref={box} type="text" value={value} disabled={disabled} maxLength={120} autoComplete="off"
+             placeholder={disabled ? undefined : "Type a name or employee ID"} title={title}
+             role="combobox" aria-expanded={open} aria-autocomplete="list"
+             onChange={(e) => { onChange(e.target.value); setOpen(true); }}
+             onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onKeyDown={onKey}
+             className={className} />
+      {open && pos && typeof document !== "undefined" && createPortal(
+        <div role="listbox" style={{ position: "fixed", top: pos.top, left: pos.left, width: pos.width, zIndex: 1000 }}
+             className="max-h-72 overflow-auto rounded border border-[#bfbfbf] bg-white shadow-lg text-[12px] font-normal"
+             onMouseDown={(e) => e.preventDefault()}>
+          {term.length < 2 ? (
+            <p className="px-3 py-2 text-txt-muted">Type at least 2 letters of the name, or the employee ID.</p>
+          ) : q.isFetching && !q.data ? (
+            <p className="px-3 py-2 text-txt-muted"><Loader2 size={12} className="animate-spin inline mr-1.5" />Searching employees…</p>
+          ) : q.isError ? (
+            <p className="px-3 py-2 text-danger">The employee list could not be read.</p>
+          ) : !list.length ? (
+            <p className="px-3 py-2 text-txt-muted">No employee matches “{term}”.</p>
+          ) : list.map((e, i) => (
+            <button key={e.empid} type="button" role="option" aria-selected={i === hi}
+                    onMouseEnter={() => setHi(i)} onClick={() => pick(e)}
+                    className={`w-full text-left px-3 py-1.5 border-b border-[#eee] last:border-b-0 ${i === hi ? "bg-[#e8f0e8]" : "bg-white"}`}>
+              <span className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-navy">{e.name}</span>
+                <span className="font-mono text-[11px] px-1.5 rounded bg-[#eef2f7] text-[#0b2545]">{e.empid}</span>
+              </span>
+              <span className="block text-[11px] text-[#6b6b6b]">
+                {[e.designation, e.department, e.plant_name].filter(Boolean).join(" · ")}
+              </span>
+            </button>
+          ))}
+        </div>,
+        document.body,
+      )}
+    </>
+  );
+}
 
 export default function DailyShiftReportEntry({
   open, onClose, onSaved, inline,
@@ -275,7 +372,35 @@ export default function DailyShiftReportEntry({
   const cellChanges = useMemo(() => Object.keys(typed).filter((k) => typed[k].trim() !== (stored[k] ?? "")), [typed, stored]);
   const repChanges = (["shift_incharge", "remarks"] as const).filter((k) => typedRep[k] != null && typedRep[k]!.trim() !== baseRep(k).trim());
   const changes = cellChanges.length + repChanges.length;
-  const canSave = canEdit && !busy && invalid.length === 0 && changes > 0;
+
+  // RESET: empties every cell of the sheet — readings, location, work,
+  // trips, loss hours, row remarks — and the incharge; the REMARKS box goes
+  // back to the fixed line. Like any edit it is only on screen (yellow cells)
+  // until Save; Cancel or Esc on a cell brings the saved figures back.
+  const resetSheet = () => {
+    if (!f) return;
+    if (!window.confirm("Clear the whole sheet for this shift?\n\nEvery cell is emptied on screen. Nothing is deleted until you press Save — Cancel brings the saved figures back.")) return;
+    const next: Record<string, string> = {};
+    for (const [list, cols] of [[eqUnits, eqCols], [dmUnits, dmCols]] as const) {
+      for (const u of list) for (const c of cols) {
+        if (cell(u.unit_id, c.field) !== "") next[ck(u.unit_id, c.field)] = "";
+      }
+    }
+    setTyped((p) => ({ ...p, ...next }));
+    setTypedRep({ shift_incharge: "", remarks: f.fixed_remark ?? "" });
+    setDone(null);
+  };
+  // Something on screen to clear: a cell, the incharge, or a remark other than the fixed line.
+  const sheetHasEntries = !!f && (
+    ([[eqUnits, eqCols], [dmUnits, dmCols]] as const).some(([list, cols]) =>
+      list.some((u) => cols.some((c) => cell(u.unit_id, c.field) !== "")))
+    || rep("shift_incharge") !== "" || rep("remarks").trim() !== (f.fixed_remark ?? "").trim());
+  const canReset = canEdit && !busy && sheetHasEntries;
+  // A changed incharge must be an employee picked from the list ("NAME (EMPID)"); blank clears it.
+  const inchargeBad = repChanges.includes("shift_incharge") && rep("shift_incharge").trim() !== ""
+    && !EMP_ID_TAIL.test(rep("shift_incharge"));
+  const problemsNow = inchargeBad ? [...invalid, "Shift Incharge: pick the name from the employee list."] : invalid;
+  const canSave = canEdit && !busy && problemsNow.length === 0 && changes > 0;
 
   useEffect(() => {
     if (!changes) return;
@@ -303,7 +428,12 @@ export default function DailyShiftReportEntry({
       }
       const body: Record<string, unknown> = { units: Object.values(units), materials, losses };
       if (repChanges.length) {
-        body.report = Object.fromEntries(repChanges.map((k) => [k, (typedRep[k] ?? "").trim() || null]));
+        // A remark left equal to the fixed line is not the shift's own: it is
+        // stored as none, so the shift keeps following the fixed line.
+        body.report = Object.fromEntries(repChanges.map((k) => {
+          const v = (typedRep[k] ?? "").trim();
+          return [k, (k === "remarks" && v === (f?.fixed_remark ?? "").trim()) ? null : (v || null)];
+        }));
       }
       const r = await api.post("/daily-shift-report", body, { params: { report_date: day, shift } });
       setDone(r.data?.action === "unchanged" ? "Nothing had changed — nothing was written."
@@ -321,20 +451,21 @@ export default function DailyShiftReportEntry({
     }
   }, [canSave, cellChanges, repChanges, typed, typedRep, day, shift, q, sq, hist, showHistory, onSaved]);
 
-  /** Fill every empty OMR with the machine's previous closing reading. */
+  /** Fill every empty OMR in the EQUIPMENT section with the machine's previous
+   *  closing reading. Dumpers are left untouched on purpose — their OMR is entered by hand. */
   const carryOmr = useCallback(() => {
     const next: Record<string, string> = {};
-    for (const u of f?.units ?? []) {
+    for (const u of eqUnits) {
       const p = f?.prev_cmr[String(u.unit_id)];
       if (p?.cmr != null && cell(u.unit_id, "omr").trim() === "") next[ck(u.unit_id, "omr")] = String(p.cmr);
     }
     const n = Object.keys(next).length;
-    const withPrev = (f?.units ?? []).some((u) => f?.prev_cmr[String(u.unit_id)]?.cmr != null);
+    const withPrev = eqUnits.some((u) => f?.prev_cmr[String(u.unit_id)]?.cmr != null);
     setTyped((prev) => ({ ...prev, ...next }));
-    setBanner(n ? `Carried ${n} OMR reading${n === 1 ? "" : "s"} from the previous shift's CMR — check, then press Save.`
-      : withPrev ? "Every machine with a previous reading already has an OMR."
-      : "No earlier shift has a closing reading (CMR) saved yet, so there is nothing to carry.");
-  }, [f, cell]);
+    setBanner(n ? `Carried ${n} Equipment OMR reading${n === 1 ? "" : "s"} from the previous shift's CMR (Dumper section left as it is) — check, then press Save.`
+      : withPrev ? "Every equipment with a previous reading already has an OMR."
+      : "No earlier shift has a closing reading (CMR) saved yet for the equipment, so there is nothing to carry.");
+  }, [f, cell, eqUnits]);
 
   const download = useCallback(async () => {
     setDownloading(true);
@@ -372,11 +503,96 @@ export default function DailyShiftReportEntry({
     setTyped((prev) => ({ ...prev, [ck(u.unit_id, col.field)]: v }));
   }, [blocks]);
 
+  /* ── a block of cells, as in Excel ───────────────────────────────────────
+   * Anchor (where the selection started — it keeps the focus) and the far
+   * corner. One block at a time: a selection never spans equipment and dumpers.
+   * Like any edit, what a cut, clear or fill does is only on screen until Save. */
+  type Sel = { b: B; ar: number; ac: number; fr: number; fc: number };
+  const [sel, setSel] = useState<Sel | null>(null);
+  const dragging = useRef(false);
+  useEffect(() => {
+    const up = () => { dragging.current = false; };
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+  const span = (x: Sel) => ({ r0: Math.min(x.ar, x.fr), r1: Math.max(x.ar, x.fr), c0: Math.min(x.ac, x.fc), c1: Math.max(x.ac, x.fc) });
+  const multi = !!sel && (sel.ar !== sel.fr || sel.ac !== sel.fc);
+  const inSel = (b: B, r: number, c: number) => {
+    if (!sel || sel.b !== b) return false;
+    const { r0, r1, c0, c1 } = span(sel);
+    return r >= r0 && r <= r1 && c >= c0 && c <= c1;
+  };
+  const extendTo = (b: B, r: number, c: number) => {
+    const { units, cols } = blocks[b];
+    const rr = Math.max(0, Math.min(r, units.length - 1)), cc = Math.max(0, Math.min(c, cols.length - 1));
+    setSel((x) => (x && x.b === b ? { ...x, fr: rr, fc: cc } : { b, ar: rr, ac: cc, fr: rr, fc: cc }));
+  };
+  /** The selection as Excel's clipboard text: tabs between cells, a line per row. */
+  const selText = (x: Sel) => {
+    const { units, cols } = blocks[x.b];
+    const { r0, r1, c0, c1 } = span(x);
+    const lines: string[] = [];
+    for (let r = r0; r <= r1; r++) {
+      const row: string[] = [];
+      for (let c = c0; c <= c1; c++) row.push(cell(units[r].unit_id, cols[c].field));
+      lines.push(row.join("\t"));
+    }
+    return lines.join("\r\n");
+  };
+  /** Put `v` in every cell of the selection ("" clears). */
+  const fillSel = (x: Sel, v: string) => {
+    const { units, cols } = blocks[x.b];
+    const { r0, r1, c0, c1 } = span(x);
+    const next: Record<string, string> = {};
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      const u = units[r], col = cols[c];
+      if (u && col && cell(u.unit_id, col.field) !== v) next[ck(u.unit_id, col.field)] = v;
+    }
+    setTyped((p) => ({ ...p, ...next }));
+    return (r1 - r0 + 1) * (c1 - c0 + 1);
+  };
+  const sizeOf = (x: Sel) => { const { r0, r1, c0, c1 } = span(x); return `${r1 - r0 + 1} row${r1 > r0 ? "s" : ""} × ${c1 - c0 + 1} column${c1 > c0 ? "s" : ""}`; };
+
+  function onCellMouseDown(e: React.MouseEvent<HTMLInputElement>, b: B, r: number, c: number) {
+    if (e.button !== 0) return;
+    if (e.shiftKey && sel && sel.b === b) { e.preventDefault(); extendTo(b, r, c); return; }
+    setSel({ b, ar: r, ac: c, fr: r, fc: c });
+    dragging.current = true;
+  }
+  function onCellMouseEnter(b: B, r: number, c: number) {
+    if (!dragging.current || !sel || sel.b !== b) return;
+    window.getSelection()?.removeAllRanges();
+    extendTo(b, r, c);
+  }
+  function onCopy(e: React.ClipboardEvent<HTMLInputElement>, cut: boolean) {
+    if (!sel || !multi) return;                       // one cell: the input copies its own text
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", selText(sel));
+    if (cut && canEdit) fillSel(sel, "");
+    setBanner(`${cut && canEdit ? "Cut" : "Copied"} ${sizeOf(sel)} — paste it here or into Excel.${cut && canEdit ? " Press Save to keep the cut." : ""}`);
+  }
+
   function onKey(e: React.KeyboardEvent<HTMLInputElement>, b: B, r: number, c: number) {
     const el = e.currentTarget;
     const { units, cols } = blocks[b];
     const isText = cols[c].kind === "text";
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); void save(); return; }
+    // Shift+arrows grow the selection from the anchor; the focus stays where it began.
+    const step: Record<string, [number, number]> = { ArrowDown: [1, 0], ArrowUp: [-1, 0], ArrowRight: [0, 1], ArrowLeft: [0, -1] };
+    if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && step[e.key]) {
+      e.preventDefault();
+      const base = sel && sel.b === b ? sel : { b, ar: r, ac: c, fr: r, fc: c };
+      if (base !== sel) setSel(base);
+      extendTo(b, base.fr + step[e.key][0], base.fc + step[e.key][1]);
+      return;
+    }
+    if (multi && sel && (e.key === "Delete" || e.key === "Backspace")) {
+      e.preventDefault();
+      fillSel(sel, "");
+      setBanner(`Cleared ${sizeOf(sel)} — press Save to keep it, or Cancel.`);
+      return;
+    }
+    if (multi && e.key === "Escape") { e.preventDefault(); setSel({ b, ar: r, ac: c, fr: r, fc: c }); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
       e.preventDefault();
       if (r > 0) setAt(b, r, c, cell(units[r - 1].unit_id, cols[c].field));
@@ -402,8 +618,19 @@ export default function DailyShiftReportEntry({
 
   function onPaste(e: React.ClipboardEvent<HTMLInputElement>, b: B, r: number, c: number) {
     const text = e.clipboardData.getData("text/plain");
-    if (!text.includes("\t") && !text.includes("\n")) return;
+    const one = !text.replace(/\r?\n$/, "").includes("\t") && !text.replace(/\r?\n$/, "").includes("\n");
+    if (one) {
+      // One value over a selected block fills every cell of it, as Excel does.
+      if (!multi || !sel || sel.b !== b) return;
+      e.preventDefault();
+      const v = text.replace(/\r?\n$/, "").trim();
+      setBanner(`Filled ${sizeOf(sel)} with “${v}” — check, then press Save.`);
+      fillSel(sel, v);
+      return;
+    }
     e.preventDefault();
+    // A block starts at the selection's top-left corner, else at this cell.
+    if (multi && sel && sel.b === b) { const { r0, c0 } = span(sel); r = r0; c = c0; }
     const rows = text.replace(/\r/g, "").split("\n");
     if (rows.length && rows[rows.length - 1] === "") rows.pop();
     rows.forEach((line, i) => line.split("\t").forEach((v, j) => setAt(b, r + i, c + j, v.trim())));
@@ -432,14 +659,19 @@ export default function DailyShiftReportEntry({
     const title = prob ?? (jump ? `Previous CMR was ${prev!.cmr} (${prev!.date} ${prev!.shift}) — this OMR is ${fmt(Math.abs(o! - prev!.cmr!))} h away.`
       : prev?.cmr != null ? `Previous CMR: ${prev.cmr} (${prev.date} shift ${prev.shift})` : undefined);
     const bg = prob ? "bg-[#fde2e2]" : changed ? "bg-[#fff8d6]" : jump ? "bg-[#fdf0d5]" : "";
-    const ph = prev?.cmr != null && col.field === "omr" ? String(prev.cmr) : undefined;
+    const ph = b === "E" && prev?.cmr != null && col.field === "omr" ? String(prev.cmr) : undefined;
+    const picked = multi && inSel(b, r, c);
     return (
-      <td key={col.field} className={`${gl} p-0 ${bg}`} style={{ minWidth: col.w, width: col.w }} title={title}>
+      <td key={col.field} className={`${gl} p-0 ${bg} ${picked ? "shadow-[inset_0_0_0_9999px_rgba(33,115,70,0.16)] outline outline-1 -outline-offset-1 outline-[#217346]/40" : ""}`}
+          style={{ minWidth: col.w, width: col.w }} title={title}>
         <input data-rc={`${b}-${r}-${c}`} type="text" inputMode={col.kind === "text" ? "text" : "decimal"}
                list={col.list} value={v} disabled={!canEdit} placeholder={ph}
                className={`${inp} ${col.kind === "text" ? "text-left" : "text-right font-mono"} placeholder:text-[#b0b0b0]`}
                onChange={(e) => setTyped((p) => ({ ...p, [k]: e.target.value }))}
-               onKeyDown={(e) => onKey(e, b, r, c)} onPaste={(e) => onPaste(e, b, r, c)} />
+               onKeyDown={(e) => onKey(e, b, r, c)} onPaste={(e) => onPaste(e, b, r, c)}
+               onCopy={(e) => onCopy(e, false)} onCut={(e) => onCopy(e, true)}
+               onMouseDown={(e) => onCellMouseDown(e, b, r, c)} onMouseEnter={() => onCellMouseEnter(b, r, c)}
+               onFocus={() => { if (!dragging.current && !inSel(b, r, c)) setSel({ b, ar: r, ac: c, fr: r, fc: c }); }} />
       </td>
     );
   };
@@ -455,7 +687,7 @@ export default function DailyShiftReportEntry({
         <span className="font-condensed font-bold text-[13px] text-navy tracking-widest uppercase">Enter Daily Shift Report</span>
         <div className="ml-auto flex items-center gap-2 flex-wrap">
           {canEdit && f && (
-            <button type="button" onClick={carryOmr} className={btn} title="Copies each machine's CMR (closing reading) from the previous shift into this shift's empty OMR cells">
+            <button type="button" onClick={carryOmr} className={btn} title="Copies each equipment's CMR (closing reading) from the previous shift into this shift's empty Equipment OMR cells. The Dumper section is not touched.">
               <Undo2 size={13} /> Carry CMR from previous shift
             </button>
           )}
@@ -559,10 +791,11 @@ export default function DailyShiftReportEntry({
             </div>
             <label className="flex items-center gap-1 px-2 flex-1 min-w-[260px] font-bold text-navy whitespace-nowrap">
               Shift Incharge:
-              <input type="text" list="dsr-incharges" value={rep("shift_incharge")} disabled={!canEdit || !f} maxLength={120}
-                     onChange={(e) => setTypedRep((p) => ({ ...p, shift_incharge: e.target.value }))}
+              <InchargePicker value={rep("shift_incharge")} disabled={!canEdit || !f}
+                     onChange={(v) => setTypedRep((p) => ({ ...p, shift_incharge: v }))}
+                     title={inchargeBad ? "Pick the name from the employee list so the employee ID is recorded." : undefined}
                      className={`flex-1 px-1 py-1 font-semibold bg-transparent outline-none focus:outline-2 focus:outline-[#217346]
-                                 ${typedRep.shift_incharge != null && typedRep.shift_incharge.trim() !== storedRep.shift_incharge ? "bg-[#fff8d6]" : ""}`} />
+                                 ${inchargeBad ? "bg-[#fde2e2]" : typedRep.shift_incharge != null && typedRep.shift_incharge.trim() !== storedRep.shift_incharge ? "bg-[#fff8d6]" : ""}`} />
             </label>
           </div>
         </div>
@@ -736,25 +969,26 @@ export default function DailyShiftReportEntry({
             <datalist id="dsr-parties">{f.suggest.parties.map((x) => <option key={x} value={x} />)}</datalist>
             <datalist id="dsr-locations">{f.suggest.locations.map((x) => <option key={x} value={x} />)}</datalist>
             <datalist id="dsr-work">{f.suggest.work_types.map((x) => <option key={x} value={x} />)}</datalist>
-            <datalist id="dsr-incharges">{f.suggest.incharges.map((x) => <option key={x} value={x} />)}</datalist>
 
             <p className="text-[10.5px] text-txt-muted">
               Click a cell and type · <b>Enter</b> down · <b>Tab</b> right · arrows move · <b>Ctrl+V</b> pastes a block copied from Excel ·
               {" "}<b>Ctrl+D</b> copies the cell above · <b>Esc</b> undoes the cell · <b>Ctrl+S</b> saves.
-              {" "}Grey OMR hint = previous shift&apos;s CMR. Loss total turns <span className="text-danger font-semibold">red</span> when it does not match the deviation.
+              {" "}Select many cells by <b>dragging</b>, <b>Shift+click</b> or <b>Shift+arrows</b>, then <b>Ctrl+C</b> / <b>Ctrl+X</b> copy or cut,
+              {" "}<b>Delete</b> clears, <b>Ctrl+V</b> pastes (one value fills the whole selection).
+              {" "}Grey Equipment OMR hint = previous shift&apos;s CMR. Loss total turns <span className="text-danger font-semibold">red</span> when it does not match the deviation.
               {" "}Loss heads: <span className="px-1 bg-[#f8cbad]">controllable</span> · <span className="px-1 bg-[#d9d9d9]">uncontrollable</span>.
             </p>
           </>
         )}
       </div>
 
-      {invalid.length > 0 && (
+      {problemsNow.length > 0 && (
         <div className="px-4 pb-2">
           <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 flex items-start gap-2">
             <AlertTriangle size={13} className="text-amber-600 mt-0.5 shrink-0" />
             <p className="text-[11px] text-amber-900">
-              Check the red cells: <strong>{invalid.slice(0, 5).map((s) => s.replace(/\.$/, "")).join("; ")}</strong>
-              {invalid.length > 5 ? ` and ${invalid.length - 5} more` : ""}.
+              Check the red cells: <strong>{problemsNow.slice(0, 5).map((s) => s.replace(/\.$/, "")).join("; ")}</strong>
+              {problemsNow.length > 5 ? ` and ${problemsNow.length - 5} more` : ""}.
             </p>
           </div>
         </div>
@@ -788,6 +1022,12 @@ export default function DailyShiftReportEntry({
           {!canEdit && <span className="ml-2 text-amber-700">Read only — you may view this report but not change it.</span>}
         </div>
         <div className="ml-auto flex items-center gap-2">
+          <button onClick={resetSheet} disabled={!canReset}
+                  title="Empty every cell of this shift's sheet — nothing is deleted until you press Save"
+                  className="px-3 py-1.5 rounded border border-[#e0a3a3] text-[12px] font-semibold text-[#b42318] hover:bg-[#fdecec]
+                             disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5">
+            <RotateCcw size={12} /> Reset
+          </button>
           <button onClick={onClose}
                   className="px-3 py-1.5 rounded border border-border text-[12px] font-semibold text-txt-secondary hover:bg-bg-section">
             {inline ? "Cancel" : "Close"}
