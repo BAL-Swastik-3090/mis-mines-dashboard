@@ -140,7 +140,7 @@ def units(request: Request, include_retired: bool = Query(False),
           LEFT JOIN head hd ON hd.org_unit_id = u.org_unit_id
          WHERE (:all OR u.status = 'ACTIVE')
          ORDER BY u.sort_order, u.name
-    """, {"all": include_retired})).mappings()]
+    """), {"all": include_retired}).mappings()]
 
     # A head that nobody has confirmed is reported as no head at all, with the
     # proposal kept beside it. The screen can then show "proposed" without any
