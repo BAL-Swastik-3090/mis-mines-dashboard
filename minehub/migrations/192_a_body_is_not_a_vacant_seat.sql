@@ -43,6 +43,48 @@ UPDATE org_post p
  WHERE u.org_unit_id = p.org_unit_id AND u.code = 'BOARD'
    AND (p.title <> 'Board of Directors' OR NOT p.is_body);
 
+-- Rename it through the title list, because writing org_post.title directly
+-- does not stick once 191 has run.
+--
+-- 191 puts a BEFORE trigger on org_post that takes the title from the list
+-- whenever title or title_id is written. In filename order 191 runs first, so
+-- the UPDATE above is reverted to whatever the list says — which is 'Board',
+-- the name 188 gave it — and the guard below then reports the board is not
+-- marked as a body. It is; only the rename was lost. This never showed on dev
+-- because here the file ran as 190, before the trigger existed, and it was
+-- caught on production where the numbering had been corrected.
+--
+-- Fighting the trigger would be the wrong fix. Renaming through the list is
+-- the behaviour 191 was built for, and it leaves the two columns agreeing
+-- rather than papering over a disagreement.
+DO $board$
+DECLARE
+    tid integer;
+BEGIN
+    -- 191 may not have run: this file was applied before it on both databases
+    -- that already exist, and must stay correct in that order too.
+    IF to_regclass('org_post_title') IS NULL THEN
+        RETURN;
+    END IF;
+
+    INSERT INTO org_post_title (title, remarks, created_by)
+    VALUES ('Board of Directors',
+            'The board. A body rather than a seat.', 'migration-192')
+       ON CONFLICT DO NOTHING;
+
+    SELECT t.title_id INTO tid FROM org_post_title t
+     WHERE lower(btrim(t.title)) = 'board of directors';
+
+    -- Writing title_id is what makes the trigger set the text, so this is the
+    -- rename rather than a second record of it.
+    UPDATE org_post p
+       SET title_id = tid, updated_at = now()
+      FROM org_unit u
+     WHERE u.org_unit_id = p.org_unit_id AND u.code = 'BOARD'
+       AND p.title_id IS DISTINCT FROM tid;
+END;
+$board$;
+
 -- A body cannot carry an open vacancy: nothing is being filled.
 DELETE FROM org_post_vacancy v
  USING org_post p

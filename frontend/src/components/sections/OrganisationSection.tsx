@@ -469,6 +469,39 @@ export default function OrganisationSection() {
             purpose: editUnit.purpose ?? null, status: editUnit.status ?? "ACTIVE",
           }}
           units={units} busy={unitBusy} error={unitError}
+          holds={{
+            posts: detail?.unit.org_unit_id === editUnit.org_unit_id
+              ? detail.posts.length : editUnit.posts,
+            children: units.filter((u) => u.parent_id === editUnit.org_unit_id).length,
+          }}
+          onRetire={async () => {
+            setUnitBusy(true); setUnitError(null);
+            try {
+              const id = editUnit.org_unit_id;
+              const name = editUnit.name;
+              await api.patch(`/organisation/units/${id}`, { status: "INACTIVE" });
+              setEditUnit(null);
+              setNotice(`${name} is retired. Its history stays attached to it, `
+                        + `and it is off the list until you put it back.`);
+              if (selected === id) setSelected(null);
+              await load();
+            } catch (e) {
+              setUnitError(errorOf(e, "Could not retire that."));
+            } finally { setUnitBusy(false); }
+          }}
+          onDelete={async () => {
+            setUnitBusy(true); setUnitError(null);
+            try {
+              const id = editUnit.org_unit_id;
+              const r = await api.delete(`/organisation/units/${id}`);
+              setEditUnit(null);
+              setNotice(`${r.data?.name ?? "That department"} is gone.`);
+              if (selected === id) setSelected(null);
+              await load();
+            } catch (e) {
+              setUnitError(errorOf(e, "Could not delete that."));
+            } finally { setUnitBusy(false); }
+          }}
           onCancel={() => { setEditUnit(null); setUnitError(null); }}
           onSave={async (body) => {
             setUnitBusy(true); setUnitError(null);
