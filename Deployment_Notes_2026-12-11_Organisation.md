@@ -127,15 +127,48 @@ If the chart shows a single lone card instead of the tree, that is the
 disconnected-post case — a post saved with no reporting line. The banner on
 the chart names it. It is handled, not a deploy fault.
 
+## 12 December — the 192/191 ordering bug is fixed
+
+DevOps applied the six as 186, 187, 188, 189, **192, 191**, because in
+filename order 192's guard fails with *"the board post is not marked as a
+body"*. Their diagnosis was exactly right: 191 puts a BEFORE trigger on
+`org_post` that takes the title from the title list whenever `title` or
+`title_id` is written, so 192's plain `UPDATE ... SET title` was reverted to
+`'Board'` — the name 188 gives it. `is_body` did land; only the rename was
+lost, and the guard checks both.
+
+It never showed on dev because there the file ran as **190**, before 191
+existed. It surfaced on production precisely because the numbering had been
+corrected. The renumber was right and so was running them out of order.
+
+**192 now renames through the title list** rather than writing the column, so
+the trigger carries the rename instead of fighting it — which is the behaviour
+191 was built for, and it leaves the post and the list agreeing rather than
+papering over a disagreement. The new block returns early when
+`org_post_title` does not exist, so the file is still correct in the order you
+actually ran it.
+
+Verified on dev inside a transaction, rolled back: the old file reproduces
+your exact error in filename order; the new one renames and marks correctly;
+running it twice changes nothing; it is still correct with 191 absent; and no
+body carries an open vacancy either way.
+
+**Production needs nothing re-run.** In the order you applied them, 192 set
+the title before the list existed, and 191 then seeded `'Board of Directors'`
+from that post and pointed `title_id` at it. 191's third guard raises if any
+post disagrees with the list it points at — it passed, so they agree. The file
+change is for a fresh replay only.
+
 ## Still outstanding at my end
 
 - The commits are **not** on `BAL-Swastik-3090/mis-mines-dashboard` — that
   push was blocked here.
 - `LCM-merge-19-11-2026` has not been moved, and on your reading it should not
   be until the merge is done.
-- Two later commits (the renumber and this correction) are not yet pushed —
-  take the branch tip, not `7df7524`, now that you are merging rather than
-  deploying a fixed sha.
+- Three commits are not pushed: `07c5ccf`, `4a38fe9` and the 192 fix. The
+  push to `BAL-Swastik-3090/mis-mines-dashboard` is blocked at my end, and
+  that is the repo `LCM-merge-19-11-2026` lives in, so somebody else has to
+  land them.
 
 ## What this ships
 
