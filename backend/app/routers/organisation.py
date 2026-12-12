@@ -55,7 +55,7 @@ def _require(db: Session, request: Request, code: str) -> None:
 # The structure
 # ---------------------------------------------------------------------------
 @router.get("/units")
-def units(request: Request,
+def units(request: Request, include_retired: bool = Query(False),
           db: Session = Depends(get_db),
           pg: Session = Depends(get_minehub_db)) -> dict:
     """Every unit, with its headcount, its head and what it answers for.
@@ -138,8 +138,9 @@ def units(request: Request,
           LEFT JOIN plant pl ON pl.plant_id = u.plant_id
           LEFT JOIN headcount c ON c.org_unit_id = u.org_unit_id
           LEFT JOIN head hd ON hd.org_unit_id = u.org_unit_id
+         WHERE (:all OR u.status = 'ACTIVE')
          ORDER BY u.sort_order, u.name
-    """)).mappings()]
+    """, {"all": include_retired})).mappings()]
 
     # A head that nobody has confirmed is reported as no head at all, with the
     # proposal kept beside it. The screen can then show "proposed" without any
@@ -605,6 +606,28 @@ def update_unit(unit_id: int, request: Request, body: dict = Body(...),
     if scope and scope not in ("MINE", "PLANT", "CORPORATE", "SHARED"):
         raise HTTPException(400, "scope must be MINE, PLANT, CORPORATE or SHARED.")
 
+    # Retiring a department that still holds posts hides it from the list
+    # while the chart goes on drawing it — two screens disagreeing about
+    # whether it exists. Empty it first.
+    if (body.get("status") or "").strip().upper() == "INACTIVE":
+        held = pg.execute(text(
+            "SELECT (SELECT count(*) FROM org_post p "
+            "         WHERE p.org_unit_id = :id AND p.status = \'ACTIVE\') AS posts, "
+            "       (SELECT count(*) FROM org_unit c "
+            "         WHERE c.parent_id = :id AND c.status = \'ACTIVE\') AS children"
+        ), {"id": unit_id}).mappings().first()
+        bits = []
+        if held["posts"]:
+            bits.append(f"{held['posts']} post" + ("s" if held["posts"] > 1 else ""))
+        if held["children"]:
+            bits.append(f"{held['children']} sub-department"
+                        + ("s" if held["children"] > 1 else ""))
+        if bits:
+            raise HTTPException(409,
+                "This still has " + " and ".join(bits) + ". Move or remove "
+                "them first, or it disappears from the list while the chart "
+                "keeps showing it.")
+
     if body.get("parent_id") == unit_id:
         raise HTTPException(400, "A unit cannot report to itself.")
     # A cycle would make the tree undrawable and the escalation chain infinite.
@@ -645,6 +668,62 @@ def update_unit(unit_id: int, request: Request, body: dict = Body(...),
            "so": body.get("sort_order"), "st": (body.get("status") or "").strip().upper()})
     pg.commit()
     return {"ok": True}
+
+
+@router.delete("/units/{unit_id}")
+def delete_unit(unit_id: int, request: Request,
+                db: Session = Depends(get_db),
+                pg: Session = Depends(get_minehub_db)) -> dict:
+    """Delete a department nothing refers to. Anything else is retired.
+
+    Nine tables point at org_unit — posts, sub-departments, accountabilities,
+    SAP labels, assets, operators, employment history, HOTO templates and the
+    scope on a user's access. Deleting a row they reference either breaks the
+    reference or silently drops somebody's asset register, so this refuses and
+    says what is in the way.
+
+    In practice that means almost nothing is deletable: every one of the 35
+    departments carries at least a SAP label. That is the honest answer rather
+    than a defect — a department that has ever been used is history, and
+    retiring it is what removes it from the screens while leaving the history
+    attached to it.
+    """
+    _require(db, request, MANAGE)
+
+    row = pg.execute(text(
+        "SELECT u.name, u.code, u.status, "
+        "  (SELECT count(*) FROM org_post p WHERE p.org_unit_id=u.org_unit_id) AS posts, "
+        "  (SELECT count(*) FROM org_unit c WHERE c.parent_id=u.org_unit_id) AS children, "
+        "  (SELECT count(*) FROM org_accountability a WHERE a.org_unit_id=u.org_unit_id) AS answers, "
+        "  (SELECT count(*) FROM org_unit_source x WHERE x.org_unit_id=u.org_unit_id) AS labels, "
+        "  (SELECT count(*) FROM asset a WHERE a.org_unit_id=u.org_unit_id) AS assets, "
+        "  (SELECT count(*) FROM operator o WHERE o.org_unit_id=u.org_unit_id) AS operators, "
+        "  (SELECT count(*) FROM party_employment e WHERE e.org_unit_id=u.org_unit_id) AS employments, "
+        "  (SELECT count(*) FROM hoto_checklist_template h WHERE h.org_unit_id=u.org_unit_id) AS hoto, "
+        "  (SELECT count(*) FROM user_access w WHERE w.scope_org_unit_id=u.org_unit_id) AS access "
+        "FROM org_unit u WHERE u.org_unit_id = :id"
+    ), {"id": unit_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such department.")
+
+    named = [
+        ("posts", "post"), ("children", "sub-department"),
+        ("answers", "thing it answers for"), ("labels", "SAP label"),
+        ("assets", "asset"), ("operators", "operator"),
+        ("employments", "employment record"), ("hoto", "HOTO template"),
+        ("access", "user access rule"),
+    ]
+    holding = [(row[k], word) for k, word in named if row[k]]
+    if holding:
+        bits = [f"{n} {word}" + ("s" if n > 1 else "") for n, word in holding]
+        raise HTTPException(409,
+            row["name"] + " still has " + ", ".join(bits) + ". Retire it "
+            "instead — that takes it off the screens and leaves all of this "
+            "attached to it.")
+
+    pg.execute(text("DELETE FROM org_unit WHERE org_unit_id = :id"), {"id": unit_id})
+    pg.commit()
+    return {"ok": True, "name": row["name"]}
 
 
 @router.post("/units/{unit_id}/labels")

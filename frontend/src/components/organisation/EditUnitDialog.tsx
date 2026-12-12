@@ -18,7 +18,7 @@
  */
 
 import React, { useMemo, useState } from "react";
-import { Loader2, X } from "lucide-react";
+import { Archive, Loader2, Trash2, X } from "lucide-react";
 
 export interface EditableUnit {
   org_unit_id: number;
@@ -38,6 +38,10 @@ interface Props {
   error: string | null;
   onCancel: () => void;
   onSave: (body: Record<string, unknown>) => void;
+  onRetire?: () => void;
+  onDelete?: () => void;
+  /** Posts and sub-departments, which both block retiring. */
+  holds?: { posts: number; children: number };
 }
 
 const KINDS: Array<[string, string]> = [
@@ -54,7 +58,10 @@ const SCOPES: Array<[string, string]> = [
   ["SHARED", "Shared — serves more than one"],
 ];
 
-export default function EditUnitDialog({ unit, units, busy, error, onCancel, onSave }: Props) {
+export default function EditUnitDialog({
+  unit, units, busy, error, onCancel, onSave, onRetire, onDelete, holds,
+}: Props) {
+  const [removing, setRemoving] = useState(false);
   const [name, setName] = useState(unit.name);
   const [code, setCode] = useState(unit.code);
   const [kind, setKind] = useState(unit.unit_type);
@@ -81,6 +88,8 @@ export default function EditUnitDialog({ unit, units, busy, error, onCancel, onS
   }, [units, unit]);
 
   const codeChanged = code.trim().toUpperCase() !== unit.code;
+  // Both routes out are blocked by the same thing, so work it out once.
+  const blocked = Boolean(holds && (holds.posts || holds.children));
 
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-navy/30 p-4">
@@ -186,7 +195,62 @@ export default function EditUnitDialog({ unit, units, busy, error, onCancel, onS
           )}
         </div>
 
+        {removing && (
+          <div className="border-t border-border-light bg-amber-50 px-5 py-3">
+            <p className="text-[12px] font-semibold text-amber-900">
+              Removing {unit.name}
+            </p>
+            {blocked ? (
+              <p className="mt-1 text-[11.5px] text-amber-900">
+                It still has{" "}
+                {[holds?.posts ? `${holds.posts} post${holds.posts > 1 ? "s" : ""}` : null,
+                  holds?.children ? `${holds.children} sub-department${holds.children > 1 ? "s" : ""}` : null]
+                  .filter(Boolean).join(" and ")}
+                . Move or remove them first — retiring it now would hide it from
+                the list while the chart kept drawing it.
+              </p>
+            ) : (
+              <p className="mt-1 text-[11.5px] text-amber-900">
+                <strong>Retire</strong> takes it off the screens and leaves its
+                history — SAP labels, assets, past employment — attached to it.
+                That is almost always what you want.{" "}
+                <strong>Delete</strong> only works if nothing at all refers to
+                it, which for a department that has ever been used is rare.
+              </p>
+            )}
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button type="button" disabled={busy || blocked}
+                onClick={() => onRetire?.()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600
+                           px-3 py-1.5 text-[12px] font-semibold text-white
+                           hover:bg-amber-700 disabled:opacity-40">
+                <Archive className="w-3.5 h-3.5" /> Retire it
+              </button>
+              <button type="button" disabled={busy || blocked}
+                onClick={() => onDelete?.()}
+                className="inline-flex items-center gap-1.5 rounded-lg border
+                           border-rose-300 px-3 py-1.5 text-[12px] font-semibold
+                           text-rose-700 hover:bg-rose-50 disabled:opacity-40">
+                <Trash2 className="w-3.5 h-3.5" /> Delete for good
+              </button>
+              <button type="button" onClick={() => setRemoving(false)}
+                className="rounded-lg px-3 py-1.5 text-[12px] font-semibold
+                           text-txt-muted hover:bg-white">
+                Keep it
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex justify-end gap-2 border-t border-border-light px-5 py-3">
+          {onRetire && !removing && (
+            <button type="button" onClick={() => setRemoving(true)}
+              className="mr-auto inline-flex items-center gap-1.5 rounded-lg px-3
+                         py-1.5 text-[12px] font-semibold text-rose-600
+                         hover:bg-rose-50">
+              <Trash2 className="w-3.5 h-3.5" /> Remove
+            </button>
+          )}
           <button type="button" onClick={onCancel}
                   className="rounded-lg px-3 py-1.5 text-[12px] font-semibold
                              text-txt-muted hover:bg-slate-100">
