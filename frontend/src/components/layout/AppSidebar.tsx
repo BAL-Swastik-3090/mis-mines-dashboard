@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Forklift, Sparkles, Timer, Users, Zap } from "lucide-react";
+import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Forklift, Sparkles, Timer, Users, Wrench, Zap } from "lucide-react";
 import { useAppPage, type AppPage } from "@/contexts/useAppPage";
 import { canOpen } from "@/contexts/pageAccess";
 import { useSidebar }               from "@/contexts/useSidebar";
@@ -130,6 +130,11 @@ const DATA_HEALTH_ITEM: NavItem =
 const USAGE_ITEM: NavItem =
   { kind: "page", id: "usage", label: "Usage", icon: BarChart3 };
 
+/* Next to Capacity. Capacity says what the fleet could move; this says
+   which of it will be in the workshop while you are counting on it. */
+const PM_ITEM: NavItem =
+  { kind: "page", id: "pm-plan", label: "PM Plan", icon: Wrench };
+
 const ORG_ITEM: NavItem =
   { kind: "page", id: "organisation", label: "Organisation", icon: Network };
 
@@ -248,6 +253,7 @@ function buildNav(user: ReturnType<typeof useAuth.getState>["user"]): NavItem[] 
     ...(canOpen(user, "organisation") ? [ORG_ITEM] : []),
     ...(canOpen(user, "minehub") ? [PLATFORM_ITEM] : []),
     ...(canOpen(user, "capacity") ? [CAPACITY_ITEM] : []),
+    ...(canOpen(user, "pm-plan") ? [PM_ITEM] : []),
     ...(canOpen(user, "manpower") ? [MANPOWER_ITEM] : []),
     ...(canOpen(user, "gate") ? [GATE_ITEM] : []),
     ...(canOpen(user, "weighbridge") ? [WEIGHBRIDGE_ITEM] : []),

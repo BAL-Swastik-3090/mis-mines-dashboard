@@ -536,6 +536,12 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Capacity reads the roster's machines and faces, and says what the fleet
     # can move. Same audience as the roster, so the same permission.
     ("/api/productivity", ("ops.roster.view",)),
+    # The PM plan says which machine is in the workshop on which day. Reading
+    # it is a planning right of its own rather than the roster's: the shift
+    # in-charge needs to know what will not be available tomorrow, and that is
+    # not the same audience as the people who set the roster. Writing is
+    # checked again inside the router, where view and manage are separated.
+    ("/api/pm", ("pm.view", "pm.manage")),
     # Notes are readable by anybody who can open the platform at all — writing
     # is what carries a permission, checked inside the router.
 
@@ -834,6 +840,7 @@ from app.routers import attendance as attendance_router
 from app.routers import attendance_corrections
 from app.routers import market
 from app.routers import organisation
+from app.routers import pm_plan
 from app.routers import weighbridge
 from app.routers import weighbridge_sap
 from app.routers import fields
@@ -888,6 +895,7 @@ app.include_router(oee.router)
 app.include_router(attendance_corrections.router)
 app.include_router(market.router)
 app.include_router(organisation.router)
+app.include_router(pm_plan.router)
 app.include_router(weighbridge.router)
 app.include_router(weighbridge_sap.router)
 app.include_router(fields.router)
