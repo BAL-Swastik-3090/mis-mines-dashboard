@@ -6,12 +6,37 @@ If a branch reads or writes a table, `minehub/migrations/` must contain the
 `CREATE TABLE` for it, in the same branch. No exceptions, including for a
 table you created by hand while building the feature.
 
-**Why this keeps happening.** Development and production share one database.
-A table created by hand against `corpappdb` is immediately visible to the dev
-machine *and* to production, the feature works end to end, every test passes,
-and nothing anywhere says the definition was never written down. There is no
-symptom until somebody needs a second environment — and then the schema only
-exists in the one place nobody can copy it from.
+**Why this keeps happening.** A table created by hand is immediately visible
+to whatever you are developing against, the feature works end to end, every
+test passes, and nothing anywhere says the definition was never written down.
+There is no symptom until the schema has to exist somewhere else — and then it
+only exists in the one place nobody can copy it from.
+
+**They are two databases. This file said otherwise until 11 December 2026,
+and it cost a deploy.** The line here read "development and production share
+one database", so six migrations were applied to dev, `check_migrations.py`
+answered "All 217 declared" against dev, and DevOps was told in writing there
+was nothing to run. DevOps checked production, found none of the six, and held
+the deploy. They were right.
+
+| | |
+|---|---|
+| Development | `192.168.10.30` / `devappdb` — what `.env` points at |
+| Production | `192.168.10.27` / `corpappdb` — what the live backend uses |
+
+So: **`check_migrations.py` and `--status` answer for the database you are
+connected to, and say nothing about the other one.** Before telling anybody a
+migration is applied, print the host and database you asked:
+
+```bash
+backend/.venv/Scripts/python.exe -I -c "
+import sys; sys.path.insert(0, r'D:/Projects/Mines/mines-deploy-1911/backend')
+from app.minehub_db import engine
+print(engine.url.host, engine.url.database)"
+```
+
+Applying to production is the DBA's, not yours, and it is a separate step
+after the push — never assume the deploy carries the schema with it.
 
 **What it has already cost.** Four tables ran for months with no migration
 behind them — `desilting_plan` and the three `technoton_*` tables, 4.6

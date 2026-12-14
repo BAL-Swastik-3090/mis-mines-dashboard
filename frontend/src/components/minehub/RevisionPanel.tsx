@@ -52,6 +52,16 @@ const FIELD: Record<string, string> = {
   home_location_id: "Home location", org_unit_id: "Department",
   commissioned_on: "Commissioned", status: "Status",
   tyre_count: "Tyres", seating_capacity: "Seats", remarks: "Remarks",
+  // A FIELD WITH NO ENTRY HERE PRINTS ITS COLUMN NAME. "plant_id" and
+  // "payload_capacity_kg" had both already turned up in real revisions,
+  // spelt exactly like that, because this list had grown by whatever the
+  // last person happened to change rather than by what the table holds.
+  plant_id: "Plant", payload_capacity_kg: "Max load",
+  sap_asset_no: "SAP asset no.", asset_ref: "Reference",
+  approval_status: "Approval", propulsion: "Propulsion",
+  standing_tare_kg: "Tare weight", tare_weighment_id: "Tare weighment",
+  fitted_bucket_cum: "Fitted bucket", fitted_bucket_since: "Bucket fitted on",
+  rated_bucket_cum: "Rated bucket", tipper_class_id: "Tipper class",
 };
 
 function when(iso: string): string {

@@ -188,7 +188,9 @@ def build(pg: Session, d: date, shift: str) -> tuple[bytes, str]:
     # ── remarks ──
     rr = dt + 3
     ws.merge_cells(start_row=rr, start_column=1, end_row=rr + 5, end_column=c_mat_tot)
-    _cell(ws, rr, 1, "REMARKS:-\n" + (f.get("fixed_remark") or f["report"]["remarks"] or ""), font=B,
+    # The shift's own remark when one was saved (the box on the sheet is
+    # editable per shift); otherwise the fixed line every shift starts from.
+    _cell(ws, rr, 1, "REMARKS:-\n" + (f["report"]["remarks"] or f.get("fixed_remark") or ""), font=B,
           align=Alignment(horizontal="left", vertical="top", wrap_text=True))
 
     widths = {C_SL: 6, C_PARTY: 13, C_EQ: 18, C_OMR: 9, C_CMR: 9, C_RH: 6, C_LOC: 18, C_WORK: 28, c_rem: 30}

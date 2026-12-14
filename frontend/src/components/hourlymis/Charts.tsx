@@ -148,9 +148,11 @@ export function HourProfile({ d, v }: { d: HourlyMisResponse; v: View }) {
 }
 
 /* ── Financial loss impact ───────────────────────────────────────────────── */
-export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper }: {
+export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper, exporting = false }: {
   d: HourlyMisResponse; v: View; oreOnly: boolean; setOreOnly: (b: boolean) => void;
   tipper: number | undefined; setTipper: (id: number | undefined) => void;
+  /** Being captured for the HTML file — see HourlyMisSection's export. */
+  exporting?: boolean;
 }) {
   const f = v.financial;
   const c = d.costing;
@@ -182,13 +184,29 @@ export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper }: 
       subtitle="Controllable shortfall against the shift benchmark, weather hours excluded, priced at tipper payload × IBM ore rate"
       actions={
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
-          <select value={tipper ?? c.tipper_class?.id ?? ""} onChange={(e) => setTipper(e.target.value ? Number(e.target.value) : undefined)}
-            className="border border-border-light rounded-md px-2 py-1 bg-bg-base" title="Tipper class whose payload values a trip">
-            {c.tipper_classes.map((t) => <option key={t.id} value={t.id}>{t.label} · {t.payload_t} t</option>)}
-          </select>
+          {exporting ? (() => {
+            // The saved file cannot ask the server for another tipper class,
+            // so it states the one the figures were priced at instead of
+            // showing a drop-down that would do nothing.
+            const t = c.tipper_classes.find((x) => x.id === (tipper ?? c.tipper_class?.id));
+            return t ? (
+              <span className="border border-border-light rounded-md px-2 py-1 bg-bg-base" title="Tipper class whose payload values a trip">
+                {t.label} · {t.payload_t} t
+              </span>
+            ) : null;
+          })() : (
+            <select value={tipper ?? c.tipper_class?.id ?? ""} onChange={(e) => setTipper(e.target.value ? Number(e.target.value) : undefined)}
+              className="border border-border-light rounded-md px-2 py-1 bg-bg-base" title="Tipper class whose payload values a trip">
+              {c.tipper_classes.map((t) => <option key={t.id} value={t.id}>{t.label} · {t.payload_t} t</option>)}
+            </select>
+          )}
+          {/* data-hm-* lets the saved HTML file switch these two itself
+              (HourlyMisSection's export); on the page they do nothing. */}
           <div className="inline-flex rounded-md border border-border-light overflow-hidden">
-            <button type="button" onClick={() => setOreOnly(false)} className={`px-2 py-1 ${!oreOnly ? "bg-navy text-white" : "bg-bg-base"}`}>All trips at ore value</button>
+            <button type="button" onClick={() => setOreOnly(false)} className={`px-2 py-1 ${!oreOnly ? "bg-navy text-white" : "bg-bg-base"}`}
+              data-hm-set="ore=0" data-hm-base="px-2 py-1" data-hm-on="bg-navy text-white" data-hm-off="bg-bg-base">All trips at ore value</button>
             <button type="button" onClick={() => setOreOnly(true)} className={`px-2 py-1 ${oreOnly ? "bg-navy text-white" : "bg-bg-base"}`}
+              data-hm-set="ore=1" data-hm-base="px-2 py-1" data-hm-on="bg-navy text-white" data-hm-off="bg-bg-base"
               disabled={c.ore_share == null}>Ore share only</button>
           </div>
         </div>

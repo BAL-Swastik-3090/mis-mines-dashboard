@@ -177,6 +177,48 @@ def _suggest(pg: Session, d: date) -> dict:
     return {"incharges": inch, "locations": locs, "work_types": hist("work_type"), "parties": parties}
 
 
+# ── the shift incharge, picked from the employee master ─────────────────────
+# Management maps the incharge to a person: the box offers names from
+# balcorpdb.v_employee_master (the view, not the SAP table under it — see
+# services/people.py) and stores the pick as "NAME (EMPID)", so the sheet and
+# its workbook read as before and the id travels with the name. No new column:
+# dsr_report.shift_incharge is varchar(120) and takes it as it is.
+EMP_TBL = "balcorpdb.v_employee_master"
+_EMP_ID_TAIL = r"\(([^()]+)\)\s*$"
+
+
+def employees(pg: Session, q: str, actor: str, limit: int = 20) -> list[dict]:
+    """Employees whose name (every word typed) or id matches `q`.
+
+    Ranked, from the data alone: an exact id first, then people already named
+    incharge on this report, then the signed-in user's own plant, then names
+    that start with what was typed. Employees marked Withdrawn are left out."""
+    words = [w for w in q.strip().split() if w][:6]
+    if not words:
+        return []
+    esc = lambda w: w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pats = [f"%{esc(w)}%" for w in words]
+    whole = q.strip()
+    return _rows(pg, f"""
+        WITH me AS (SELECT plant_cd FROM {EMP_TBL} WHERE empid = :actor LIMIT 1),
+             used AS (SELECT substring(shift_incharge from :tail) AS empid, count(*) AS n
+                        FROM minehub.dsr_report WHERE shift_incharge ~ :tail GROUP BY 1)
+        SELECT e.empid, e.empname AS name, e.designation, e.department, e.plant_name
+          FROM {EMP_TBL} e
+          LEFT JOIN used u ON u.empid = e.empid
+         WHERE e.status IS DISTINCT FROM 'Withdrawn'
+           AND e.empname IS NOT NULL AND btrim(e.empname) <> ''
+           AND (e.empname ILIKE ALL(:pats) OR e.empid ILIKE :idpat)
+         ORDER BY (e.empid = :whole) DESC,
+                  coalesce(u.n, 0) DESC,
+                  (e.plant_cd IS NOT DISTINCT FROM (SELECT plant_cd FROM me)) DESC,
+                  (e.empname ILIKE :startpat) DESC,
+                  e.empname, e.empid
+         LIMIT :n""",
+        {"actor": actor or "", "tail": _EMP_ID_TAIL, "pats": pats, "idpat": f"{esc(whole)}%",
+         "whole": whole, "startpat": f"{esc(whole)}%", "n": max(1, min(limit, 50))})
+
+
 def _prev_cmr(pg: Session, d: date, code: str, order: list[str]) -> dict[int, dict]:
     """Each unit's closing meter on the latest shift BEFORE this one: the
     next opening reading, so the supervisor types only the CMR."""

@@ -15,6 +15,7 @@ to the UI:
 from __future__ import annotations
 
 import json
+import re
 import time
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
@@ -468,26 +469,125 @@ def revoke_user(emp_id: str, request: Request,
     return {"ok": True}
 
 
+# Honorifics people type and the employee master does not hold. Stripped
+# before matching, because "Dr Pabitra" otherwise asks for a name containing
+# the word "dr" and finds nobody at all.
+TITLES = {"dr", "mr", "mrs", "ms", "miss", "shri", "sri", "smt", "er",
+          "prof", "capt", "col", "major"}
+
+# More than this many words is not a name, it is a sentence. The cost of each
+# extra word is another pass over the master in the fuzzy branch.
+MAX_WORDS = 6
+SEARCH_LIMIT = 25
+
+# How alike two words have to be before this will offer the match. 0.35 was
+# chosen against the real master, not guessed: it is low enough that
+# "pavitra"/"PABITRA" and "paridha"/"PARIDA" both carry, and high enough that
+# a name sharing nothing but a common ending does not.
+FUZZY_FLOOR = 0.35
+
+
+def _words(term: str) -> list[str]:
+    """The words worth matching on, honorifics dropped."""
+    ws = [w for w in re.split(r"[^\w]+", term.lower()) if w][:MAX_WORDS]
+    kept = [w for w in ws if w not in TITLES]
+    # Somebody who typed nothing but a title meant it as a name. Rare, but
+    # returning an empty list there would match the entire company.
+    return kept or ws
+
+
 @router.get("/employees")
-def search_employees(request: Request, q: str = Query(""), db: Session = Depends(get_db)) -> list[dict]:
-    """Employee lookup for the add-user picker."""
+def search_employees(request: Request, q: str = Query(""), db: Session = Depends(get_db)) -> dict:
+    """Employee lookup for the add-user picker.
+
+    THREE THINGS A PERSON TYPES THAT USED TO FIND NOBODY.
+
+    This was one ILIKE on the whole typed string, which meant the name had to
+    contain what was typed, contiguously and spelt exactly.
+
+      * A middle name broke it. "pabitra parida" is not a substring of
+        "PABITRA KUMAR PARIDA", so first-name-plus-surname -- the way anybody
+        naturally searches -- returned nothing for the 157 of 970 live
+        employees whose name runs to three words or more.
+
+      * A spelling broke it. These names reach the keyboard transliterated,
+        and Pabitra/Pavitra and Parida/Paridha are the same person. One
+        letter out and the picker was empty.
+
+      * An honorific broke it. "Dr Pabitra" asks for a name containing "dr".
+
+    An empty picker reads as "this person has no employee record", which is a
+    different and much more alarming statement than "try another spelling" --
+    so each of these looked like a missing employee rather than a missed
+    match. That is what was reported: a General Manager who "is not showing".
+
+    So: every word must match, each word independently, and if nothing matches
+    literally the words are matched by similarity instead. A word's score is
+    the best it finds anywhere in the name, and the row's score is the WEAKEST
+    of its words -- a name that answers "parida" perfectly and "pavitra" not
+    at all must not outrank the one that answers both, which is exactly what
+    whole-string similarity does here.
+    """
     _require(db, request, "access.users.view")
     term = (q or "").strip()
     if len(term) < 2:
-        return []
-    # ILIKE, not LIKE: MySQL's collation is case-insensitive and Postgres's
-    # is not, so a LIKE carried over unchanged would quietly match nothing
-    # typed in the wrong case and the picker would just look empty.
+        return {"results": [], "total": 0, "fuzzy": False}
+    words = _words(term)
+    if not words:
+        return {"results": [], "total": 0, "fuzzy": False}
+
+    # Email is here to tell two people apart. The mine has six PABITRAs and
+    # four RABINDRA PARIDAs; a name and a department do not always settle
+    # which one you are about to hand the dashboard to, and the address does.
+    cols = ("empid AS emp_id, empname AS name, department AS department, "
+            "designation AS designation, email AS email")
+    live = "(status IS NULL OR status <> 'Withdrawn')"
+
     with _auth_db() as s_:
+        # ---- every word, literally, anywhere in the id or the name --------
+        # ILIKE, not LIKE: MySQL's collation is case-insensitive and
+        # Postgres's is not, so a LIKE carried over unchanged would quietly
+        # match nothing typed in the wrong case.
+        # The conditions are built from the word COUNT; every word itself is
+        # bound, never interpolated.
+        # The address is searchable, not just displayed. People identify a
+        # colleague by the address they mail, and pasting one in to ask "has
+        # this person got access" is the obvious thing to try.
+        haystack = "(empid || ' ' || empname || ' ' || COALESCE(email, ''))"
+        conds = " AND ".join(
+            f"{haystack} ILIKE :w{i}" for i in range(len(words)))
+        args = {f"w{i}": f"%{w}%" for i, w in enumerate(words)}
         rows = s_.execute(text(
-            f"""SELECT empid AS emp_id, empname AS name, department AS department,
-                       designation AS designation
-                FROM {EMP_TBL}
-                WHERE (empid ILIKE :like OR empname ILIKE :like)
-                  AND (status IS NULL OR status <> 'Withdrawn')
-                ORDER BY empname LIMIT 25"""),
-            {"like": f"%{term}%"}).mappings().all()
-    return [dict(r) for r in rows]
+            f"SELECT {cols} FROM {EMP_TBL} WHERE {live} AND {conds} "
+            f"ORDER BY empname LIMIT {SEARCH_LIMIT}"), args).mappings().all()
+
+        if rows:
+            # How many there really are. The picker shows 25; "parida" alone
+            # matches 30 people, and cutting five off without saying so is how
+            # somebody concludes a colleague is not in the system.
+            total = s_.execute(text(
+                f"SELECT count(*) FROM {EMP_TBL} WHERE {live} AND {conds}"),
+                args).scalar() or len(rows)
+            return {"results": [dict(r) for r in rows],
+                    "total": int(total), "fuzzy": False}
+
+        # ---- nothing literal: match the words by similarity instead -------
+        rows = s_.execute(text(f"""
+            WITH typed AS (SELECT unnest(CAST(:words AS text[])) AS w)
+            SELECT {cols}, score FROM (
+              SELECT *, (SELECT min(best) FROM (
+                           SELECT max(similarity(t.w, nw)) AS best
+                             FROM typed t
+                             CROSS JOIN unnest(string_to_array(lower(empname), ' ')) AS nw
+                            GROUP BY t.w) per_word) AS score
+                FROM {EMP_TBL} WHERE {live}) scored
+             WHERE score >= :floor
+             ORDER BY score DESC, empname
+             LIMIT {SEARCH_LIMIT}"""),
+            {"words": words, "floor": FUZZY_FLOOR}).mappings().all()
+
+    out = [{k: v for k, v in dict(r).items() if k != "score"} for r in rows]
+    return {"results": out, "total": len(out), "fuzzy": bool(out)}
 
 
 # ---------------------------------------------------------------------- audit
