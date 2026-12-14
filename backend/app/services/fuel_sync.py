@@ -92,6 +92,13 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
     # char(1) in Postgres -- it returns '1' for plant 1100, silently -- and
     # TRIM(LEADING '0' FROM material) raises there outright (ltrim(bigint)).
     # concat(x, '') is the one spelling both read as "this number as text".
+    #
+    # AND THE GROUP BY HAS TO BE FIXED WITH THE SELECT LIST. This comment was
+    # written when the SELECT was ported and the GROUP BY two lines down was
+    # left on the MySQL spellings, so every mb5b sync since the feed moved has
+    # failed on `ltrim(bigint)` -- the fuel stock mirror simply stopped, with
+    # the traceback going to the terminal and nothing on the screen saying so.
+    # Found 12 Dec 2026.
     rows = sap_rows_mapped(db, text("""
         SELECT report_date,
                concat(plant, '') AS plant,
@@ -108,7 +115,8 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
          WHERE matgroup = :grp
            AND plant IN :plants
            AND report_date >= :since
-         GROUP BY report_date, CAST(plant AS CHAR), TRIM(LEADING '0' FROM material)
+         GROUP BY report_date, concat(plant, ''),
+                  TRIM(LEADING '0' FROM concat(material, ''))
     """).bindparams(bindparam("plants", expanding=True)),
         {"grp": FUEL_GROUP, "plants": [int(p) for p in PLANTS],
          "since": since})
