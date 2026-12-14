@@ -2979,6 +2979,7 @@ def set_department_for_many(request: Request, body: dict = Body(...),
 
     changed, skipped_same, skipped_set, reset = [], 0, 0, 0
     moves: dict[bool, list[dict]] = {True: [], False: []}
+    audit: list[dict] = []
     for row in rows:
         if row["org_unit_id"] == org_unit_id:
             skipped_same += 1
@@ -2995,17 +2996,11 @@ def set_department_for_many(request: Request, body: dict = Body(...),
             reset += 1
         # Collected rather than sent: the two spellings of this UPDATE --
         # with and without the reset to draft -- become two statements for
-        # the whole selection instead of one per machine. The revision and
-        # activity rows below stay per machine because that is what they
-        # are, one record of one change to one asset.
+        # the whole selection instead of one per machine.
         moves[back_to_draft].append(
             {"u": org_unit_id, "v": version, "a": row["asset_id"]})
-
-        _revise(db, request, row["asset_id"], version, "UPDATED",
-                {"org_unit_id": {"from": row["org_unit_id"], "to": org_unit_id}},
-                remarks="Department set for several machines at once.")
-        _activity(db, request, "ASSET_UPDATED", asset_id=row["asset_id"],
-                  payload={"version": version, "fields": ["org_unit_id"], "bulk": True})
+        audit.append({"asset_id": row["asset_id"], "version": version,
+                      "was": row["org_unit_id"]})
         changed.append(row["fleet_code"] or row["asset_ref"])
 
     for to_draft, batch in moves.items():
@@ -3017,6 +3012,27 @@ def set_department_for_many(request: Request, body: dict = Body(...),
                if to_draft else "")
             + " WHERE asset_id = :a"
         ), batch)
+
+    # ── THE HISTORY IS WRITTEN AFTER THE CHANGE, NEVER BEFORE ──────────────
+    # _revise SELECTs the machine as it stands and stores that as the
+    # revision's snapshot. Called before the UPDATE it would file a row
+    # LABELLED with the new version while HOLDING the old record -- blank
+    # department, previous version, an approval status the machine no longer
+    # has. Nothing would fail; the register would look right and the history
+    # would quietly be wrong, and a revert reads the snapshot, so going back
+    # to that version would restore the state it was supposed to replace.
+    #
+    # This is why these two stay one call per machine. The UPDATE above is
+    # batched because a column write is the same work whoever asks for it; a
+    # revision is a record of one change to one machine, and it has to be
+    # taken after that machine has actually changed.
+    for a in audit:
+        _revise(db, request, a["asset_id"], a["version"], "UPDATED",
+                {"org_unit_id": {"from": a["was"], "to": org_unit_id}},
+                remarks="Department set for several machines at once.")
+        _activity(db, request, "ASSET_UPDATED", asset_id=a["asset_id"],
+                  payload={"version": a["version"], "fields": ["org_unit_id"],
+                           "bulk": True})
 
     db.commit()
 
