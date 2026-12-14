@@ -1179,6 +1179,9 @@ export interface AmiraResponse {
    *  Contribution Loss on the screen is blank. Typed as null-able so the
    *  screen has to decide what to print rather than defaulting to a number
    *  that is nobody's. */
+  /** Rs per tonne of Cr2O3 — the term Monetary Chromium Loss is priced with.
+   *  Cr loss (MT) / cr2o3_to_cr gives the oxide tonnage, times this gives Rs. */
+  cr2o3_value_per_t?: number | null;
   nsr_per_mt_fecr:           number | null;
   variable_cost_per_mt_fecr: number | null;
   contribution_per_mt_fecr:  number | null;
@@ -1473,6 +1476,18 @@ export interface LossStructureNode {
   cob:              LossMeasure;
   /** COB Loss is drawn on Head COB and the Chief alone, per the mine. */
   shows_cob:  boolean;
+  /** AMIRA's ROM Monetary Chromium Loss — the metal the block model said was
+   *  there and the weighed, assayed ROM did not carry. Rupees only: contained
+   *  chromium is not ore tonnage, so `variance_mt` is always null. */
+  amira:            LossMeasure;
+  /** Which of the three splits above already contains `amira`. The card
+   *  prints the AMIRA line directly beneath that row as an "of which", so the
+   *  split keeps adding to the total while the figure stays named. Set on the
+   *  LCM KAM Selector like any other head, so this is the mine's answer and
+   *  not a constant — null when there is no figure. */
+  amira_type: string | null;
+  /** Drawn on the node the mine rolls this head up to, and on the Chief. */
+  shows_amira: boolean;
   /** What the MT column of `loss_heads` is measured in. Ore at the face on
    *  every node but COB, whose causes are concentrate at the plant — which is
    *  why the COB card itself shows a dash where the others show tonnes. */

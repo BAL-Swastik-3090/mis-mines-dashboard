@@ -1,12 +1,23 @@
 """The contribution rate AMIRA values lost chromium at — read, never typed.
 
-AMIRA turns lost chromium into money through the ferro-chrome it would have
+AMIRA values lost chromium as the ORE it was, not as the metal it would have
 become:
 
     chromium lost (MT)
-      / fecr_cr_content        -> MT of HC FeCr not produced
-      x (nsr - variable_cost)  -> contribution forgone on that metal
+      x 152/104                -> tonnes of Cr2O3 lost (stoichiometry, the
+                                  inverse of the conversion that made it
+                                  chromium in the first place)
+      x cr2o3_value_per_t      -> Rs
       / 100,000                -> Rs. Lacs
+
+IT USED TO GO THROUGH FERRO-CHROME -- divide by the FeCr grade, multiply by
+(NSR - variable cost). That route priced a loss by assuming the furnace was
+waiting on the ore and that every tonne of contained chromium reached the
+metal. The mine sells and assays this material as the oxide, so the oxide
+price is the one figure that is actually observed. Migration 186 added the
+column; the three FeCr columns stay because they are what every figure filed
+before it was computed from, and a report re-run over October has to be able
+to say what it used.
 
 All three of those lived as constants in services/amira.py, with a comment
 saying NSR "will eventually want a source of its own, the way the IBM rate got
@@ -60,6 +71,16 @@ logger = logging.getLogger(__name__)
 # that can drift.
 LAKH = 100_000.0
 
+# Cr2O3 -> Cr. Stoichiometric: (2 x 52.00) / (2 x 52.00 + 3 x 16.00).
+#
+# DEFINED HERE, NOT IN amira.py, ONLY BECAUSE OF IMPORT DIRECTION. amira
+# imports this module, so this is the one of the two that can hold it without
+# a cycle; amira.py binds its own CR2O3_TO_CR to this name so there is exactly
+# one definition. Both the report and the entry screen's preview need it, and
+# two copies of a ratio is how one of them ends up a digit different from the
+# other with nothing on either screen to show it.
+CR2O3_TO_CR = 104.0 / 152.0
+
 # A new period appears monthly at most, so re-reading on every request buys
 # nothing and costs a round trip to another database on every page load.
 CACHE_TTL = 15 * 60.0
@@ -73,7 +94,7 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July",
 
 _PICK_SQL = text("""
     SELECT rate_id, effective_from, nsr_per_mt, variable_cost_per_mt,
-           fecr_cr_content, note
+           fecr_cr_content, cr2o3_value_per_t, note
       FROM minehub.mines_fecr_contribution_rate
      WHERE effective_from <= :upto
      ORDER BY effective_from DESC
@@ -82,7 +103,7 @@ _PICK_SQL = text("""
 
 _LIST_SQL = text("""
     SELECT rate_id, effective_from, nsr_per_mt, variable_cost_per_mt,
-           fecr_cr_content, note, entered_by, entered_at,
+           fecr_cr_content, cr2o3_value_per_t, note, entered_by, entered_at,
            updated_by, updated_at
       FROM minehub.mines_fecr_contribution_rate
      ORDER BY effective_from DESC
@@ -105,6 +126,7 @@ def _empty() -> dict:
         "variable_cost_per_mt": None,
         "contribution_per_mt": None,
         "fecr_cr_content": None,
+        "cr2o3_value_per_t": None,
         "effective_from": None,
         "note": None,
         "source": _describe(None),
@@ -124,6 +146,9 @@ def _shape(row: Any) -> dict:
         # would be invisible.
         "contribution_per_mt": nsr - var,
         "fecr_cr_content": float(row.fecr_cr_content),
+        # THE ONE TERM AMIRA NOW PRICES WITH. The three above are kept so an
+        # older figure can still say what produced it.
+        "cr2o3_value_per_t": float(row.cr2o3_value_per_t),
         "effective_from": row.effective_from.isoformat(),
         "note": row.note,
         "source": _describe(row.effective_from),
@@ -200,6 +225,7 @@ def list_periods() -> list[dict]:
         nsr = float(r.nsr_per_mt)
         var = float(r.variable_cost_per_mt)
         cr = float(r.fecr_cr_content)
+        oxide = float(r.cr2o3_value_per_t)
         out.append({
             "rate_id": r.rate_id,
             "effective_from": r.effective_from.isoformat(),
@@ -207,10 +233,16 @@ def list_periods() -> list[dict]:
             "variable_cost_per_mt": var,
             "contribution_per_mt": nsr - var,
             "fecr_cr_content": cr,
+            "cr2o3_value_per_t": oxide,
             # What a tonne of lost chromium is worth in Rs. Lacs under this
             # period. Shown on the list because it is the only figure on the
             # screen a reader can check against AMIRA directly.
-            "lacs_per_mt_chromium": (nsr - var) / cr / LAKH,
+            #
+            # PRICED THE WAY AMIRA PRICES IT, which since migration 186 is the
+            # oxide route, not the ferro-chrome one. If this line and
+            # _monetary_chromium_loss in amira.py ever stop agreeing, the
+            # entry screen will promise a figure the report does not produce.
+            "lacs_per_mt_chromium": (oxide / CR2O3_TO_CR) / LAKH,
             "note": r.note,
             "entered_by": r.entered_by,
             "entered_at": r.entered_at.isoformat() if r.entered_at else None,
@@ -224,6 +256,7 @@ def save_period(effective_from: date,
                 nsr: float,
                 variable_cost: float,
                 cr_content: float,
+                cr2o3_value: float,
                 note: str | None,
                 actor: str) -> dict:
     """Add a period, or correct the one already effective that day.
@@ -244,20 +277,23 @@ def save_period(effective_from: date,
         row = pg.execute(text("""
             INSERT INTO minehub.mines_fecr_contribution_rate
                    (effective_from, nsr_per_mt, variable_cost_per_mt,
-                    fecr_cr_content, note, entered_by)
-            VALUES (:eff, :nsr, :var, :cr, :note, :actor)
+                    fecr_cr_content, cr2o3_value_per_t, note, entered_by)
+            VALUES (:eff, :nsr, :var, :cr, :oxide, :note, :actor)
             ON CONFLICT (effective_from) DO UPDATE
                SET nsr_per_mt           = EXCLUDED.nsr_per_mt,
                    variable_cost_per_mt = EXCLUDED.variable_cost_per_mt,
                    fecr_cr_content      = EXCLUDED.fecr_cr_content,
+                   cr2o3_value_per_t    = EXCLUDED.cr2o3_value_per_t,
                    note                 = EXCLUDED.note,
                    updated_by           = EXCLUDED.entered_by,
                    updated_at           = now()
             RETURNING rate_id, effective_from, nsr_per_mt,
-                      variable_cost_per_mt, fecr_cr_content, note,
+                      variable_cost_per_mt, fecr_cr_content,
+                      cr2o3_value_per_t, note,
                       (xmax <> 0) AS replaced
         """), {"eff": effective_from, "nsr": nsr, "var": variable_cost,
-               "cr": cr_content, "note": note, "actor": actor}).first()
+               "cr": cr_content, "oxide": cr2o3_value,
+               "note": note, "actor": actor}).first()
         pg.commit()
 
     forget()

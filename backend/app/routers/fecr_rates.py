@@ -120,6 +120,7 @@ def post_period(request: Request, body: dict) -> dict:
     nsr = _number(body.get("nsr_per_mt"), "NSR")
     var = _number(body.get("variable_cost_per_mt"), "Variable cost")
     cr = _number(body.get("fecr_cr_content"), "FeCr chromium content")
+    oxide = _number(body.get("cr2o3_value_per_t"), "Cr2O3 value")
 
     # The same three rules the table's CHECK constraints enforce, stated here
     # so the user gets a sentence instead of a constraint name. The table
@@ -132,6 +133,14 @@ def post_period(request: Request, body: dict) -> dict:
         raise HTTPException(
             400, "FeCr chromium content is a fraction between 0 and 1 — "
                  "60% is 0.60, not 60.")
+    # THE ONE TERM AMIRA NOW PRICES WITH, so a zero here is not a cheap period,
+    # it is a month with no Monetary Chromium Loss at all. Refused rather than
+    # saved, because the blank it would produce looks exactly like minehub
+    # being unreachable.
+    if oxide <= 0:
+        raise HTTPException(400, "Cr2O3 value must be more than zero — "
+                                 "it is the rate every Monetary Chromium Loss "
+                                 "figure on AMIRA is calculated from.")
 
     # NOT AN ERROR. A period where cost exceeds NSR is what a bad market looks
     # like and the arithmetic handles it: contribution goes negative and the
@@ -147,7 +156,8 @@ def post_period(request: Request, body: dict) -> dict:
     note = (str(body.get("note") or "").strip() or None)
 
     try:
-        saved = fr.save_period(eff, nsr, var, cr, note, _actor(request))
+        saved = fr.save_period(eff, nsr, var, cr, oxide, note,
+                               _actor(request))
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
 

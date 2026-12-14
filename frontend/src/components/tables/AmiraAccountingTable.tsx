@@ -87,7 +87,7 @@ const ORE_MEASURES = [
   { key: "moisture",          label: "Moisture",           uom: "%",         dp: 2 },
   { key: "net_chromium",      label: "Net Chromium Qty",   uom: "Mt",        dp: 2 },
   { key: "chromium_loss",     label: "Chromium Loss",      uom: "Mt",        dp: 2 },
-  { key: "contribution_loss", label: "Contribution Loss",  uom: "Rs. Lacs",  dp: 2 },
+  { key: "contribution_loss", label: "Monetary Chromium Loss", uom: "Rs. Lacs", dp: 2 },
 ] as const;
 
 /** The mine's COB sheet, transposed: one feed and its two outputs.
@@ -108,7 +108,7 @@ const COB_MEASURES = [
   { key: "moisture",          label: "Moisture",           uom: "%",         dp: 2 },
   { key: "net_chromium",      label: "Net Chromium Qty",   uom: "Mt",        dp: 2 },
   { key: "chromium_loss",     label: "Chromium Loss",      uom: "Mt",        dp: 2 },
-  { key: "contribution_loss", label: "Contribution Loss",  uom: "Rs. Lacs",  dp: 2 },
+  { key: "contribution_loss", label: "Monetary Chromium Loss", uom: "Rs. Lacs", dp: 2 },
 ] as const;
 
 type MeasureKey =
@@ -500,19 +500,24 @@ export default function AmiraAccountingTable() {
         {q.data?.rate_available ? (
           <>
             <p className="text-[9px] font-mono text-success/70 leading-tight">
-              <span className="font-semibold text-success/60">CONTRIBUTION · </span>
-              (Cr LOSS ÷ {q.data.fecr_cr_content}) × ₹
-              {q.data.contribution_per_mt_fecr?.toLocaleString("en-IN")}/MT FeCr ÷ 10⁵
+              <span className="font-semibold text-success/60">MONETARY Cr LOSS · </span>
+              (Cr LOSS × 152/104) × ₹
+              {q.data.cr2o3_value_per_t?.toLocaleString("en-IN")}/t Cr₂O₃ ÷ 10⁵
             </p>
             <p className="text-[9px] font-mono text-success/70 leading-tight">
-              <span className="font-semibold text-success/60">NSR · </span>
-              ₹{q.data.nsr_per_mt_fecr?.toLocaleString("en-IN")} − VAR COST ₹
-              {q.data.variable_cost_per_mt_fecr?.toLocaleString("en-IN")}
+              {/* THE RATIO SPELT OUT, because 152/104 above is the only term
+                  a reader cannot check against a figure on this screen. The
+                  FeCr terms are deliberately gone: they no longer price
+                  anything, and leaving them here would have them read as the
+                  working behind a number they take no part in. */}
+              <span className="font-semibold text-success/60">i.e. </span>
+              Cr LOSS × 1.4615 × ₹
+              {q.data.cr2o3_value_per_t?.toLocaleString("en-IN")}
               {" · "}
               {/* WHICH PERIOD, not just which numbers. Two people running
                   November either side of a rate being filed get different
-                  Contribution figures, and this is the only thing on the
-                  screen that explains it. */}
+                  money figures, and this is the only thing on the screen that
+                  explains it. */}
               <span className={q.data.rate_stale ? "text-amber-600 font-semibold" : ""}>
                 {q.data.rate_stale ? "LAST KNOWN · " : ""}
                 from {monthLabel(q.data.rate_effective_from)}
@@ -521,9 +526,9 @@ export default function AmiraAccountingTable() {
           </>
         ) : (
           <p className="text-[9px] font-mono text-amber-700 leading-tight">
-            <span className="font-semibold">CONTRIBUTION · </span>
+            <span className="font-semibold">MONETARY Cr LOSS · </span>
             no rate filed — the chromium losses stand, the rupee figures are
-            blank until a contribution rate is set
+            blank until a Cr₂O₃ value is set
           </p>
         )}
         <p className="text-[9px] font-mono text-success/70 leading-tight">

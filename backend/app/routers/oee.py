@@ -133,7 +133,8 @@ def lcm_loss_structure(
     The mine's own layout: ORE and OB plan/actual/variance with the ore
     shortfall valued, the same variance split per excavator, then Chief of
     Mines over seven heads drawn on one line. Production variance is ore only;
-    COB Loss appears on Head COB and the Chief alone.
+    COB Loss appears on Head COB and the Chief alone, and AMIRA's ROM
+    Monetary Chromium Loss on Head Mines Operation and the Chief alone.
     """
     from_date, to_date = _window(from_date, to_date)
     return get_loss_structure(db, from_date, to_date)
