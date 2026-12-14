@@ -91,61 +91,102 @@ def raise_from_session(db: Session, session_id: int, actor: str) -> dict[str, An
     raised, sighted = [], []
     worst = None
 
+    # THE OPEN DEFECTS ON THIS MACHINE, READ ONCE. This was a query per
+    # adverse finding. The handovers on file average 1.4 findings because the
+    # app is not in service yet -- a checklist run across the fleet in earnest
+    # will carry many more, and the submit happens on a tablet, over the
+    # mine's own network, while somebody waits at the machine.
+    open_defects = {
+        r["item_id"]: r["defect_id"]
+        for r in db.execute(text("""
+            SELECT item_id, defect_id FROM hoto_defect
+             WHERE asset_id = :a AND state = ANY(:open)
+             ORDER BY defect_id
+        """), {"a": sess["asset_id"], "open": list(OPEN_STATES)}).mappings()
+    }
+
+    new_defects: list[dict] = []     # findings with no open defect yet
+    sightings: list[dict] = []       # another sighting of a known defect
+
     for a in adverse:
         sev = a["severity"] or "MEDIUM"
         if worst is None or _rank(sev) > _rank(worst):
             worst = sev
 
-        existing = db.execute(text("""
-            SELECT defect_id FROM hoto_defect
-             WHERE asset_id = :a AND item_id = :i AND state = ANY(:open)
-        """), {"a": sess["asset_id"], "i": a["item_id"],
-               "open": list(OPEN_STATES)}).scalar()
+        existing = open_defects.get(a["item_id"])
 
         if existing:
             # The fourth sighting of a known defect, not a fourth defect.
-            db.execute(text("""
-                INSERT INTO hoto_defect_sighting
-                    (defect_id, session_id, response_id, observed_by, answer,
-                     numeric_value, remark)
-                VALUES (:d, :s, :r, :by, :ans, :num, :rem)
-                ON CONFLICT (defect_id, response_id) DO NOTHING
-            """), {"d": existing, "s": session_id, "r": a["response_id"],
-                   "by": actor, "ans": a["answer"], "num": a["numeric_value"],
-                   "rem": a["remark"]})
+            sightings.append({"d": existing, "s": session_id,
+                              "r": a["response_id"], "by": actor,
+                              "ans": a["answer"], "num": a["numeric_value"],
+                              "rem": a["remark"]})
             sighted.append({"defect_id": existing, "item": a["item_label"]})
             continue
 
-        did = db.execute(text("""
-            INSERT INTO hoto_defect
-                (asset_id, raised_session_id, raised_response_id, item_id, item_label,
-                 severity, description, blocks_operation, owner_role, raised_by)
-            VALUES (:a, :s, :r, :i, :lbl, :sev, :desc, :blocks, 'MAINTENANCE', :by)
-            RETURNING defect_id
-        """), {"a": sess["asset_id"], "s": session_id, "r": a["response_id"],
-               "i": a["item_id"], "lbl": a["item_label"], "sev": sev,
-               "desc": a["remark"] or f"{a['item_label']} reported "
-                                      f"{(a['answer'] or 'out of range').replace('_', ' ').lower()}",
-               # Only a critical item holds the machine. A HIGH restricts it;
-               # the machine still works, under acknowledgement.
-               "blocks": bool(a["is_critical"]), "by": actor}).scalar()
-        db.execute(text("""
-            UPDATE hoto_defect SET defect_ref = 'DEF-' || LPAD(CAST(:d AS text), 7, '0')
-             WHERE defect_id = :d
-        """), {"d": did})
+        new_defects.append({
+            "a": sess["asset_id"], "s": session_id, "r": a["response_id"],
+            "i": a["item_id"], "lbl": a["item_label"], "sev": sev,
+            "desc": a["remark"] or f"{a['item_label']} reported "
+                                   f"{(a['answer'] or 'out of range').replace('_', ' ').lower()}",
+            # Only a critical item holds the machine. A HIGH restricts it;
+            # the machine still works, under acknowledgement.
+            "blocks": bool(a["is_critical"]), "by": actor,
+            "ans": a["answer"], "num": a["numeric_value"], "rem": a["remark"]})
+
+    # ── the new defects, raised together ────────────────────────────────────
+    # One INSERT carrying every new defect, so the ids come back in one go.
+    # They are needed three times over -- for the reference, the RAISED event
+    # and the first sighting -- which is why this cannot simply be fired and
+    # forgotten.
+    if new_defects:
+        values, params = [], {}
+        for n, d in enumerate(new_defects):
+            values.append(f"(:a{n}, :s{n}, :r{n}, :i{n}, :lbl{n}, :sev{n}, "
+                          f":desc{n}, :blocks{n}, 'MAINTENANCE', :by{n})")
+            for k in ("a", "s", "r", "i", "lbl", "sev", "desc", "blocks", "by"):
+                params[f"{k}{n}"] = d[k]
+        got = db.execute(text(
+            "INSERT INTO hoto_defect "
+            "    (asset_id, raised_session_id, raised_response_id, item_id, "
+            "     item_label, severity, description, blocks_operation, "
+            "     owner_role, raised_by) "
+            "VALUES " + ", ".join(values) + " "
+            "RETURNING defect_id, raised_response_id"), params).mappings().all()
+
+        # Matched on the response that raised it -- one response raises one
+        # defect, so the pairing is exact and does not rely on the order rows
+        # come back in.
+        by_response = {g["raised_response_id"]: g["defect_id"] for g in got}
+        ids = [by_response[d["r"]] for d in new_defects]
+
+        db.execute(text(
+            "UPDATE hoto_defect "
+            "   SET defect_ref = 'DEF-' || LPAD(CAST(defect_id AS text), 7, '0') "
+            " WHERE defect_id = ANY(:ids)"), {"ids": ids})
+
         db.execute(text("""
             INSERT INTO hoto_defect_event (defect_id, from_state, to_state, actor, note)
             VALUES (:d, NULL, 'RAISED', :by, :n)
-        """), {"d": did, "by": actor,
-               "n": f"From handover {session_id}, {a['item_label']}"})
+        """), [{"d": by_response[d["r"]], "by": actor,
+                "n": f"From handover {session_id}, {d['lbl']}"}
+               for d in new_defects])
+
+        sightings += [{"d": by_response[d["r"]], "s": session_id, "r": d["r"],
+                       "by": actor, "ans": d["ans"], "num": d["num"],
+                       "rem": d["rem"]} for d in new_defects]
+
+        raised += [{"defect_id": by_response[d["r"]], "item": d["lbl"],
+                    "severity": d["sev"]} for d in new_defects]
+
+    if sightings:
         db.execute(text("""
             INSERT INTO hoto_defect_sighting
-                (defect_id, session_id, response_id, observed_by, answer, numeric_value, remark)
+                (defect_id, session_id, response_id, observed_by, answer,
+                 numeric_value, remark)
             VALUES (:d, :s, :r, :by, :ans, :num, :rem)
-            ON CONFLICT DO NOTHING
-        """), {"d": did, "s": session_id, "r": a["response_id"], "by": actor,
-               "ans": a["answer"], "num": a["numeric_value"], "rem": a["remark"]})
-        raised.append({"defect_id": did, "item": a["item_label"], "severity": sev})
+            ON CONFLICT (defect_id, response_id) DO NOTHING
+        """), sightings)
 
     moved = None
     if worst and worst in SEVERITY_STATE:
