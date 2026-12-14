@@ -164,6 +164,29 @@ def get_samples(request: Request,
     }
 
 
+@router.get("/unstacked", summary="Every ROM sample not yet put on a stack")
+def get_unstacked(request: Request,
+                  pg: Session = Depends(get_minehub_db)) -> dict:
+    """The backlog: what has been produced and not yet stacked, oldest first.
+
+    No date or shift goes in. A stack is built out of several days at once,
+    and asking day by day meant the person had to already know which days
+    they wanted -- which is the thing this list is there to tell them.
+
+    A sample drawn on by ANY stack is absent, not greyed: once it has gone
+    onto a stack it is not available to another one."""
+    _require(request, VIEW, "read the ROM stacks")
+    rows = st.unstacked_samples(pg)
+    days = sorted({r["on_date"] for r in rows})
+    return {
+        "samples": rows,
+        "count": len(rows),
+        "total_mt": round(sum(r["qty_mt"] or 0.0 for r in rows), 3),
+        "from_date": days[0] if days else None,
+        "to_date": days[-1] if days else None,
+    }
+
+
 # ── writing ─────────────────────────────────────────────────────────────────
 
 def _num(item: dict, field: str, label: str, where: str, required: bool,
@@ -214,7 +237,19 @@ def _clean_line(item: dict, i: int) -> dict:
         raise HTTPException(
             400, f"{where}: shifting material is not a ROM sample, so it "
                  f"cannot be linked to one.")
-    if not st.is_shifting(shift) and rom_id is None:
+    # A NEW line must say which sample it came off. A line that is ALREADY
+    # STORED must not be made to, and this is the difference that matters:
+    #
+    #   stack lines begin 10 June 2026, ROM entry begins 1 November.
+    #
+    # For five months of history no sample can exist, and 309 of 418 lines
+    # carry none -- so demanding one here refused 80 of 94 stacks outright,
+    # telling the user to "pick again from the samples below" when that list
+    # is empty and always will be. The link is also ON DELETE SET NULL, so a
+    # removed ROM entry empties it on every stack that used it, with no
+    # warning, long after the fact.
+    if (not st.is_shifting(shift) and rom_id is None
+            and not item.get("line_id")):
         raise HTTPException(
             400, f"{where}: pick which {shift} shift sample this came off, or "
                  f"change the shift to shifting material.")
@@ -427,6 +462,17 @@ def save_stack(request: Request, body: dict = Body(...),
             s, ln, ("cr2o3_pct", "feo_pct", "moisture_pct",
                     "block_mrl", "block_cr2o3_pct", "destination",
                     "block_x", "block_y", "block_z"))
+
+    # ── no line may draw more of a sample than the sample has ──────────────
+    # Checked HERE and not only on the screen: the screen can be an older
+    # build, and this is the arithmetic that stopped being true 23 times
+    # while the form accepted every one of them without a word. Every
+    # complaint is raised at once, so a person fixing three lines is told
+    # about three lines.
+    if lines:
+        taken = st.overdraw(pg, stack["stack_id"] if stack else None, lines)
+        if taken:
+            raise HTTPException(400, " ".join(taken))
 
     # ── the stack itself ────────────────────────────────────────────────────
     # Already read above, because the material it is decides what shape the

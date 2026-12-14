@@ -161,7 +161,37 @@ type Draft = {
 
 let seq = 0;
 
-const fromSample = (s: Sample): Draft => ({
+type Kind = "blank" | "wrong";
+type Problem = { key: string | null; text: string; kind: Kind };
+
+/** Split the stack's total tonnage across the parcels that went into it.
+ *
+ *  THE TOTAL IS STATED; THE SHARES ARE DERIVED. The total is typed in by the
+ *  person building the stack -- it is not fetched from anywhere, and nothing
+ *  on this screen can check it. How much of that total came off each day's
+ *  parcel is not recorded anywhere either, so it is divided in proportion to
+ *  the ROM tonnages -- which is how the mine's own workbook splits its M QTY,
+ *  and why every share stays editable.
+ *
+ *  The last share takes the remainder rather than its own rounded figure, so
+ *  the lines always add back to the total exactly. Three parcels out of 1,000
+ *  MT otherwise lands on 999.999 and somebody goes looking for the kilogram.
+ */
+function apportion(total: number | null, chosen: Sample[]): string[] {
+  if (total === null || total <= 0) return chosen.map(() => "");
+  const sum = chosen.reduce((a, s) => a + (s.qty_mt ?? 0), 0);
+  if (sum <= 0) return chosen.map(() => "");
+  const r3 = (v: number) => Math.round(v * 1000) / 1000;
+  let left = r3(total);
+  return chosen.map((s, i) => {
+    if (i === chosen.length - 1) return String(left);
+    const v = r3((total * (s.qty_mt ?? 0)) / sum);
+    left = r3(left - v);
+    return String(v);
+  });
+}
+
+const fromSample = (s: Sample, qty = ""): Draft => ({
   key: `new-${++seq}`,
   line_id: null,
   rom_id: s.rom_id,
@@ -173,17 +203,27 @@ const fromSample = (s: Sample): Draft => ({
   block_x: s.block_x ?? "",
   block_y: s.block_y ?? "",
   block_z: s.block_z ?? "",
-  cr2o3_pct: s.cr2o3_pct == null ? "" : String(s.cr2o3_pct),
-  feo_pct: s.feo_pct == null ? "" : String(s.feo_pct),
-  moisture_pct: s.moisture_pct == null ? "" : String(s.moisture_pct),
-  // LEFT EMPTY, DELIBERATELY. An earlier version pre-filled it with what was
-  // left of the sample, on the reasoning that "all of what remains" is the
-  // commonest case. The mine struck that out (25 Nov 2026) and they are
-  // right: how much of a parcel went into a stack is a thing somebody
-  // decided at the stockpile, and a number already sitting in the box is one
-  // nobody has to look at. Every other column here is fetched BECAUSE it was
-  // measured elsewhere; this one was not measured anywhere but here.
-  qty_mt: "",
+  // THE QUALITY IS TYPED, NOT FETCHED (the mine's rule, 12 Dec 2026).
+  // What the parcel IS comes across -- its day, its location, its material
+  // type and its block model. What it ASSAYED does not: the figure on the
+  // day-wise ROM is the day's analysis, and the figure on this line is the
+  // stack's own. Carrying the first into the second makes a number nobody
+  // measured look measured, and there is no way afterwards to tell which
+  // lines were read and which were inherited.
+  cr2o3_pct: "",
+  feo_pct: "",
+  moisture_pct: "",
+  // THE STACK'S SHARE, NOT THE SAMPLE'S TONNAGE. An earlier version filled
+  // this with what was left of the ROM sample and the mine struck it out
+  // (25 Nov 2026), rightly: the day-wise figure is often a nominal trips x
+  // 10 that nobody measured, and a number like that sitting in the box is
+  // one nobody looks at twice.
+  //
+  // What arrives here now is a share of the total the person typed for the
+  // whole stack, divided across the parcels they ticked. It is their own
+  // figure, apportioned -- not the ROM sheet's figure copied across. Empty
+  // when no total has been given.
+  qty_mt: qty,
   // FETCHED, like the grade beside it. If the mine marked the sample COB on
   // the day-wise screen, the line it becomes says so without anyone retyping.
   destination: s.destination ?? "FINES",
@@ -337,8 +377,18 @@ export default function MinesRomStackEntryModal({
 
   // ── the picker ────────────────────────────────────────────────────────────
   const [pickDate, setPickDate] = useState(todayISO);
-  const [pickShift, setPickShift] = useState<string>("A");
+  // Starts on a SHIFTING shift: the only thing this pair of controls does
+  // now is type a shifting line, and the list beside it offers nothing else.
+  const [pickShift, setPickShift] = useState<string>("A(Shifting material)");
   const [picked, setPicked] = useState<Set<number>>(new Set());
+  // THE STACK'S OWN TONNAGE, typed before anything is picked. It is the one
+  // figure nobody can derive and nothing can fetch: the parcels say what went
+  // in, and only the person building the stack knows what the stack came to.
+  const [stackQty, setStackQty] = useState("");
+  const [romOpen, setRomOpen] = useState(false);
+  /** The fetch stays shut until the total has been typed, because that
+   *  tonnage is what gets divided across whatever is ticked. */
+  const qtyReady = (num(stackQty) ?? 0) > 0;
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -381,14 +431,6 @@ export default function MinesRomStackEntryModal({
     staleTime: 30 * 1000,
   });
 
-  const samplesQ = useQuery<{ samples: Sample[]; is_shifting: boolean; note: string | null }>({
-    queryKey: ["rom-stack-samples", pickDate, pickShift],
-    queryFn: async () => (await api.get("/rom-stack/samples", {
-      params: { on_date: pickDate, shift: pickShift },
-    })).data,
-    enabled: open && Boolean(pickDate) && !isShifting(pickShift),
-    staleTime: 30 * 1000,
-  });
 
   const mayEdit = stackQ.data?.may_edit ?? false;
 
@@ -432,6 +474,21 @@ export default function MinesRomStackEntryModal({
   const set = (key: string, field: keyof Draft, v: string) =>
     setRows((rs) => rs.map((r) => (r.key === key ? { ...r, [field]: v } : r)));
 
+  /** Everything produced and not yet stacked, fetched on request.
+   *  This replaced a day-and-shift fetch of /rom-stack/samples, which is
+   *  still served for correcting a stack that already holds a sample.
+   *  Not on open: this is a whole-backlog read, and most visits to this
+   *  screen are to look at a stack that already exists. */
+  const unstackedQ = useQuery<{
+    samples: Sample[]; count: number; total_mt: number;
+    from_date: string | null; to_date: string | null;
+  }>({
+    queryKey: ["rom-stack-unstacked"],
+    queryFn: async () => (await api.get("/rom-stack/unstacked")).data,
+    enabled: open && romOpen,
+    staleTime: 30 * 1000,
+  });
+
   const dropRow = (key: string) => setRows((rs) => rs.filter((r) => r.key !== key));
 
   // Which samples are already on this stack, so the picker can say so rather
@@ -440,12 +497,18 @@ export default function MinesRomStackEntryModal({
     () => new Set(rows.map((r) => r.rom_id).filter((x): x is number => x !== null)),
     [rows]);
 
-  const addPicked = () => {
-    const chosen = (samplesQ.data?.samples ?? []).filter(
-      (s) => picked.has(s.rom_id) && !onStack.has(s.rom_id));
-    if (!chosen.length) return;
-    setRows((rs) => [...rs, ...chosen.map(fromSample)]);
+  const chosenSamples = useMemo(
+    () => (unstackedQ.data?.samples ?? []).filter(
+      (s) => picked.has(s.rom_id) && !onStack.has(s.rom_id)),
+    [unstackedQ.data, picked, onStack]);
+
+  /** Move what is ticked into the stack, each line carrying its share. */
+  const createStack = () => {
+    if (!chosenSamples.length) return;
+    const share = apportion(num(stackQty), chosenSamples);
+    setRows((rs) => [...rs, ...chosenSamples.map((s, i) => fromSample(s, share[i]))]);
     setPicked(new Set());
+    setRomOpen(false);
   };
 
   const addShifting = () =>
@@ -516,70 +579,102 @@ export default function MinesRomStackEntryModal({
   }, [rows]);
 
   // ── what is not fit to send ───────────────────────────────────────────────
-  const problem = useMemo(() => {
-    if (!filled(stackNo)) return "The stack needs its number.";
+  /** EVERY problem, not the first one.
+   *  The old check returned on the first bad line, so a stack with four bad
+   *  lines took four attempts to save and told the user about one of them
+   *  each time. Each complaint carries the line's key, so the row itself can
+   *  be marked rather than a sentence at the bottom naming "Line 3". */
+  const problems = useMemo<Problem[]>(() => {
+    const found: Problem[] = [];
+    // BLANK IS NOT WRONG. A line added from the picker arrives with its
+    // quality and quantity empty by design, so painting it red the moment it
+    // lands says "you have made a mistake" when the truth is "your turn".
+    // Blanks still hold the save and still get listed -- they just do not
+    // mark the row. A figure that is out of range does.
+    const say = (key: string | null, text: string, kind: Kind = "wrong") =>
+      found.push({ key, text, kind });
+    if (!filled(stackNo)) { say(null, "The stack needs its number."); return found; }
     if (!tailReady)
-      return "A stack number is one to four digits — the last four of the "
-        + "despatch batch.";
-    if (createdOn > maxDay) return "A stack cannot be created in the future.";
+      { say(null, "A stack number is one to four digits — the last four of the "
+        + "despatch batch."); return found; }
+    if (createdOn > maxDay) { say(null, "A stack cannot be created in the future."); return found; }
     if (isCob) {
       // The three the table insists on, and the fourth it does not. Without
       // moisture the accounting can show this stack's tonnage and grade but
       // not the chromium in it, so the stage carries no loss -- said on the
       // panel rather than refused, because the tonnage and grade are real.
-      if (!filled(cobQty)) return "The stack quantity is needed.";
+      if (!filled(cobQty)) { say(null, "The stack quantity is needed."); return found; }
       if (!filled(cobCr) || !filled(cobFeo))
-        return "Cr\u2082O\u2083% and FeO% are both needed.";
+        { say(null, "Cr\u2082O\u2083% and FeO% are both needed."); return found; }
       if ((num(cobQty) ?? 0) <= 0)
-        return "The quantity must be more than nought.";
-      if (bad(cobCr, 100)) return "Cr\u2082O\u2083% must be 0\u2013100.";
-      if (bad(cobFeo, 100)) return "FeO% must be 0\u2013100.";
-      if (bad(cobMoist, 100)) return "Moisture must be 0\u2013100.";
-      return null;
+        { say(null, "The quantity must be more than nought."); return found; }
+      if (bad(cobCr, 100)) { say(null, "Cr\u2082O\u2083% must be 0\u2013100."); return found; }
+      if (bad(cobFeo, 100)) { say(null, "FeO% must be 0\u2013100."); return found; }
+      if (bad(cobMoist, 100)) { say(null, "Moisture must be 0\u2013100."); return found; }
+      return found;
     }
-    if (!rows.length) return "Nothing has been added to this stack yet.";
+    if (!rows.length) { say(null, "Nothing has been added to this stack yet."); return found; }
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const at = `Line ${i + 1}`;
-      if (!r.shift) return `${at}: pick a shift.`;
-      if (!filled(r.on_date)) return `${at}: the production date is missing.`;
+      if (!r.shift) { say(r.key, `${at}: pick a shift.`, "blank"); continue; }
+      if (!filled(r.on_date)) { say(r.key, `${at}: the production date is missing.`, "blank"); continue; }
       // The one asymmetry, and it is the real rule rather than a convenience:
       // shifting material was never filed as a ROM sample, so it has nothing
       // to link to and everything is typed.
-      if (!isShifting(r.shift) && r.rom_id === null)
-        return `${at}: that line has lost its ROM sample. Remove it and pick `
-          + `again from the samples below.`;
+      //
+      // AND A LINE ALREADY STORED IS NOT HELD TO IT. Stack lines begin 10
+      // June 2026 and ROM entry begins 1 November, so for five months of
+      // history no sample can exist -- 309 of 418 lines carry none. Demanding
+      // one refused 80 of the 94 stacks outright, and told the user to "pick
+      // again from the samples below" when that list is empty and always will
+      // be. The link is ON DELETE SET NULL too, so a removed ROM entry empties
+      // it on every stack that used it. The server draws the same line.
+      if (!isShifting(r.shift) && r.rom_id === null && r.line_id === null)
+        { say(r.key, `${at}: pick which ${r.shift} shift sample this came off, `
+          + `or change the shift to shifting material.`); continue; }
       if (isShifting(r.shift) && r.rom_id !== null)
-        return `${at}: shifting material cannot be linked to a ROM sample.`;
+        { say(r.key, `${at}: shifting material cannot be linked to a ROM sample.`); continue; }
       if (!filled(r.cr2o3_pct) || !filled(r.feo_pct))
-        return `${at}: Cr₂O₃% and FeO% are both needed.`;
-      if (!filled(r.qty_mt)) return `${at}: the quantity is needed.`;
-      if (bad(r.cr2o3_pct, 100)) return `${at}: Cr₂O₃% must be 0–100.`;
-      if (bad(r.feo_pct, 100)) return `${at}: FeO% must be 0–100.`;
-      if (bad(r.moisture_pct, 100)) return `${at}: moisture must be 0–100.`;
-      if (bad(r.block_cr2o3_pct, 100)) return `${at}: block Cr₂O₃% must be 0–100.`;
+        { say(r.key, `${at}: Cr₂O₃% and FeO% are both needed.`, "blank"); continue; }
+      if (!filled(r.qty_mt)) { say(r.key, `${at}: the quantity is needed.`, "blank"); continue; }
+      if (bad(r.cr2o3_pct, 100)) { say(r.key, `${at}: Cr₂O₃% must be 0–100.`); continue; }
+      if (bad(r.feo_pct, 100)) { say(r.key, `${at}: FeO% must be 0–100.`); continue; }
+      if (bad(r.moisture_pct, 100)) { say(r.key, `${at}: moisture must be 0–100.`); continue; }
+      if (bad(r.block_cr2o3_pct, 100)) { say(r.key, `${at}: block Cr₂O₃% must be 0–100.`); continue; }
       if (badMrl(r.block_mrl))
-        return `${at}: the mRL should be a bench level like 80, or a span `
-          + `like 80-82.`;
+        { say(r.key, `${at}: the mRL should be a bench level like 80, or a span `
+          + `like 80-82.`); continue; }
       const q = num(r.qty_mt);
-      if (q === null || q <= 0) return `${at}: the quantity must be more than nought.`;
+      if (q === null || q <= 0) { say(r.key, `${at}: the quantity must be more than nought.`); continue; }
       const hasM = filled(r.block_mrl), hasC = filled(r.block_cr2o3_pct);
       if (hasM !== hasC)
-        return `${at}: a block model needs both the mRL and the Cr₂O₃%. `
-          + `Leave both empty to clear it.`;
+        { say(r.key, `${at}: a block model needs both the mRL and the Cr₂O₃%. `
+          + `Leave both empty to clear it.`); continue; }
       const xyz = [r.block_x, r.block_y, r.block_z].map((v) => v.trim());
       if (xyz.some(Boolean) && !xyz.every(Boolean))
-        return `${at}: a block number needs all three of x, y and z. `
-          + `Fill the rest in, or clear all three.`;
+        { say(r.key, `${at}: a block number needs all three of x, y and z. `
+          + `Fill the rest in, or clear all three.`); continue; }
       if (xyz.every(Boolean) && !hasM)
-        return `${at}: a block number starts with the mRL — type the bench, `
-          + `or clear x, y and z.`;
+        { say(r.key, `${at}: a block number starts with the mRL — type the bench, `
+          + `or clear x, y and z.`); continue; }
       if (xyz.some((v) => v.length > 20))
-        return `${at}: a block number part is longer than 20 characters.`;
+        { say(r.key, `${at}: a block number part is longer than 20 characters.`); continue; }
     }
-    return null;
+    return found;
   }, [rows, stackNo, tailReady, createdOn, maxDay, isCob,
       cobQty, cobCr, cobFeo, cobMoist]);
+
+  /** The first complaint, for the Save button, and a per-row index so a bad
+   *  line is marked where it is rather than described from the footer. */
+  const problem = problems.length ? problems[0].text : null;
+  const rowProblem = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const p of problems) if (p.key && p.kind === "wrong") {
+      const got = m.get(p.key); if (got) got.push(p.text); else m.set(p.key, [p.text]);
+    }
+    return m;
+  }, [problems]);
 
   // ── saving ────────────────────────────────────────────────────────────────
   const submit = useCallback(async () => {
@@ -670,8 +765,19 @@ export default function MinesRomStackEntryModal({
 
   const options = locs.data?.locations ?? [];
   const despatch = stackQ.data?.despatch ?? null;
-  const samples = samplesQ.data?.samples ?? [];
+  // WHAT IS ALREADY ON THE STACK DOES NOT TAKE UP A PLACE IN THE ADD LIST.
+  // It is in the table below, which is where its quantity is edited. Leaving
+  // it here with a dead tickbox put the same parcel on the screen twice and
+  // made a four-sample shift read as four things still to do.
+  //
+  // The backlog itself already leaves out anything on ANY stack, so this
+  // second filter only catches what was ticked a moment ago on THIS one,
+  // before the list was refetched.
+  const offered = (unstackedQ.data?.samples ?? []).filter(
+    (s) => !onStack.has(s.rom_id));
   const pickingShifting = isShifting(pickShift);
+  /** What each ticked parcel would carry if the stack were created now. */
+  const preview = apportion(num(stackQty), chosenSamples);
 
   return (
     <FormShell inline={inline} maxW="max-w-7xl"
@@ -756,6 +862,35 @@ export default function MinesRomStackEntryModal({
           <span className="text-[11px] text-txt-muted pb-1.5">
             {dayLabel(createdOn)}
           </span>
+
+          {/* ── the stack's own tonnage, and the fetch it unlocks ────────
+              It comes BEFORE the parcels are chosen because it is what
+              divides among them. Choosing first and weighing afterwards
+              leaves a table of blank quantities and no way to fill them. */}
+          {!isCob && (
+            <div className="pb-0.5">
+              <label htmlFor="stack-qty" className={`${TH} block px-0 pb-1`}>
+                Stack Quantity (MT)
+              </label>
+              <input id="stack-qty" inputMode="decimal" value={stackQty}
+                     disabled={!mayEdit}
+                     onChange={(e) => setStackQty(e.target.value)}
+                     placeholder="total MT"
+                     className={`${BOX} w-[130px]`} />
+            </div>
+          )}
+          {!isCob && (
+            <button type="button" disabled={!mayEdit || !qtyReady}
+              onClick={() => { setRomOpen(true); setPicked(new Set()); }}
+              title={qtyReady ? "List every ROM sample not yet stacked"
+                              : "Type the stack's tonnage first"}
+              className="mb-0.5 px-3 py-1.5 rounded bg-accent text-white text-[11px]
+                         font-semibold inline-flex items-center gap-1.5
+                         hover:bg-accent/90 disabled:opacity-40
+                         disabled:cursor-not-allowed">
+              <Download size={13} /> Fetch from ROM
+            </button>
+          )}
 
           {tailReady && stackQ.data && (
             <span className={`ml-auto text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 rounded border ${
@@ -887,20 +1022,170 @@ export default function MinesRomStackEntryModal({
           </>
           ) : (
           <>
-          {/* ── the picker ────────────────────────────────────────────────
-              A production date and a shift, and back come that shift's
-              samples. This is the only way a ROM line gets onto a stack:
-              re-typing an assay that is already filed would be the same
-              figure keyed twice. */}
+          {/* ── the backlog ───────────────────────────────────────────────
+              Every ROM sample not yet on a stack, oldest first, fetched on
+              request rather than a day at a time. A stack is built out of
+              several days at once, and asking day by day meant the person
+              had to already know which days they wanted -- the thing this
+              list exists to tell them.
+
+              A parcel LEAVES this list the moment it goes onto a stack, so
+              the same ore cannot be built into two of them. That is the
+              mine's rule of 12 Dec 2026, and it is enforced by the query,
+              not by the person remembering. */}
           <div className="rounded border border-border-light bg-bg-soft">
-            <div className="px-3 py-2 flex items-end gap-3 flex-wrap border-b border-border-light">
+            <div className="px-3 py-2 flex items-center gap-3 flex-wrap border-b border-border-light">
+              <span className={`${TH} px-0`}>Unstacked ROM</span>
+              {romOpen && unstackedQ.isFetching && (
+                <Loader2 size={12} className="animate-spin text-txt-light" />
+              )}
+              {romOpen && unstackedQ.data && !unstackedQ.isFetching && (
+                <span className="text-[11px] text-txt-secondary">
+                  {offered.length} waiting ·{" "}
+                  {formatIndian(unstackedQ.data.total_mt ?? 0, 3)} MT
+                  {unstackedQ.data.from_date && (
+                    <> · {dayLabel(unstackedQ.data.from_date)} to{" "}
+                       {dayLabel(unstackedQ.data.to_date ?? "")}</>
+                  )}
+                </span>
+              )}
+              <button type="button" onClick={createStack}
+                disabled={!mayEdit || chosenSamples.length === 0}
+                className="ml-auto px-3 py-1.5 rounded bg-navy text-white text-[11px]
+                           font-semibold inline-flex items-center gap-1.5
+                           hover:bg-navy/90 disabled:opacity-40
+                           disabled:cursor-not-allowed">
+                <Plus size={13} />
+                Create stack{chosenSamples.length ? ` (${chosenSamples.length})` : ""}
+              </button>
+            </div>
+
+            <div className="px-3 py-2">
+              {!romOpen ? (
+                <p className="text-[11px] text-txt-muted">
+                  Type the stack&apos;s total tonnage above, then{" "}
+                  <span className="font-semibold text-navy">Fetch from ROM</span>{" "}
+                  to list every parcel that has been produced and not yet stacked.
+                </p>
+              ) : unstackedQ.isLoading ? (
+                <p className="text-[11px] text-txt-muted">Reading the ROM backlog…</p>
+              ) : unstackedQ.isError ? (
+                <p className="text-[11px] text-danger font-semibold">
+                  The ROM backlog could not be read. Try the fetch again.
+                </p>
+              ) : offered.length === 0 ? (
+                <p className="text-[11px] text-txt-muted">
+                  Every ROM sample filed so far is already on a stack — there is
+                  nothing waiting to be built.
+                </p>
+              ) : (
+                <>
+                <p className="text-[10.5px] text-txt-muted mb-1.5 leading-snug">
+                  Tick what went onto this stack. The{" "}
+                  <span className="font-semibold">Stack Quantity</span> you typed is
+                  divided across them in proportion to their ROM tonnages, and every
+                  share stays editable in the table below — you state the total, the
+                  split is only worked out from it.
+                </p>
+                <div className="max-h-[260px] overflow-y-auto">
+                <table className="w-full border-collapse">
+                  <thead className="sticky top-0 bg-bg-soft">
+                    <tr>
+                      <th className={`${TH} w-[1%]`} />
+                      <th className={`${TH} text-left`}>Date</th>
+                      <th className={`${TH} text-left`}>Shift</th>
+                      <th className={`${TH} text-left`}>Location</th>
+                      {/* THE ROM TONNAGE IS SHOWN HERE AND NOT IN THE BOX.
+                          It has to be visible -- it is what the parcels are
+                          chosen by, and what the split is proportioned on.
+                          What it never does now is land in the quantity box
+                          on its own: that figure is a share of the total the
+                          person typed. 29 of November 2026's 71 ROM rows were
+                          a nominal trips x 10 that nobody measured, which is
+                          why it may be read but not copied. */}
+                      <th className={`${TH} text-right`}>ROM Qty</th>
+                      <th className={`${TH} text-right`}>Cr<sub>2</sub>O<sub>3</sub>%</th>
+                      <th className={`${TH} text-right`}>FeO%</th>
+                      <th className={`${TH} text-right`}>mRL</th>
+                      <th className={`${TH} text-right`}>This stack</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {offered.map((sm) => {
+                      const at = chosenSamples.findIndex((c) => c.rom_id === sm.rom_id);
+                      return (
+                        <tr key={sm.rom_id}
+                            className={`border-t border-border-light/70 ${
+                              at >= 0 ? "bg-accent/5" : ""}`}>
+                          <td className="py-1 pr-1">
+                            <input type="checkbox" disabled={!mayEdit}
+                              aria-label={`Select ${sm.location} ${sm.on_date} ${sm.shift}`}
+                              checked={picked.has(sm.rom_id)}
+                              onChange={(e) => setPicked((pr) => {
+                                const n = new Set(pr);
+                                if (e.target.checked) n.add(sm.rom_id);
+                                else n.delete(sm.rom_id);
+                                return n;
+                              })} />
+                          </td>
+                          <td className="py-1 text-[12px] text-txt-primary whitespace-nowrap">
+                            {dayLabel(sm.on_date)}
+                          </td>
+                          <td className="py-1 text-[12px] text-txt-secondary">{sm.shift}</td>
+                          <td className="py-1 text-[12px] text-txt-primary">
+                            {sm.location}
+                            {/* Said BEFORE it is picked. The line takes the
+                                sample's destination, so a COB parcel about to
+                                go onto an ore stack is the one thing worth
+                                seeing here -- the mine's rule is that it
+                                never should. */}
+                            {sm.destination === "COB" && (
+                              <span className="ml-1.5 px-1 rounded text-[10px] font-bold
+                                               bg-amber-100 text-amber-800">
+                                COB
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1 text-right"><Fig v={sm.qty_mt} dp={3} /></td>
+                          <td className="py-1 text-right"><Fig v={sm.cr2o3_pct} /></td>
+                          <td className="py-1 text-right"><Fig v={sm.feo_pct} /></td>
+                          <td className="py-1 text-right text-[12px] text-txt-secondary">
+                            {sm.block_mrl || "—"}
+                          </td>
+                          {/* The share this parcel would carry, shown before
+                              the stack is created rather than discovered in
+                              the table afterwards. */}
+                          <td className="py-1 text-right">
+                            {at >= 0 ? (
+                              <span className="font-mono tabular-nums text-[12px]
+                                               font-bold text-navy">
+                                {preview[at] || "—"}
+                              </span>
+                            ) : (
+                              <span className="text-txt-light">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                </div>
+                </>
+              )}
+            </div>
+
+            {/* ── shifting material ─────────────────────────────────────
+                It was never filed as a ROM sample, so it can never appear
+                in the list above. It still goes onto stacks, so it keeps a
+                way in: a line typed in full. */}
+            <div className="px-3 py-2 border-t border-border-light flex items-end gap-3 flex-wrap">
               <div>
                 <label htmlFor="pick-date" className={`${TH} block px-0 pb-1`}>
-                  Production Date
+                  Shifting material — date
                 </label>
                 <DateField id="pick-date" value={pickDate} max={maxDay}
-                           onChange={(v) => { setPickDate(v); setPicked(new Set()); }}
-                           className="w-[140px]" />
+                           onChange={setPickDate} className="w-[140px]" />
               </div>
               <div>
                 <label htmlFor="pick-shift" className={`${TH} block px-0 pb-1`}>
@@ -908,134 +1193,22 @@ export default function MinesRomStackEntryModal({
                 </label>
                 <select id="pick-shift" className={`${SEL} w-[190px]`}
                         value={pickShift}
-                        onChange={(e) => { setPickShift(e.target.value); setPicked(new Set()); }}>
-                  {SHIFTS.map((s) => <option key={s} value={s}>{s}</option>)}
+                        onChange={(e) => setPickShift(e.target.value)}>
+                  {SHIFTS.filter(isShifting).map((sh) =>
+                    <option key={sh} value={sh}>{sh}</option>)}
                 </select>
               </div>
-
-              {pickingShifting ? (
-                <button type="button" onClick={addShifting} disabled={!mayEdit}
-                  className="px-3 py-1.5 rounded bg-navy text-white text-[11px] font-semibold
-                             inline-flex items-center gap-1.5 hover:bg-navy/90
-                             disabled:opacity-40 disabled:cursor-not-allowed">
-                  <Plus size={13} /> Add a line to type
-                </button>
-              ) : (
-                <button type="button" onClick={addPicked}
-                  disabled={!mayEdit || picked.size === 0}
-                  className="px-3 py-1.5 rounded bg-accent text-white text-[11px] font-semibold
-                             inline-flex items-center gap-1.5 hover:bg-accent/90
-                             disabled:opacity-40 disabled:cursor-not-allowed">
-                  <Download size={13} />
-                  Add {picked.size || ""} selected
-                </button>
-              )}
-              {samplesQ.isFetching && (
-                <Loader2 size={12} className="animate-spin text-txt-light mb-2" />
-              )}
-            </div>
-
-            <div className="px-3 py-2">
-              {pickingShifting ? (
-                <p className="text-[11px] text-txt-secondary">
-                  <span className="font-semibold text-navy">Shifting material is not
-                  a ROM sample.</span>{" "}
-                  It was never filed on the day-wise analysis, so there is nothing to
-                  fetch — add a line and type it in full.
-                </p>
-              ) : samples.length === 0 ? (
-                <p className="text-[11px] text-txt-muted">
-                  No ROM samples were filed for {dayLabel(pickDate)} shift {pickShift}.
-                </p>
-              ) : (
-                <>
-                <p className="text-[10.5px] text-txt-muted mb-1.5 leading-snug">
-                  The day&apos;s own tonnage is not shown here. Type what actually
-                  went onto the stack — the weighbridge figure, not a trip count
-                  multiplied out.
-                </p>
-                <table className="w-full border-collapse">
-                  <thead>
-                    <tr>
-                      <th className={`${TH} w-[1%]`} />
-                      <th className={`${TH} text-left`}>Location</th>
-                      {/* NO ROM TONNAGE HERE, AND THAT IS THE POINT.
-                          This used to show the sample's ROM Qty and what was
-                          left of it. Both come from the Daywise ROM row's own
-                          qty_mt -- and 29 of November 2026's 71 ROM rows were
-                          typed as exactly trips x 10, a nominal ten tonnes a
-                          trip that is nobody's measurement. SAP's despatch
-                          runs at 11.75-11.85 MT a truck. A figure like that
-                          sitting in a column beside an empty quantity box is
-                          a figure somebody copies, and the error then travels
-                          into the stack, into AMIRA and into the money.
-                          `Already Stacked` stays because it is the sum of
-                          real stack lines, not a trips multiple, and it is
-                          what stops a parcel being counted onto two stacks. */}
-                      <th className={`${TH} text-right`}>Already Stacked</th>
-                      <th className={`${TH} text-right`}>Cr<sub>2</sub>O<sub>3</sub>%</th>
-                      <th className={`${TH} text-right`}>FeO%</th>
-                      <th className={`${TH} text-right`}>%Moist</th>
-                      <th className={`${TH} text-right`}>Block Cr<sub>2</sub>O<sub>3</sub></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {samples.map((s) => {
-                      const already = onStack.has(s.rom_id);
-                      return (
-                        <tr key={s.rom_id}
-                            className={`border-t border-border-light/70 ${
-                              already ? "opacity-50" : ""}`}>
-                          <td className="py-1 pr-1">
-                            <input type="checkbox" disabled={already || !mayEdit}
-                              aria-label={`Select ${s.location}`}
-                              checked={picked.has(s.rom_id)}
-                              onChange={(e) => setPicked((p) => {
-                                const n = new Set(p);
-                                if (e.target.checked) n.add(s.rom_id); else n.delete(s.rom_id);
-                                return n;
-                              })} />
-                          </td>
-                          <td className="py-1 text-[12px] text-txt-primary">
-                            {s.location}
-                            {/* SAID BEFORE IT IS PICKED, not after. The line
-                                takes the sample's destination, so a COB parcel
-                                about to go onto an ore stack is the one thing
-                                worth seeing in this list -- the mine's rule is
-                                that it never should. */}
-                            {s.destination === "COB" && (
-                              <span className="ml-1.5 px-1 rounded text-[10px] font-bold
-                                               bg-amber-100 text-amber-800">
-                                COB
-                              </span>
-                            )}
-                            {already && (
-                              <span className="ml-1.5 text-[10px] text-txt-muted">
-                                already on this stack
-                              </span>
-                            )}
-                          </td>
-                          {/* How much of this parcel is already on stacks --
-                              all of them, not just this one. A sample is
-                              apportioned across stacks, so offering it again
-                              is right; offering it without saying how much
-                              has already gone is how it gets counted twice. */}
-                          <td className="py-1 text-right">
-                            <span className={(s.stacked_mt ?? 0) > 0 ? "text-amber-700" : ""}>
-                              <Fig v={s.stacked_mt} dp={3} strong />
-                            </span>
-                          </td>
-                          <td className="py-1 text-right"><Fig v={s.cr2o3_pct} /></td>
-                          <td className="py-1 text-right"><Fig v={s.feo_pct} /></td>
-                          <td className="py-1 text-right"><Fig v={s.moisture_pct} /></td>
-                          <td className="py-1 text-right"><Fig v={s.block_cr2o3_pct} /></td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-                </>
-              )}
+              <button type="button" onClick={addShifting}
+                disabled={!mayEdit || !pickingShifting}
+                className="px-3 py-1.5 rounded border border-border text-[11px]
+                           font-semibold inline-flex items-center gap-1.5
+                           hover:bg-bg-section disabled:opacity-40
+                           disabled:cursor-not-allowed">
+                <Plus size={13} /> Add a line to type
+              </button>
+              <span className="text-[10.5px] text-txt-muted pb-1.5">
+                Shifting material is not a ROM sample — it is typed in full.
+              </span>
             </div>
           </div>
 
@@ -1113,10 +1286,22 @@ export default function MinesRomStackEntryModal({
                 {rows.map((r) => {
                   const live = ratioOf(num(r.cr2o3_pct), num(r.feo_pct));
                   const shifting = isShifting(r.shift);
+                  // Marked where it is. A complaint in the footer that says
+                  // "Line 3" makes the reader count rows to find it.
+                  const wrong = rowProblem.get(r.key);
                   return (
-                    <tr key={r.key} className="border-t border-border-light/70">
+                    <tr key={r.key}
+                        className={`border-t border-border-light/70 ${
+                          wrong ? "bg-red-50/70" : ""}`}>
                       <td className="py-1.5 pr-1 text-[12px] font-mono tabular-nums text-txt-primary">
                         {dayLabel(r.on_date)}
+                        {wrong && (
+                          <span className="block font-sans text-[10.5px] font-semibold
+                                           text-danger normal-case whitespace-normal
+                                           max-w-[22ch] leading-snug mt-0.5">
+                            {wrong.map((w) => w.replace(/^Line \d+: /, "")).join(" ")}
+                          </span>
+                        )}
                       </td>
                       <td className="py-1.5 pr-1">
                         <select className={SEL} disabled={!mayEdit} value={r.shift}
@@ -1318,15 +1503,17 @@ export default function MinesRomStackEntryModal({
             batch is ten</span> — the four digits in between vary per stack and cannot
             be derived, so despatch is matched on the month letter, the year and the
             last four digits, which is unique across every batch ever despatched.
-            Location, Block Model, Cr<sub>2</sub>O<sub>3</sub>, FeO and moisture are
-            fetched from the day-wise ROM entry and stay editable; a figure changed here
-            is marked <span className="font-semibold">amended</span> so the two screens
-            differing is explained rather than discovered.{" "}
-            <span className="font-semibold">Quantity is never fetched</span> — how much
-            of a parcel went into this stack was decided at the stockpile and is
-            measured nowhere else, so it is typed. The Remaining column beside each
-            sample is there to check it against, not to fill it in. Ratio and the
-            Wet &amp; Avg. line are computed from the lines and are never stored.
+            <span className="font-semibold">What the parcel is, is fetched; what it
+            measured, is typed.</span> The production date, Location, Material Type and
+            Block Model (mRL, block number and its Cr<sub>2</sub>O<sub>3</sub>) come
+            across from the day-wise ROM entry. The shift,{" "}
+            Cr<sub>2</sub>O<sub>3</sub>%, FeO%, moisture and quantity are filled in
+            here — the day-wise figure is the day&apos;s analysis, this one is the
+            stack&apos;s own, and a fetched assay would make a reading nobody took look
+            taken. A fetched figure changed here is marked{" "}
+            <span className="font-semibold">amended</span> so the two screens differing
+            is explained rather than discovered. Ratio and the Wet &amp; Avg. line are
+            computed from the lines and are never stored.
           </p>
           </>
           )}
@@ -1339,8 +1526,27 @@ export default function MinesRomStackEntryModal({
               <AlertTriangle size={13} /> {error}
             </span>
           )}
-          {!error && problem && mayEdit && (
-            <span className="text-[11px] text-amber-700 font-semibold">{problem}</span>
+          {/* A div, not a span: the list below is block content, and a <ul>
+              inside a <span> is invalid nesting that React warns on. */}
+          {!error && problems.length > 0 && mayEdit && (
+            <div className="text-[11px] text-amber-700 font-semibold">
+              {problems.length === 1 ? problems[0].text : (
+                <>
+                  {/* Say which kind they are. "6 things to fix" on a stack
+                      whose lines are merely waiting to be typed reads as six
+                      mistakes; most of the time nothing is wrong yet. */}
+                  {problems.every((pb) => pb.kind === "blank")
+                    ? `${problems.length} things still to fill in:`
+                    : problems.every((pb) => pb.kind === "wrong")
+                      ? `${problems.length} things to fix before this can be saved:`
+                      : `${problems.filter((pb) => pb.kind === "wrong").length} to fix and `
+                        + `${problems.filter((pb) => pb.kind === "blank").length} still to fill in:`}
+                  <ul className="list-disc ml-4 mt-0.5 font-normal">
+                    {problems.map((pb, n) => <li key={n}>{pb.text}</li>)}
+                  </ul>
+                </>
+              )}
+            </div>
           )}
           {!error && !problem && done && (
             <span className="text-[11px] text-green-700 font-semibold inline-flex items-center gap-1.5">
