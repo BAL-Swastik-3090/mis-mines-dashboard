@@ -603,12 +603,38 @@ def save_month(kind: str, request: Request,
     # ── ONE TRANSACTION ─────────────────────────────────────────────────────
     key = p.key_columns
     saved = changed_fields = 0
+
+    # WHAT IS ALREADY FILED, READ ONCE. This was a SELECT per row, and the
+    # excavation plan runs to 681 rows in a month. On the screen that is
+    # harmless -- the grid sends only the rows somebody edited -- but FILING
+    # AN UPLOADED WORKBOOK SENDS THE WHOLE MONTH, and at the ~59ms it costs to
+    # reach the database that was well over a minute of waiting for a request
+    # the browser's proxy abandons at thirty seconds.
+    #
+    # Every prepared row is inside the month already: a row dated outside it
+    # is refused further up, with "A sheet for the wrong month". So the
+    # month's rows are exactly the rows this loop can ask about.
+    existing = {
+        tuple(r[k] for k in key): r
+        for r in db.execute(text(
+            f"SELECT {', '.join(key + sorted(editable))}, revision "
+            f"  FROM minehub.{p.table} "
+            f" WHERE {p.date_col} BETWEEN :first AND :last"),
+            {"first": first, "last": last}).mappings()
+    }
+
+    # The face names a new excavation row needs, also read once rather than
+    # one lookup per new row.
+    face_names: dict = {}
+    if p.table == "excavation_plan":
+        face_names = {r[0]: r[1] for r in db.execute(text(
+            "SELECT face_no, name FROM minehub.mine_face")).all()}
+
+    upserts: dict[tuple, list[dict]] = {}
+    hist: list[dict] = []
+
     for rec in prepared:
-        where = " AND ".join(f"{k} = :{k}" for k in key)
-        was = db.execute(text(
-            f"SELECT {', '.join(sorted(editable))}, revision "
-            f"FROM minehub.{p.table} WHERE {where}"),
-            {k: rec[k] for k in key}).mappings().first()
+        was = existing.get(tuple(rec[k] for k in key))
 
         # Only the columns this row carries. Anything absent keeps whatever
         # is stored, on insert as well as on update.
@@ -620,9 +646,7 @@ def save_month(kind: str, request: Request,
         # would read as a gap rather than as a row whose name lives in
         # mine_face. Written once, at insert, from the face the row is for.
         if p.table == "excavation_plan" and was is None:
-            nm = db.execute(text(
-                "SELECT name FROM minehub.mine_face WHERE face_no = :f"),
-                {"f": rec["loc_id"]}).scalar()
+            nm = face_names.get(rec["loc_id"])
             if nm is None:
                 raise HTTPException(
                     400, f"Row {rec[p.date_col]}: face {rec['loc_id']} is not "
@@ -632,19 +656,15 @@ def save_month(kind: str, request: Request,
             rec["face_desc"] = nm
             sent = sent + ["face_desc"]
 
+        # Rows carrying the same columns go out together. A sheet is almost
+        # always uniform, so this is one or two statements for the month --
+        # but grouping rather than assuming keeps a mixed payload correct,
+        # and the parameters are built from `cols` alone so every row in a
+        # batch has exactly the same keys.
         cols = key + sent
-        db.execute(text(f"""
-            INSERT INTO minehub.{p.table}
-                   ({', '.join(cols)}, entry_id, entry_date,
-                    updated_by, updated_at, revision)
-            VALUES ({', '.join(':' + c for c in cols)}, :who, now(),
-                    :who, now(), 1)
-            ON CONFLICT ({', '.join(key)}) DO UPDATE SET
-                   {', '.join(f'{c} = EXCLUDED.{c}' for c in sent) or 'updated_by = EXCLUDED.updated_by'},
-                   updated_by = EXCLUDED.updated_by,
-                   updated_at = now(),
-                   revision   = minehub.{p.table}.revision + 1
-        """), {**rec, "who": who})
+        batch = {c: rec[c] for c in cols}
+        batch["who"] = who
+        upserts.setdefault(tuple(cols), []).append(batch)
 
         # One history row per field that actually moved. A re-paste that
         # changes nothing records nothing; updated_at already carries the fact
@@ -664,17 +684,38 @@ def save_month(kind: str, request: Request,
                 str(after) if as_text else f"{float(after):g}")
             if b == a:
                 continue
-            db.execute(text("""
-                INSERT INTO minehub.plan_entry_hist
-                       (plan_kind, plan_date, action, field,
-                        old_value, new_value, revision, entry_id)
-                VALUES (:kind, :d, :act, :f, :old, :new, :rev, :who)
-            """), {"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
-                   "d": rec[p.date_col],
-                   "act": "ADDED" if was is None else "CHANGED",
-                   "f": col, "old": b, "new": a, "rev": rev, "who": who})
+            hist.append({
+                "kind": p.kind.upper() if p.kind != "cobp" else "COBP",
+                "d": rec[p.date_col],
+                "act": "ADDED" if was is None else "CHANGED",
+                "f": col, "old": b, "new": a, "rev": rev, "who": who})
             changed_fields += 1
         saved += 1
+
+    # The month, written. Order matters: the plan rows first, so a history
+    # row never refers to a revision that is not there yet.
+    for cols, batch in upserts.items():
+        sent_cols = [c for c in cols if c not in key]
+        db.execute(text(f"""
+            INSERT INTO minehub.{p.table}
+                   ({', '.join(cols)}, entry_id, entry_date,
+                    updated_by, updated_at, revision)
+            VALUES ({', '.join(':' + c for c in cols)}, :who, now(),
+                    :who, now(), 1)
+            ON CONFLICT ({', '.join(key)}) DO UPDATE SET
+                   {', '.join(f'{c} = EXCLUDED.{c}' for c in sent_cols) or 'updated_by = EXCLUDED.updated_by'},
+                   updated_by = EXCLUDED.updated_by,
+                   updated_at = now(),
+                   revision   = minehub.{p.table}.revision + 1
+        """), batch)
+
+    if hist:
+        db.execute(text("""
+            INSERT INTO minehub.plan_entry_hist
+                   (plan_kind, plan_date, action, field,
+                    old_value, new_value, revision, entry_id)
+            VALUES (:kind, :d, :act, :f, :old, :new, :rev, :who)
+        """), hist)
 
     # ── WHAT THE SHEET NO LONGER CONTAINS ───────────────────────────────────
     # Only on `replace`, which only an upload sets. The screen's own Save
@@ -689,20 +730,24 @@ def save_month(kind: str, request: Request,
     removed = 0
     if clearing:
         key = p.key_columns
-        for g in _filed_but_absent(p, db, first, last, prepared):
+        gone = list(_filed_but_absent(p, db, first, last, prepared))
+        if gone:
+            # Two statements for the whole clear-out, not two per row. This
+            # runs only on an upload, which is the same payload that brings
+            # the whole month with it.
             db.execute(text(
                 f"DELETE FROM minehub.{p.table} "
                 f"WHERE {' AND '.join(f'{k} = :{k}' for k in key)}"),
-                {k: g[k] for k in key})
+                [{k: g[k] for k in key} for g in gone])
             db.execute(text("""
                 INSERT INTO minehub.plan_entry_hist
                        (plan_kind, plan_date, action, field,
                         old_value, new_value, revision, entry_id)
                 VALUES (:kind, :d, 'REMOVED', 'row', 'filed', NULL, :rev, :who)
-            """), {"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
-                   "d": g[p.date_col], "rev": int(g["revision"]) + 1,
-                   "who": who})
-            removed += 1
+            """), [{"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
+                    "d": g[p.date_col], "rev": int(g["revision"]) + 1,
+                    "who": who} for g in gone])
+            removed = len(gone)
 
     db.commit()
     return {"kind": p.kind, "month": month, "saved": saved,
