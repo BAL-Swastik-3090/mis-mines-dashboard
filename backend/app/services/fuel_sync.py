@@ -92,6 +92,14 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
     # char(1) in Postgres -- it returns '1' for plant 1100, silently -- and
     # TRIM(LEADING '0' FROM material) raises there outright (ltrim(bigint)).
     # concat(x, '') is the one spelling both read as "this number as text".
+    #
+    # AND THE GROUP BY COUNTS. The SELECT list was corrected here on its own
+    # and the GROUP BY left in the MySQL spelling, so the whole read went on
+    # raising and fuel stock quietly stopped updating -- a fix that looked
+    # complete because the part everybody reads was right. Grouping by the
+    # same expression that is selected is also the only way the grouping is
+    # the one intended: CAST(plant AS CHAR) is char(1) on Postgres, so it
+    # would have folded every 1xxx plant together under '1' had it run.
     rows = sap_rows_mapped(db, text("""
         SELECT report_date,
                concat(plant, '') AS plant,
@@ -108,12 +116,26 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
          WHERE matgroup = :grp
            AND plant IN :plants
            AND report_date >= :since
-         GROUP BY report_date, CAST(plant AS CHAR), TRIM(LEADING '0' FROM material)
+         GROUP BY report_date, concat(plant, ''),
+                  TRIM(LEADING '0' FROM concat(material, ''))
     """).bindparams(bindparam("plants", expanding=True)),
         {"grp": FUEL_GROUP, "plants": [int(p) for p in PLANTS],
          "since": since})
 
-    for r in rows:
+    # One statement, not one per row. A full pass is ~2,400 rows and the
+    # mirror runs every fifteen minutes; sent one at a time that was four
+    # minutes of round trips to Postgres per pass, for a job whose whole
+    # purpose is to be cheap enough to repeat.
+    payload = [
+        {"d": r["report_date"], "p": r["plant"], "m": r["material"],
+         "desc": (r["description"] or "").strip() or None,
+         "open": _f(r["opening"]), "recv": _f(r["received"]),
+         "iss": _f(r["issued"]), "close": _f(r["closing"]),
+         "cval": _f(r["closing_value"]), "rval": _f(r["received_value"]),
+         "unit": r["unit"]}
+        for r in rows
+    ]
+    if payload:
         pg.execute(text("""
             INSERT INTO fuel_stock_snapshot (
                 report_date, plant, material, description, opening_l,
@@ -128,12 +150,7 @@ def _sync_stock(db: Session, pg: Session, full: bool) -> int:
                 closing_value = EXCLUDED.closing_value,
                 received_value = EXCLUDED.received_value,
                 unit = EXCLUDED.unit, synced_at = now()
-        """), {"d": r["report_date"], "p": r["plant"], "m": r["material"],
-               "desc": (r["description"] or "").strip() or None,
-               "open": _f(r["opening"]), "recv": _f(r["received"]),
-               "iss": _f(r["issued"]), "close": _f(r["closing"]),
-               "cval": _f(r["closing_value"]), "rval": _f(r["received_value"]),
-               "unit": r["unit"]})
+        """), payload)
 
     high = max((r["report_date"] for r in rows), default=None)
     _mark(pg, "mb5b", high, len(rows), None)
@@ -182,7 +199,16 @@ def _sync_orders(db: Session, pg: Session) -> int:
             return None
 
     pg.execute(text("DELETE FROM fuel_purchase_line"))
-    for r in rows:
+    lines = [
+        {"po": str(r["po"]).strip(), "item": str(r["item"]).strip(),
+         "p": r["plant"], "m": r["material"],
+         "v": (r["vendor"] or "").strip() or None,
+         "ord": _f(r["ordered"]), "pend": _f(r["pending"]),
+         "recv": _f(r["received"]), "unit": r["unit"],
+         "due": _d(r["due"]), "gr": _d(r["gr"])}
+        for r in rows
+    ]
+    if lines:
         pg.execute(text("""
             INSERT INTO fuel_purchase_line (
                 po, item_no, plant, material, vendor, ordered_l, pending_l,
@@ -190,12 +216,7 @@ def _sync_orders(db: Session, pg: Session) -> int:
             VALUES (:po, :item, :p, :m, :v, :ord, :pend, :recv, :unit,
                     :due, :gr, now())
             ON CONFLICT (po, item_no) DO NOTHING
-        """), {"po": str(r["po"]).strip(), "item": str(r["item"]).strip(),
-               "p": r["plant"], "m": r["material"],
-               "v": (r["vendor"] or "").strip() or None,
-               "ord": _f(r["ordered"]), "pend": _f(r["pending"]),
-               "recv": _f(r["received"]), "unit": r["unit"],
-               "due": _d(r["due"]), "gr": _d(r["gr"])})
+        """), lines)
 
     _mark(pg, "purchase_order", None, len(rows), None)
     return len(rows)
