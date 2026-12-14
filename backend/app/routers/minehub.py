@@ -1708,14 +1708,15 @@ def _remove_documents(db, request: Request, asset_id: int, ids) -> list:
         RETURNING asset_compliance_id, document_type
     """).bindparams(bindparam("ids", expanding=True)),
         {"a": asset_id, "ids": sorted(wanted)}).mappings().all()
-    for r in rows:
+    if rows:
         db.execute(text("""
             INSERT INTO asset_compliance_revision
                 (asset_compliance_id, asset_id, changes, reason, changed_by)
             VALUES (:c, :a, CAST(:ch AS jsonb), :why, :by)
-        """), {"c": r["asset_compliance_id"], "a": asset_id,
-               "ch": json.dumps({"removed": {"from": False, "to": True}}),
-               "why": "Removed from the machine sheet", "by": _actor(request)})
+        """), [{"c": r["asset_compliance_id"], "a": asset_id,
+                "ch": json.dumps({"removed": {"from": False, "to": True}}),
+                "why": "Removed from the machine sheet", "by": _actor(request)}
+               for r in rows])
     if rows:
         _activity(db, request, "ASSET_DOCUMENTS_SAVED", asset_id=asset_id,
                   payload={"removed": [r["document_type"] for r in rows]})
@@ -2977,6 +2978,7 @@ def set_department_for_many(request: Request, body: dict = Body(...),
     ).bindparams(bindparam("ids", expanding=True)), {"ids": ids}).mappings().all()
 
     changed, skipped_same, skipped_set, reset = [], 0, 0, 0
+    moves: dict[bool, list[dict]] = {True: [], False: []}
     for row in rows:
         if row["org_unit_id"] == org_unit_id:
             skipped_same += 1
@@ -2991,12 +2993,13 @@ def set_department_for_many(request: Request, body: dict = Body(...),
         back_to_draft = row["approval_status"] == "APPROVED"
         if back_to_draft:
             reset += 1
-        db.execute(text(
-            "UPDATE asset SET org_unit_id = :u, version = :v"
-            + (", approval_status = 'DRAFT', approved_by = NULL, approved_at = NULL"
-               if back_to_draft else "")
-            + " WHERE asset_id = :a"
-        ), {"u": org_unit_id, "v": version, "a": row["asset_id"]})
+        # Collected rather than sent: the two spellings of this UPDATE --
+        # with and without the reset to draft -- become two statements for
+        # the whole selection instead of one per machine. The revision and
+        # activity rows below stay per machine because that is what they
+        # are, one record of one change to one asset.
+        moves[back_to_draft].append(
+            {"u": org_unit_id, "v": version, "a": row["asset_id"]})
 
         _revise(db, request, row["asset_id"], version, "UPDATED",
                 {"org_unit_id": {"from": row["org_unit_id"], "to": org_unit_id}},
@@ -3004,6 +3007,16 @@ def set_department_for_many(request: Request, body: dict = Body(...),
         _activity(db, request, "ASSET_UPDATED", asset_id=row["asset_id"],
                   payload={"version": version, "fields": ["org_unit_id"], "bulk": True})
         changed.append(row["fleet_code"] or row["asset_ref"])
+
+    for to_draft, batch in moves.items():
+        if not batch:
+            continue
+        db.execute(text(
+            "UPDATE asset SET org_unit_id = :u, version = :v"
+            + (", approval_status = 'DRAFT', approved_by = NULL, approved_at = NULL"
+               if to_draft else "")
+            + " WHERE asset_id = :a"
+        ), batch)
 
     db.commit()
 

@@ -17,7 +17,7 @@ import json
 from datetime import date, datetime
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -320,24 +320,43 @@ def shift_board(shift_instance_id: int, db: Session = Depends(get_minehub_db)) -
         GROUP BY 1, 2
     """), {"i": shift_instance_id}).mappings().all()
 
-    for w in wanted:
-        machines = db.execute(text("""
-            SELECT count(*) FROM asset a
-            WHERE a.asset_type_id = :t AND COALESCE(a.status, 'ACTIVE') = 'ACTIVE'
+    # Counted for every type at once rather than two queries per type. The
+    # board is a screen somebody opens all shift; it should not cost a round
+    # trip per kind of machine on the plan.
+    types = [w["asset_type_id"] for w in wanted]
+    have_machines: dict = {}
+    have_crew: dict = {}
+    if types:
+        have_machines = {r[0]: r[1] for r in db.execute(text("""
+            SELECT a.asset_type_id, count(*) FROM asset a
+            WHERE a.asset_type_id IN :types
+              AND COALESCE(a.status, 'ACTIVE') = 'ACTIVE'
               AND NOT EXISTS (SELECT 1 FROM availability_event ae
                                WHERE ae.asset_id = a.asset_id AND ae.ended_at IS NULL
                                  AND ae.state IN ('BREAKDOWN','MAINTENANCE','INSPECTION_HOLD',
                                                   'COMPLIANCE_HOLD','PLANNED_DOWN'))
-        """), {"t": w["asset_type_id"]}).scalar()
-        crew = db.execute(text("""
-            SELECT count(*) FROM operator o
+            GROUP BY 1
+        """).bindparams(bindparam("types", expanding=True)),
+            {"types": types}).all()}
+        have_crew = {r[0]: r[1] for r in db.execute(text("""
+            SELECT c.asset_type_id, count(*) FROM operator o
             JOIN operator_competency c ON c.operator_id = o.operator_id
-             AND c.asset_type_id = :t AND c.dimension = 'OVERALL' AND c.asset_id IS NULL
+             AND c.asset_type_id IN :types
+             AND c.dimension = 'OVERALL' AND c.asset_id IS NULL
             WHERE o.profile_status = 'ACTIVE' AND COALESCE(c.level, 0) >= 2
               AND NOT EXISTS (SELECT 1 FROM availability_event ae
                                WHERE ae.operator_id = o.operator_id AND ae.ended_at IS NULL
                                  AND ae.state IN ('ABSENT','LEAVE','MEDICAL_HOLD','SUSPENDED'))
-        """), {"t": w["asset_type_id"]}).scalar()
+            GROUP BY 1
+        """).bindparams(bindparam("types", expanding=True)),
+            {"types": types}).all()}
+
+    for w in wanted:
+        # A type with nobody and nothing has no row in either count, and a
+        # missing row means zero -- which is exactly the shortage the board
+        # exists to show, so it must not be skipped.
+        machines = have_machines.get(w["asset_type_id"], 0)
+        crew = have_crew.get(w["asset_type_id"], 0)
         if machines < w["wanted"] or crew < w["wanted"]:
             shortages.append({
                 "asset_type": w["asset_type"], "wanted": int(w["wanted"]),

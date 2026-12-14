@@ -944,14 +944,15 @@ def delete_day(kind: str, request: Request,
         f"DELETE FROM minehub.{p.table} WHERE {p.date_col} = :d "
         f"RETURNING {', '.join(p.key_columns)}, revision"),
         {"d": on_date}).mappings().all()
-    for g in gone:
+    if gone:
         db.execute(text("""
             INSERT INTO minehub.plan_entry_hist
                    (plan_kind, plan_date, action, field,
                     old_value, new_value, revision, entry_id)
             VALUES (:kind, :d, 'REMOVED', 'row', 'filed', NULL, :rev, :who)
-        """), {"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
-               "d": on_date, "rev": int(g["revision"]) + 1, "who": who})
+        """), [{"kind": p.kind.upper() if p.kind != "cobp" else "COBP",
+                "d": on_date, "rev": int(g["revision"]) + 1, "who": who}
+               for g in gone])
     db.commit()
     return {"kind": p.kind, "date": on_date.isoformat(),
             "removed": len(gone), "removed_by": who}
