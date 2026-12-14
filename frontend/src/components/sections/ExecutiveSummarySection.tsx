@@ -862,6 +862,10 @@ function KamLossBlock({ from, to, mtdLabel }: {
     total: mines.total + (cob ?? 0),
   };
 
+  // Whichever node the mine rolls the AMIRA head up to — read, not assumed,
+  // because "Rolls up to" is editable and has already moved once.
+  const amiraNode = nodes.find((n) => n.shows_amira) ?? null;
+
   const ordered = [...nodes].sort((a, b) =>
     (b.total.value_lacs ?? 0) - (a.total.value_lacs ?? 0));
   const vacant = ordered.filter((n) => !n.owner).length;
@@ -960,6 +964,22 @@ function KamLossBlock({ from, to, mtdLabel }: {
           so the whole of it is counted as controllable, as the mine&rsquo;s own review
           does.
         </p>
+        {/* NAMED WHERE IT IS READ. This money comes from AMIRA, not from the
+            downtime matrix, so without a line here the only visible evidence
+            is one KAM's Ctrl figure being larger than the matrix can explain
+            — and the first instinct would be to call the table wrong. */}
+        {amiraNode && (
+          <p>
+            <span className="font-bold">Chromium Loss (AMIRA)</span>{" "}
+            &#8377;{formatIndian(amiraNode.amira.value_lacs ?? 0, 2)} L is
+            included in {amiraNode.owner ?? amiraNode.title}&rsquo;s{" "}
+            {(amiraNode.amira_type ?? "Controllable").toLowerCase()} figure.
+            It is the contained chromium the block model carried and the
+            weighed, assayed ROM did not, valued as Cr&#8322;O&#8323; &mdash; a
+            loss the downtime matrix cannot see. Its loss type and owner are
+            set on the LCM KAM Selector.
+          </p>
+        )}
         {d?.costing?.weighted_rate != null && (
           <p>
             Valuation: lost ore &times; IBM weighted rate{" "}
