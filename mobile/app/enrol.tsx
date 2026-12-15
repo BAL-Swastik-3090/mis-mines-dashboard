@@ -157,6 +157,13 @@ export default function Join({ onJoined }: { onJoined?: () => void } = {}) {
           {' '}<Text style={styles.strong}>Allow all the time</Text> so it keeps
           working while the app is closed.
         </Text>
+        <Text style={styles.note}>
+          On Xiaomi, Redmi, realme or Oppo phones, also open Settings → Apps →
+          Kaliapani HOTO → Battery and choose
+          {' '}<Text style={styles.strong}>Unrestricted</Text> (and turn on
+          Autostart if it is offered). Otherwise the phone stops the app and
+          the office stops seeing it.
+        </Text>
 
         {permProblem && (
           <View style={styles.warn}><Text style={styles.warnText}>{permProblem}</Text></View>

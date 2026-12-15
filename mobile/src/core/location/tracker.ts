@@ -26,6 +26,8 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import * as Battery from 'expo-battery';
 import * as Crypto from 'expo-crypto';
+import { AppState } from 'react-native';
+import { settle, type SettleDeps } from './settle';
 import { adapt, openDb } from '../db/open';
 import type { Store } from '../capture/store';
 import { trackingSettings } from '../sync/enrolment';
@@ -34,7 +36,19 @@ import { sendFromBackground } from '../sync/background';
 export const LOCATION_TASK = 'hoto-location';
 
 /** Fixes closer together than this are not worth a row. */
-const MIN_DISTANCE_M = 25;
+// 0, not 25 (changed 15 Dec 2026). Android delivers a fix only when BOTH the
+// time AND the distance have passed, so with 25 m a tablet parked in a cab or
+// left on a desk reported nothing at all -- one ping in five days from the
+// Lenovo, none ever from a Xiaomi. Every timeInterval, moved or not.
+const MIN_DISTANCE_M = 0;
+
+const SETTLE: SettleDeps = {
+  onAppState: (listener) => {
+    const sub = AppState.addEventListener('change', listener);
+    return () => sub.remove();
+  },
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+};
 
 export interface Fix {
   client_uuid: string;
@@ -138,12 +152,16 @@ export async function requestPermissions(): Promise<PermissionOutcome> {
       return { ok: false, reason: 'services',
                message: 'Location is switched off on this device. Turn it on in Settings.' };
     }
-    const fg = await Location.requestForegroundPermissionsAsync();
+    const fg = await settle(Location.requestForegroundPermissionsAsync,
+                             Location.getForegroundPermissionsAsync, SETTLE);
     if (fg.status !== 'granted') {
       return { ok: false, reason: 'foreground',
                message: 'This device was not allowed to read its position.' };
     }
-    const bg = await Location.requestBackgroundPermissionsAsync();
+    // Android 11+ opens Settings for this one; see settle.ts for why it
+    // must not be awaited on its own.
+    const bg = await settle(Location.requestBackgroundPermissionsAsync,
+                             Location.getBackgroundPermissionsAsync, SETTLE);
     if (bg.status !== 'granted') {
       // Said precisely, because the wording in Android's own dialog is the
       // thing somebody has to find: "Allow all the time", which is not on the
@@ -187,10 +205,32 @@ export async function startTracking(intervalS: number): Promise<PermissionOutcom
         notificationColor: '#1e5f8a',
       },
     });
+    // The tracker's first delivery comes a whole interval later. Not awaited:
+    // Finish must not wait on GPS.
+    void sendFirstFix();
     return { ok: true };
   } catch (e) {
     return { ok: false, reason: 'unavailable',
              message: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+const FIRST_FIX_WAIT_MS = 20_000;
+
+/** One position now, sent now -- so the office sees a device the moment it is
+ *  set up or opened, not five minutes later (15 Dec 2026). */
+async function sendFirstFix(): Promise<void> {
+  try {
+    const l = await Promise.race([
+      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+      new Promise<null>((r) => setTimeout(() => r(null), FIRST_FIX_WAIT_MS)),
+    ]).catch(() => null);
+    const fix = l ?? await Location.getLastKnownPositionAsync().catch(() => null);
+    if (!fix) return;
+    await queueFix(adapt(await openDb()), fix, 'FOREGROUND');
+    await sendFromBackground({ force: true });
+  } catch {
+    // The tracker will deliver one within its interval anyway.
   }
 }
 
