@@ -41,6 +41,7 @@ from datetime import date, timedelta
 from sqlalchemy.orm import Session
 
 from app.services import breakdown as bd
+from app.services import shift_log
 from sqlalchemy import text
 
 
@@ -656,19 +657,18 @@ def _dumper_name_filter(alias: str = "") -> str:
     return f"({like}) AND {alias}equipment_name NOT LIKE '%,%'"
 
 
-def get_dumper_trips(db: Session, from_date: date, to_date: date) -> dict:
-    """Trip count per dumper, broken down by material.
+def _is_dumper(name: str) -> bool:
+    """_dumper_name_filter's rule, for a name already trimmed and upper-cased."""
+    return "," not in name and name.startswith(DUMPER_PREFIXES)
 
-    Every dumper ever seen in the table is listed, so one that did no work in
-    the period reads 0 rather than disappearing — the mine asked for the full
-    roster, and a vanished row is easy to miss.
-    """
+
+def _dumper_period_old(db: Session, fd: date, td: date) -> dict[str, dict]:
+    """Period trips per dumper from the OLD table, keyed on the normalised name."""
     sums = ", ".join(
         f"COALESCE(SUM(CAST(NULLIF(TRIM(`{col}`),'') AS DECIMAL(14,2))), 0) AS c_{col}"
         for col, _ in TRIP_COLUMNS
     )
-    # Period trips, keyed on the normalised name.
-    period = {
+    return {
         r.name: dict(r._mapping) for r in db.execute(text(f"""
             SELECT UPPER(TRIM(equipment_name)) AS name, {sums},
                    COUNT(*) AS shift_rows,
@@ -677,15 +677,75 @@ def get_dumper_trips(db: Session, from_date: date, to_date: date) -> dict:
             WHERE  ({_dumper_name_filter()})
               AND  Prod_date BETWEEN :fd AND :td
             GROUP BY UPPER(TRIM(equipment_name))
-        """), {"fd": from_date, "td": to_date}).fetchall()
+        """), {"fd": fd, "td": td}).fetchall()
     }
 
-    # Full roster, independent of the period.
-    roster = [r.name for r in db.execute(text(f"""
-        SELECT DISTINCT UPPER(TRIM(equipment_name)) AS name
-        FROM   mines_tipper_details
-        WHERE  ({_dumper_name_filter()})
-    """)).fetchall()]
+
+def _dumper_period_new(pg: Session, fd: date, td: date) -> dict[str, dict]:
+    """The same, from the Daily Shift Report, in the same shape."""
+    return {name: {"name": name,
+                   **{f"c_{col}": v["cols"][col] for col, _ in TRIP_COLUMNS},
+                   "shift_rows": v["shift_rows"], "active_days": len(v["days"])}
+            for name, v in shift_log.unit_trip_sums(pg, fd, td).items()
+            if _is_dumper(name)}
+
+
+def _dumper_period_merge(a: dict, b: dict) -> dict:
+    """The two parts never share a day, so every figure, days included, adds."""
+    out = {k: dict(v) for k, v in a.items()}
+    for k, v in b.items():
+        o = out.get(k)
+        if o is None:
+            out[k] = dict(v)
+            continue
+        for f in v:
+            if f != "name":
+                o[f] = (o[f] or 0) + (v[f] or 0)
+    return out
+
+
+def _dumper_roster(db: Session) -> list[str]:
+    """Every dumper ever logged: the old table before the Daily Shift
+    Report's first day, the Daily Shift Report from it on."""
+    def old(before: date | None) -> list[str]:
+        cond = "AND Prod_date < :cut" if before else ""
+        return [r.name for r in db.execute(text(f"""
+            SELECT DISTINCT UPPER(TRIM(equipment_name)) AS name
+            FROM   mines_tipper_details
+            WHERE  ({_dumper_name_filter()}) {cond}
+        """), {"cut": before} if before else {}).fetchall()]
+    try:
+        with shift_log.session() as pg:
+            if pg is None:
+                raise RuntimeError("minehub is not configured")
+            cut = shift_log.cutover(pg)
+            new = [n for n in shift_log.logged_keys(pg) if _is_dumper(n)] if cut else []
+    except Exception:                                    # noqa: BLE001
+        shift_log.logger.warning("shift log: dumper roster from mines_tipper_details only",
+                                 exc_info=True)
+        return old(None)
+    return sorted(set(old(cut)) | set(new))
+
+
+def get_dumper_trips(db: Session, from_date: date, to_date: date) -> dict:
+    """Trip count per dumper, broken down by material.
+
+    Every dumper ever seen in the table is listed, so one that did no work in
+    the period reads 0 rather than disappearing — the mine asked for the full
+    roster, and a vanished row is easy to miss.
+    """
+    # THE SHIFT LOG IS THE DAILY SHIFT REPORT, and the old table only for the
+    # days before it (services/shift_log.py) -- period, roster and the CSV
+    # shortfall all follow that one rule.
+    period = shift_log.answer(
+        from_date, to_date,
+        old=lambda a, b: _dumper_period_old(db, a, b),
+        new=_dumper_period_new,
+        merge=_dumper_period_merge)
+
+    # Full roster, independent of the period: every dumper either source ever
+    # logged, the old table up to the Daily Shift Report's first day.
+    roster = _dumper_roster(db)
 
     rows = []
     for name in roster:
@@ -714,14 +774,21 @@ def get_dumper_trips(db: Session, from_date: date, to_date: date) -> dict:
     total_expr_csv = " + ".join(
         f"COALESCE(CAST(NULLIF(TRIM(`{col}`),'') AS DECIMAL(14,2)), 0)" for col, _ in TRIP_COLUMNS
     )
-    un = db.execute(text(f"""
+    # The Daily Shift Report has one unit per row and so no CSV rows at all:
+    # only the old table's part of the window can hold any.
+    csv_sql = text(f"""
         SELECT COUNT(*) AS n, COALESCE(SUM({total_expr_csv}), 0) AS trips
         FROM   mines_tipper_details
         WHERE  equipment_name LIKE '%,%'
           AND  (UPPER(TRIM(equipment_name)) LIKE 'MAN-%'
                 OR UPPER(TRIM(equipment_name)) LIKE 'PRIMA-%')
           AND  Prod_date BETWEEN :fd AND :td
-    """), {"fd": from_date, "td": to_date}).fetchone()
+    """)
+    un = shift_log.answer(
+        from_date, to_date,
+        old=lambda a, b: db.execute(csv_sql, {"fd": a, "td": b}).fetchone(),
+        new=lambda pg, a, b: None,
+        merge=lambda x, y: x)
 
     totals = {col: round(sum(r["materials"][col] for r in rows), 2) for col, _ in TRIP_COLUMNS}
     return {

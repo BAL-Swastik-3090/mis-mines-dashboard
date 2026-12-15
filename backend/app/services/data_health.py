@@ -185,11 +185,15 @@ FEEDS: tuple[Feed, ...] = (
          "that day, so today's entry is what yesterday's work left behind -- "
          "which is why this one is expected to hold TODAY, not yesterday.",
          expects=TODAY),
-    Feed("tipper_details", "Tipper and shift log",
+    # The id stays "tipper_details" so anything keyed on it keeps working; the
+    # table is the Daily Shift Report's since the shift log moved there
+    # (services/shift_log.py). The old MySQL table is no longer written.
+    Feed("tipper_details", "Daily Shift Report (shift log)",
          ("oee", "lcm", "mis"),
-         MYSQL, "mines_tipper_details", "Prod_date", ENTRY,
-         "Running hours, idle reasons and breakdown per shift and location. "
-         "Carries the downtime for the hired excavators."),
+         MINEHUB, "dsr_unit_shift", "report_date", ENTRY,
+         "Running hours, trips, idle reasons and breakdown per machine per "
+         "shift, entered in the Daily Shift Report. Carries the downtime for "
+         "the hired excavators."),
     Feed("excavation_actual", "Day-wise excavation - contractors",
          ("mis",),
          MINEHUB, "day_wise_excavation", "prod_date", ENTRY,

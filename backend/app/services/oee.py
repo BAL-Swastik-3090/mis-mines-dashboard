@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.services import breakdown as bd
 from app.services import equipment_plan as eqp
 from app.services import equipment_settings as eqs
+from app.services import shift_log
 from app.services.sap_source import sap_session
 
 PLANT           = "1200"
@@ -297,12 +298,42 @@ def _seen_days_sql(n: int):
 """)
 
 
-def _shift_by_machine(db: Session, fd: date, td: date,
-                      roster: list[dict]) -> dict:
-    """One row per machine that has any shift row in the window."""
+def _shift_by_machine_old(db: Session, fd: date, td: date,
+                          roster: list[dict]) -> dict:
+    """One row per machine that has any row in the OLD table in the window."""
     return {r["machine"]: r for r in db.execute(
         _shift_all_sql(len(roster)),
         {"fd": fd, "td": td, **_machine_params(roster)}).mappings()}
+
+
+_SHIFT_KEYS = ("holiday_hrs", "no_plan_hrs", "planned_sd_hrs", "deviation_hrs",
+               "running_hrs", "log_bd_hrs", "log_pm_hrs", "shift_rows",
+               "actual_cum", "ore_cum", "ob_cum", "other_cum")
+
+
+def _add_shift(a: dict, b: dict) -> dict:
+    """Two parts of one window, machine by machine. The parts never share a
+    day (shift_log.split), so adding is the whole of the rule."""
+    out: dict = {}
+    for part in (a, b):
+        for m, v in part.items():
+            o = out.setdefault(m, {"machine": m, **{k: 0 for k in _SHIFT_KEYS}})
+            for k in _SHIFT_KEYS:
+                o[k] += v[k] or 0
+    return out
+
+
+def _shift_by_machine(db: Session, fd: date, td: date,
+                      roster: list[dict]) -> dict:
+    """One row per machine that has any shift row in the window -- from the
+    Daily Shift Report, and from the old table only for days before it
+    (services/shift_log.py)."""
+    names = [r["name"] for r in roster]
+    return shift_log.answer(
+        fd, td,
+        old=lambda a, b: _shift_by_machine_old(db, a, b, roster),
+        new=lambda pg, a, b: shift_log.machine_sums(pg, a, b, names),
+        merge=_add_shift)
 
 
 def _sap_hours(db: Session, fd: date, td: date,
@@ -335,12 +366,39 @@ def _sap_hours(db: Session, fd: date, td: date,
     return bd_by, pm_by
 
 
-def _first_seen_by_machine(db: Session, roster: list[dict]) -> dict:
-    """First logged date that was followed by another within the week."""
+def _seen_days_old(db: Session, roster: list[dict],
+                   before: date | None) -> dict[str, list[date]]:
+    """Days each machine was logged in the OLD table, before `before` if given."""
     days: dict = {}
     for r in db.execute(_seen_days_sql(len(roster)),
                         _machine_params(roster)).mappings():
-        days.setdefault(r["machine"], []).append(r["d"])
+        if before is None or r["d"] < before:
+            days.setdefault(r["machine"], []).append(r["d"])
+    return days
+
+
+def _seen_days(db: Session, roster: list[dict]) -> dict[str, list[date]]:
+    """Every day each machine was logged, ever: the old table up to the
+    Daily Shift Report's first day, the Daily Shift Report from it on."""
+    try:
+        with shift_log.session() as pg:
+            if pg is None:
+                raise RuntimeError("minehub is not configured")
+            cut = shift_log.cutover(pg)
+            new = shift_log.seen_days(pg, [r["name"] for r in roster]) if cut else []
+    except Exception:                                    # noqa: BLE001
+        shift_log.logger.warning("shift log: first-seen days from mines_tipper_details only",
+                                 exc_info=True)
+        return _seen_days_old(db, roster, None)
+    days = _seen_days_old(db, roster, cut)
+    for machine, d in new:
+        days.setdefault(machine, []).append(d)
+    return days
+
+
+def _first_seen_by_machine(db: Session, roster: list[dict]) -> dict:
+    """First logged date that was followed by another within the week."""
+    days = _seen_days(db, roster)
 
     out: dict = {}
     for machine, ds in days.items():
