@@ -130,7 +130,14 @@ def _stage_move(db: Session, request: Request, asset_id: int,
     reason = (body.get("stage_reason") or "").strip() or None
     code = (body.get("stage_reason_code") or "").strip() or None
 
-    if stage in TERMINAL_STAGES:
+    # Read from the stage list, not from a tuple in this file. TERMINAL_STAGES
+    # named SCRAPPED and DISPOSED, so the "Needs the write-off right" switch
+    # was decorative on every stage the mine adds itself: De-hired carries it
+    # and would have let anybody write a hired machine off the books.
+    here = db.execute(text(
+        "SELECT label, needs_dispose_right, expects_return FROM asset_stage "
+        "WHERE code = :c"), {"c": stage}).mappings().first()
+    if here["needs_dispose_right"] if here else (stage in TERMINAL_STAGES):
         _require_dispose(request, stage)
 
     # The date it actually happened, which is usually not today. Left out, it
@@ -162,10 +169,14 @@ def _stage_move(db: Session, request: Request, asset_id: int,
         if expected < started:
             raise HTTPException(400, "A machine cannot be expected back before "
                                      "it left.")
-        if stage in TERMINAL_STAGES or stage == "CANNIBALISED":
-            raise HTTPException(400, "A machine that has been "
-                                     f"{stage.lower()} is not coming back, so "
-                                     "it cannot carry a return date.")
+        # Likewise: whether a stage expects the machine back is a switch on
+        # the stage, not a list of three codes written here.
+        comes_back = (here["expects_return"] if here
+                      else stage not in TERMINAL_STAGES and stage != "CANNIBALISED")
+        if not comes_back:
+            raise HTTPException(400, (
+                f"{here['label'] if here else stage.title()} means the machine "
+                "is not coming back, so it cannot carry a return date."))
 
     if code:
         ok = db.execute(text(
