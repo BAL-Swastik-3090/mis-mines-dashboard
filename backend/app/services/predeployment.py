@@ -50,6 +50,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from . import stages
+
 # ── the words the sheet uses, and what they are in the register ─────────────
 #
 # The left column is what a supervisor writes. The right is what goes in
@@ -127,18 +129,14 @@ IN_SERVICE_SETTING = "predeployment.in_service_stages"
 
 
 def in_service(db: Session) -> tuple[str, ...]:
-    """Which stages the sheet carries, as the mine has set it.
+    """Which register stages the sheet asks about each morning.
 
-    Read per request rather than held in a module variable, because the point
-    of moving it out of the source was that somebody can change it without a
-    deploy -- and a cached copy would mean the change took effect on whichever
-    worker happened to restart.
+    Migration 205 put this in platform_setting; 206 moved it onto the stage
+    itself, so the mine maps one list instead of a list and a setting that
+    could disagree. The name stays in_service because every caller here says
+    it -- what it returns is asset_stage.on_sheet.
     """
-    raw = db.execute(text("SELECT value FROM platform_setting WHERE key = :k"),
-                     {"k": IN_SERVICE_SETTING}).scalar()
-    picked = tuple(x for x in (p.strip().upper() for p in (raw or "").split(","))
-                   if x in ALL_STAGES)
-    return picked or IN_SERVICE
+    return stages.on_sheet(db)
 
 
 # The day-staff shift. It overlaps the operating shifts rather than tiling the
@@ -377,6 +375,7 @@ def _excluded(db: Session) -> dict:
     dropped, so it stays right if the setting changes under it.
     """
     live = in_service(db)
+    words = stages.labels(db)
     rows = db.execute(text("""
         SELECT a.status, a.fleet_code, a.nickname, t.name AS type_name
           FROM asset a
@@ -392,7 +391,8 @@ def _excluded(db: Session) -> dict:
             "type_name": r["type_name"]})
     return {
         "total": len(rows),
-        "stages": [{"code": code, "label": STAGE_WORDS.get(code, code.title()),
+        "stages": [{"code": code,
+                    "label": words.get(code) or STAGE_WORDS.get(code, code.title()),
                     "machines": len(items), "items": items}
                    for code, items in sorted(
                        groups.items(), key=lambda kv: -len(kv[1]))],

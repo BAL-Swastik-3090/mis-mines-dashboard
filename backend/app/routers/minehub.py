@@ -29,7 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db, test_connection
-from app.services import people, predeployment
+from app.services import people, predeployment, stages
 from app.services import equipment_availability as equipment_availability_svc
 from app.services import compliance_digest as compliance_digest_svc
 from app.services.telematics_match import Candidate, suggest
@@ -3158,24 +3158,20 @@ def predeployment_stages(db: Session = Depends(get_minehub_db)) -> dict:
     when changing this is "how many machines does that add", and nobody should
     have to save it to find out.
     """
-    chosen = list(predeployment.in_service(db))
     counts = dict(db.execute(text(
         "SELECT status, count(*) FROM asset GROUP BY status")).all())
-    labels = {"ACTIVE": "Working", "MAINTENANCE": "In workshop",
-              "STANDBY": "Standby", "IDLE": "Idle", "OFF_ROAD": "Off road",
-              "CANNIBALISED": "Cannibalised", "SCRAPPED": "Scrapped",
-              "DISPOSED": "Disposed"}
-    # Written down rather than inferred: a stage that ends the machine's life
-    # has no business on a sheet asking what it did today, and the screen says
-    # so rather than letting somebody find out by trying it.
-    retired = {"CANNIBALISED", "SCRAPPED", "DISPOSED"}
+    rows = stages.all_stages(db)
     return {
-        "stages": [{"code": c, "label": labels[c],
-                    "machines": int(counts.get(c, 0) or 0),
-                    "on_sheet": c in chosen,
-                    "retired": c in retired}
-                   for c in predeployment.ALL_STAGES],
-        "on_sheet_now": sum(int(counts.get(c, 0) or 0) for c in chosen),
+        # Read from the master rather than a written-down list: a stage the
+        # mine adds tomorrow appears here without anybody editing this file,
+        # which is the entire point of migration 206.
+        "stages": [{"code": r["code"], "label": r["label"],
+                    "machines": int(counts.get(r["code"], 0) or 0),
+                    "on_sheet": r["on_sheet"],
+                    "retired": not r["can_deploy"]}
+                   for r in rows if r["is_active"]],
+        "on_sheet_now": sum(int(counts.get(r["code"], 0) or 0)
+                            for r in rows if r["on_sheet"]),
         "in_register": sum(int(v or 0) for v in counts.values()),
     }
 
@@ -3186,8 +3182,9 @@ def set_predeployment_stages(request: Request, body: dict = Body(...),
     """Change which stages the sheet carries."""
     _require_manage(request, "change which stages the pre-deployment sheet carries")
 
+    known = {r["code"]: r for r in stages.all_stages(db)}
     picked = [str(x).strip().upper() for x in (body.get("stages") or [])]
-    unknown = [x for x in picked if x not in predeployment.ALL_STAGES]
+    unknown = [x for x in picked if x not in known]
     if unknown:
         raise HTTPException(400, f"Not a stage a machine can be in: "
                                  f"{', '.join(unknown)}.")
@@ -3195,22 +3192,19 @@ def set_predeployment_stages(request: Request, body: dict = Body(...),
         raise HTTPException(400, "The sheet has to carry at least one stage. "
                                  "With none it would show nothing, which reads "
                                  "as a quiet day rather than a broken setting.")
-    gone = [x for x in picked if x in ("CANNIBALISED", "SCRAPPED", "DISPOSED")]
+    gone = [x for x in picked if not known[x]["can_deploy"]]
     if gone:
         raise HTTPException(400, (
-            f"A machine that has been {gone[0].lower()} is not coming to work, "
-            "so the sheet would be asking the mine to declare a status for it. "
-            "Off road is the furthest this sensibly goes."))
+            f"{known[gone[0]]['label']} means the machine is not coming to "
+            "work, so the sheet would be asking the mine to declare a status "
+            "for it. Change that on the stage itself if the mine disagrees."))
 
-    was = db.execute(text("SELECT value FROM platform_setting WHERE key = :k"),
-                     {"k": predeployment.IN_SERVICE_SETTING}).scalar()
-    now = ",".join(sorted(set(picked), key=predeployment.ALL_STAGES.index))
-    db.execute(text(
-        "INSERT INTO platform_setting (key, value, updated_by, updated_at) "
-        "VALUES (:k, :v, :by, now()) ON CONFLICT (key) DO UPDATE SET "
-        "value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, "
-        "updated_at = now()"
-    ), {"k": predeployment.IN_SERVICE_SETTING, "v": now, "by": _actor(request)})
+    was = ",".join(c for c, r in known.items() if r["on_sheet"])
+    db.execute(text("UPDATE asset_stage SET on_sheet = (code = ANY(:picked)), "
+                    "updated_by = :by, updated_at = now() "
+                    "WHERE on_sheet IS DISTINCT FROM (code = ANY(:picked))"),
+               {"picked": picked, "by": _actor(request)})
+    now = ",".join(sorted(set(picked), key=lambda c: known[c]["sort_order"]))
     _activity(db, request, "PREDEPLOYMENT_STAGES_CHANGED",
               payload={"from": was, "to": now})
     db.commit()
@@ -3220,6 +3214,211 @@ def set_predeployment_stages(request: Request, body: dict = Body(...),
     total = sum(int(counts.get(c, 0) or 0) for c in picked)
     return {"ok": True, "stages": now, "machines": total,
             "message": f"The sheet now carries {total} machines."}
+
+
+# ── the stage list itself ──────────────────────────────────────────────────
+STAGE_PERMISSION = "platform.asset.stage"
+
+
+def _require_stage_admin(request: Request, what: str) -> None:
+    """Editing the list of stages is a heavier right than moving a machine
+    between them: a switch set wrong here quietly changes what every
+    production figure on the dashboard counts."""
+    if STAGE_PERMISSION not in (getattr(request.state, "permissions", None) or set()):
+        raise HTTPException(403, (
+            f"You do not have the right to {what}. Changing what a stage means "
+            "affects every screen that counts machines, so it sits with the "
+            "Equipment Approver role. An Access Manager can add it."))
+
+
+# The switches a stage carries, and the question each one answers. Named here
+# so the screen can label them without the words being written twice.
+STAGE_FLAGS = {
+    "in_fleet": "Counts in the fleet",
+    "in_service": "Counts as in service",
+    "on_sheet": "On the pre-deployment sheet",
+    "can_deploy": "Can be sent to work",
+    "expects_return": "Expects to come back",
+    "needs_dispose_right": "Needs the write-off right",
+}
+
+
+@router.get("/stages")
+def list_stages(db: Session = Depends(get_minehub_db)) -> dict:
+    """The stage list with its switches, and how many machines are in each."""
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    rows = stages.all_stages(db)
+    for r in rows:
+        r["machines"] = int(counts.get(r["code"], 0) or 0)
+    return {"stages": rows, "flags": STAGE_FLAGS,
+            "in_register": sum(int(v or 0) for v in counts.values())}
+
+
+@router.post("/stages")
+def add_stage(request: Request, body: dict = Body(...),
+              db: Session = Depends(get_minehub_db)) -> dict:
+    """Add a stage the mine needs and the eight seeded ones do not cover."""
+    _require_stage_admin(request, "add a stage")
+
+    code = str(body.get("code") or "").strip().upper().replace(" ", "_")
+    label = str(body.get("label") or "").strip()
+    if not code or not label:
+        raise HTTPException(400, "A stage needs a code and a name.")
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,29}", code):
+        raise HTTPException(400, (
+            "The code is what every machine and every history row will store, "
+            "so it has to be letters, digits and underscores — like DE_HIRED."))
+
+    flags = {k: bool(body.get(k, False)) for k in STAGE_FLAGS}
+    # The same two rules the table enforces, said in words here so the screen
+    # gets a sentence rather than a constraint name.
+    if flags["on_sheet"] and not flags["can_deploy"]:
+        raise HTTPException(400, (
+            "A stage cannot be on the sheet unless a machine in it can be sent "
+            "to work — the sheet would be asking about a machine that is not "
+            "coming in."))
+    if flags["in_service"] and not flags["in_fleet"]:
+        raise HTTPException(400, (
+            "A stage cannot count as in service unless it counts in the fleet."))
+
+    try:
+        row = db.execute(text("""
+            INSERT INTO asset_stage (code, label, sort_order, in_fleet,
+                                     in_service, on_sheet, can_deploy,
+                                     expects_return, needs_dispose_right,
+                                     is_system, created_by, updated_by)
+            VALUES (:code, :label, :sort, :in_fleet, :in_service, :on_sheet,
+                    :can_deploy, :expects_return, :needs_dispose_right,
+                    FALSE, :by, :by)
+            RETURNING stage_id
+        """), {"code": code, "label": label,
+               "sort": int(body.get("sort_order") or 100),
+               "by": _actor(request), **flags}).scalar()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, f"There is already a stage with the code {code}.")
+
+    _activity(db, request, "ASSET_STAGE_ADDED",
+              payload={"code": code, "label": label, **flags})
+    db.commit()
+    return {"ok": True, "stage_id": row, "code": code,
+            "message": f"{label} is now a stage a machine can be in."}
+
+
+@router.put("/stages/{stage_id}")
+def update_stage(stage_id: int, request: Request, body: dict = Body(...),
+                 db: Session = Depends(get_minehub_db)) -> dict:
+    """Rename a stage, reorder it, or change what it means."""
+    _require_stage_admin(request, "change a stage")
+
+    was = db.execute(text("SELECT * FROM asset_stage WHERE stage_id = :id"),
+                     {"id": stage_id}).mappings().first()
+    if not was:
+        raise HTTPException(404, "No such stage.")
+
+    fields, params = [], {"id": stage_id, "by": _actor(request)}
+    if "label" in body:
+        label = str(body["label"] or "").strip()
+        if not label:
+            raise HTTPException(400, "A stage needs a name.")
+        fields.append("label = :label"); params["label"] = label
+    if "sort_order" in body:
+        fields.append("sort_order = :sort")
+        params["sort"] = int(body.get("sort_order") or 100)
+    for k in STAGE_FLAGS:
+        if k in body:
+            fields.append(f"{k} = :{k}"); params[k] = bool(body[k])
+    if "is_active" in body:
+        active = bool(body["is_active"])
+        if not active:
+            # A seeded stage is never deleted and should not be switchable off
+            # while machines are standing in it: the register would be holding
+            # a stage its own list says is not a stage.
+            held = db.execute(text("SELECT count(*) FROM asset WHERE status = :c"),
+                              {"c": was["code"]}).scalar()
+            if held:
+                raise HTTPException(400, (
+                    f"{held} machine(s) are in {was['label']} right now. Move "
+                    "them to another stage first, then retire this one."))
+        fields.append("is_active = :is_active"); params["is_active"] = active
+
+    if not fields:
+        return {"ok": True, "message": "Nothing to change."}
+
+    after = {**{k: params.get(k, was[k]) for k in STAGE_FLAGS}}
+    if after["on_sheet"] and not after["can_deploy"]:
+        raise HTTPException(400, (
+            "A stage cannot be on the sheet unless a machine in it can be sent "
+            "to work."))
+    if after["in_service"] and not after["in_fleet"]:
+        raise HTTPException(400, (
+            "A stage cannot count as in service unless it counts in the fleet."))
+
+    db.execute(text(f"UPDATE asset_stage SET {', '.join(fields)}, "
+                    "updated_by = :by, updated_at = now() WHERE stage_id = :id"),
+               params)
+    _activity(db, request, "ASSET_STAGE_CHANGED",
+              payload={"code": was["code"],
+                       "changed": {k: v for k, v in params.items()
+                                   if k not in ("id", "by")}})
+    db.commit()
+    return {"ok": True, "message": f"{params.get('label', was['label'])} saved."}
+
+
+@router.get("/stages/summary")
+def stage_summary(db: Session = Depends(get_minehub_db)) -> dict:
+    """Every machine counted by the stage it is in, and by class within it.
+
+    One compact answer to "what has the mine got, and what is it doing" —
+    which until now took the Equipment register, the pre-deployment sheet and
+    a filter to work out.
+    """
+    rows = db.execute(text("""
+        SELECT s.code, s.label, s.sort_order, s.in_fleet, s.in_service,
+               s.on_sheet, s.can_deploy,
+               count(a.asset_id)                              AS machines,
+               -- The register says OWN, not OWNED. Hired is counted by name
+               -- and owned is everything else, so a machine with no ownership
+               -- recorded is counted as the mine's rather than vanishing from
+               -- both columns and making the row not add up.
+               count(a.asset_id) FILTER (WHERE a.ownership IS DISTINCT FROM 'HIRED')
+                                                              AS owned,
+               count(a.asset_id) FILTER (WHERE a.ownership = 'HIRED')  AS hired
+          FROM asset_stage s
+          LEFT JOIN asset a ON a.status = s.code
+         WHERE s.is_active
+         GROUP BY s.code, s.label, s.sort_order, s.in_fleet, s.in_service,
+                  s.on_sheet, s.can_deploy
+         ORDER BY s.sort_order
+    """)).mappings().all()
+
+    by_class = db.execute(text("""
+        SELECT COALESCE(t.name, 'Unclassified') AS type_name, a.status,
+               count(*) AS machines
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+         GROUP BY 1, 2
+         ORDER BY 1
+    """)).mappings().all()
+
+    classes: dict[str, dict] = {}
+    for r in by_class:
+        c = classes.setdefault(r["type_name"], {"type_name": r["type_name"],
+                                                "total": 0, "by_stage": {}})
+        c["total"] += int(r["machines"])
+        c["by_stage"][r["status"]] = int(r["machines"])
+
+    out = [dict(r) for r in rows]
+    return {
+        "stages": out,
+        "classes": sorted(classes.values(), key=lambda c: -c["total"]),
+        "total": sum(r["machines"] for r in out),
+        # The three numbers worth reading first.
+        "in_fleet": sum(r["machines"] for r in out if r["in_fleet"]),
+        "in_service": sum(r["machines"] for r in out if r["in_service"]),
+        "on_sheet": sum(r["machines"] for r in out if r["on_sheet"]),
+    }
 
 
 # see app/services/predeployment.py for why it does not get a table of its own.
