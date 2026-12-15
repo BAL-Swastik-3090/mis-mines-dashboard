@@ -88,7 +88,13 @@ const docCode = (label: string): string =>
   DOC_TYPES.find(([, l]) => l.toLowerCase() === label.trim().toLowerCase())?.[0]
   ?? label.trim().toUpperCase().replace(/\s+/g, "_");
 /** Where a machine is in its life, in the mine's own words. Changing this is
- *  a decision, not an edit — see migration 036. */
+ *  a decision, not an edit — see migration 036.
+ *
+ *  Since migration 206 the real list lives in asset_stage and the mine adds to
+ *  it. This stays as the fallback for the moment before the fetch lands, and
+ *  for a database that has not taken 206 — an empty stage list would make the
+ *  one required field on this form unfillable. It is why De-hired was missing
+ *  from this dropdown after the mine had already added it. */
 const STAGES: [string, string][] = [
   ["ACTIVE", "Working"],
   ["MAINTENANCE", "In workshop"],
@@ -237,6 +243,12 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   const [orgUnits, setOrgUnits] = useState<OrgUnit[]>([]);
   const [stageReasons, setStageReasons] =
     useState<Record<string, StageReason[]>>({});
+  // The stage list as the mine maintains it (migration 206). Empty until the
+  // fetch lands, so the field falls back to STAGES rather than showing nothing
+  // in the one required dropdown on the form.
+  const [stageOptions, setStageOptions] = useState<[string, string][]>([]);
+  const stageList = stageOptions.length ? stageOptions : STAGES;
+  const mayAddStage = useAuth((state) => state.can)("platform.asset.stage");
 
   const [f, setF] = useState<Record<string, string>>({
     fleet_code: prefill?.fleet_code ?? "",
@@ -306,17 +318,26 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   useEffect(() => {
     void (async () => {
       try {
-        const [t, p, l, pl, ou, sr] = await Promise.all([
+        const [t, p, l, pl, ou, sr, st] = await Promise.all([
           api.get("/minehub/asset-types"),
           api.get("/minehub/parties", { params: { party_type: "ORGANISATION" } }),
           api.get("/minehub/locations"),
           api.get("/minehub/plants"),
           api.get("/minehub/org-units"),
           api.get("/minehub/stage-reasons"),
+          api.get("/minehub/stages"),
         ]);
         setTypes(t.data ?? []); setParties(p.data ?? []); setLocations(l.data ?? []);
         setPlants(pl.data ?? []); setOrgUnits(ou.data ?? []);
         setStageReasons(sr.data?.by_stage ?? {});
+        // Only the stages a machine can currently be put into. A retired one
+        // still has machines standing in it and history pointing at it, but
+        // offering it here would be inviting somebody to move a machine into
+        // a stage the mine has withdrawn.
+        setStageOptions((st.data?.stages ?? [])
+          .filter((r: { is_active: boolean }) => r.is_active)
+          .map((r: { code: string; label: string }) =>
+            [r.code, r.label] as [string, string]));
 
         // A new machine starts at the default plant — almost every machine
         // registered here is Kaliapani's. It goes into the baseline too, so a
@@ -1383,19 +1404,53 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
           </Row>
           <Row label="Stage" required
                hint="Where this machine is in its life. Moving it is recorded with a reason — the register has to be able to explain why a tipper stopped working">
-            <select id="af-status" className={cellInput} value={f.status ?? "ACTIVE"}
-              onChange={(e) => {
-                set("status", e.target.value);
-                // The reasons belong to the stage. Keeping the old one selected
-                // would post a code this stage does not offer, and the save
-                // would be refused for something the user cannot see.
-                set("stage_reason_code", "");
-                set("stage_expected_back_on", "");
-              }}>
-              {STAGES.map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
+            {/* A combobox, like Department above it, because the stage list
+                is the mine's now and the place somebody discovers they need a
+                new one is here — halfway through registering the machine that
+                needs it. A dropdown sends them to another screen and back. */}
+            <div className="px-1.5 py-1">
+              <Combobox
+                id="af-status"
+                options={stageList.map(([, label]) => ({ value: label }))}
+                value={stageList.find(([v]) => v === (f.status ?? "ACTIVE"))?.[1] ?? ""}
+                placeholder="Type the stage — it joins the list"
+                allowAdd={mayAddStage}
+                onChange={(label) => {
+                  const hit = stageList.find(([, l]) => l === label);
+                  if (!hit) return;
+                  set("status", hit[0]);
+                  // The reasons belong to the stage. Keeping the old one
+                  // selected would post a code this stage does not offer, and
+                  // the save would be refused for something the user cannot see.
+                  set("stage_reason_code", "");
+                  set("stage_expected_back_on", "");
+                }}
+                onAddNew={async (label) => {
+                  // The code is what every machine and every history row will
+                  // store for ever, so it is derived here rather than left to
+                  // the server to guess: "De-hired" has to become DE_HIRED, not
+                  // DE-HIRED, which the server would refuse.
+                  const code = label.trim().toUpperCase()
+                    .replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+                  const r = await api.post("/minehub/stages", {
+                    code, label: label.trim(),
+                    // It arrives in the fleet and able to work with everything
+                    // else off, so adding one changes no figure until somebody
+                    // maps it in Equipment Registry → Stages.
+                    in_fleet: true, can_deploy: true, in_service: false,
+                    on_sheet: false, expects_return: false,
+                    needs_dispose_right: false, sort_order: 90,
+                  });
+                  const made: [string, string] = [r.data.code, label.trim()];
+                  setStageOptions((prev) => prev.some(([v]) => v === made[0])
+                    ? prev : [...prev, made]);
+                  set("status", made[0]);
+                  set("stage_reason_code", "");
+                  set("stage_expected_back_on", "");
+                  return made[1];
+                }}
+              />
+            </div>
           </Row>
           {stageMoved && (
             <>
