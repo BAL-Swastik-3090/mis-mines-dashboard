@@ -56,6 +56,10 @@ const config: Config = {
         sans:     ["var(--font-ibm-plex-sans)", "sans-serif"],
         condensed:["var(--font-barlow-condensed)", "sans-serif"],
         mono:     ["var(--font-ibm-plex-mono)", "monospace"],
+        // Added for the rebuilt screens. The existing three are untouched,
+        // so every screen already built renders exactly as it did.
+        archivo:  ["var(--font-archivo)", "system-ui", "sans-serif"],
+        jetbrains:["var(--font-jetbrains)", "ui-monospace", "monospace"],
       },
       boxShadow: {
         sm: "0 1px 2px rgba(15,28,53,.04)",
