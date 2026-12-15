@@ -23,6 +23,7 @@ import {
 } from "./AssetTags";
 import { useAuth } from "@/contexts/useAuth";
 import AssetForm from "./AssetForm";
+import Dialog from "./Dialog";
 import { toCsv, download } from "./spreadsheet";
 import { ago as changedWhen, exactly as changedExactly } from "./when";
 import {
@@ -125,12 +126,50 @@ const CATEGORY_TONE: Record<string, Tone> = {
   SUPPORT: "slate", LIGHTING: "amber", LMV: "slate", OTHER: "slate",
 };
 
+export interface StageRow {
+  stage_id: number; code: string; label: string; sort_order: number;
+  is_active: boolean; in_fleet: boolean; in_service: boolean;
+  on_sheet: boolean; can_deploy: boolean; expects_return: boolean;
+  needs_dispose_right: boolean; is_system: boolean; machines?: number;
+}
+
+/** The stage list as the mine maintains it (migration 206), with the constants
+ *  above as the fallback until it loads — or if it cannot be read at all.
+ *  Falling back to an empty list would make every machine look retired. */
+export function useStageMaster() {
+  const [rows, setRows] = React.useState<StageRow[]>([]);
+  const load = React.useCallback(() => {
+    api.get("/minehub/stages")
+      .then((r) => setRows(r.data?.stages ?? []))
+      .catch(() => setRows([]));
+  }, []);
+  React.useEffect(() => { load(); }, [load]);
+
+  return React.useMemo(() => {
+    const live = rows.filter((r) => r.is_active);
+    const inService = live.length
+      ? live.filter((r) => r.in_service).map((r) => r.code) : IN_SERVICE;
+    const retired = live.length
+      ? live.filter((r) => !r.in_fleet).map((r) => r.code) : RETIRED;
+    const label: Record<string, string> = { ...STAGE_LABEL };
+    const rank: Record<string, number> = { ...STAGE_RANK };
+    live.forEach((r, i) => { label[r.code] = r.label; rank[r.code] = i; });
+    const views = live.length
+      ? [{ id: "IN_SERVICE", label: "In service" }, { id: "", label: "All machines" },
+         ...live.map((r) => ({ id: r.code, label: r.label }))]
+      : STATUS_VIEWS;
+    return { rows, live, inService, retired, label, rank, views, reload: load };
+  }, [rows, load]);
+}
+
 /** One place that knows what each stage selection means, because three
  *  separate copies of the same two lines is how "retired" ends up filtering
- *  the table and not the filter menus. */
-function atStage(a: { status: string }, stage: string): boolean {
-  if (stage === "IN_SERVICE") return IN_SERVICE.includes(a.status);
-  if (stage === "RETIRED") return RETIRED.includes(a.status);
+ *  the table and not the filter menus. The two lists come from the master
+ *  now, so a stage the mine adds is filtered correctly without a code change. */
+function atStage(a: { status: string }, stage: string,
+                 inService: string[], retired: string[]): boolean {
+  if (stage === "IN_SERVICE") return inService.includes(a.status);
+  if (stage === "RETIRED") return retired.includes(a.status);
   if (stage) return a.status === stage;
   return true;
 }
@@ -303,6 +342,8 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   // registered is one click away, but a list that leads with four scrapped
   // lorries is a list people stop trusting to show them the fleet.
   const [stage, setStage] = useState("IN_SERVICE");
+  const M = useStageMaster();
+  const [stageAdmin, setStageAdmin] = useState(false);
   // Every column filters, and they narrow together: type Excavator and owner
   // DASHMESH is a question somebody actually asks, and answering it with two
   // separate screens is how people go back to the spreadsheet.
@@ -348,18 +389,21 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   // never quietly wrong about the size of the fleet.
   const hidden = React.useMemo(
     () => (stage === "IN_SERVICE"
-      ? assets.filter((a) => !IN_SERVICE.includes(a.status)).length : 0),
-    [assets, stage]);
+      ? assets.filter((a) => !M.inService.includes(a.status)).length : 0),
+    [assets, stage, M.inService]);
 
   const inService = React.useMemo(
-    () => assets.filter((a) => IN_SERVICE.includes(a.status)).length, [assets]);
+    () => assets.filter((a) => M.inService.includes(a.status)).length,
+    [assets, M.inService]);
   const retired = React.useMemo(
-    () => assets.filter((a) => RETIRED.includes(a.status)).length, [assets]);
+    () => assets.filter((a) => M.retired.includes(a.status)).length,
+    [assets, M.retired]);
 
   // Built from the rows the other filters leave, so the menus never offer a
   // value that would return nothing — picking a make and finding an empty
   // table is the moment somebody decides the filter is broken.
-  const pool = React.useMemo(() => assets.filter((a) => atStage(a, stage)),
+  const pool = React.useMemo(
+    () => assets.filter((a) => atStage(a, stage, M.inService, M.retired)),
     [assets, stage]);
 
   const menus = React.useMemo(() => ({
@@ -430,7 +474,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return assets.filter((a) => {
-      if (!atStage(a, stage)) return false;
+      if (!atStage(a, stage, M.inService, M.retired)) return false;
       if (!matches(a.asset_type, by.type)) return false;
       if (!matches(a.category, by.category)) return false;
       if (!matches(a.fuel_type, by.fuel)) return false;
@@ -465,7 +509,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
         case "owner":     return ownerOf(a).value.toLowerCase();
         case "linked":    return a.alias_count ?? 0;
         case "changed":   return new Date(a.updated_at ?? a.created_at ?? 0).getTime();
-        case "status":    return STAGE_RANK[a.status] ?? 99;
+        case "status":    return M.rank[a.status] ?? 99;
       }
     };
     // A blank make is not the first make alphabetically, it is a gap in the
@@ -500,7 +544,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
     if (group === "status") {
       const rank = (l: string) => {
         const code = Object.keys(STAGE_LABEL).find((k) => STAGE_LABEL[k] === l);
-        return STAGE_RANK[code ?? ""] ?? 99;
+        return M.rank[code ?? ""] ?? 99;
       };
       out.sort((x, y) => rank(x.label) - rank(y.label));
     } else {
@@ -811,9 +855,11 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
             title: "Show every machine, whatever its stage",
             onClick: () => setStage(""), active: stage === "" },
           { label: "In service", value: inService, tone: "emerald", icon: Check,
-            hint: stage === "IN_SERVICE"
-              ? "working, in workshop, standby or idle — click to show all"
-              : "working, in workshop, standby or idle",
+            // Said from the master, not written down: this read "working, in
+            // workshop, standby or idle" and would have gone quietly wrong the
+            // first time the mine changed which stages count as in service.
+            hint: M.inService.map((c) => (M.label[c] ?? c).toLowerCase()).join(", ")
+                  + (stage === "IN_SERVICE" ? " — click to show all" : ""),
             title: stage === "IN_SERVICE"
               ? "Stop filtering — show every machine on the register"
               : "Show only the machines still in service",
@@ -860,6 +906,12 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
         ]} />
       )}
 
+      {/* What the mine has got and what it is doing, in one strip. Until now
+          this took the register, the pre-deployment sheet and two filters to
+          work out. Each chip filters the list below, so it is a summary you
+          can act on rather than one you read and then go looking. */}
+      <StageStrip stage={stage} onPick={setStage} label={M.label} />
+
       {/* The register */}
       <Card tone="sky">
         <CardHeader title={`Fleet register · ${filtered.length}`} icon={Cpu} tone="sky"
@@ -870,6 +922,13 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
               + "filters it; expand a row to link the names other systems use."}
           actions={
             <>
+              {/* Where the stage list is maintained. Beside the register
+                  because this is the screen where somebody discovers the
+                  stage they need does not exist yet. */}
+              <Button variant="secondary" onClick={() => setStageAdmin(true)}
+                title="Add a stage, rename one, or change what it means">
+                <SlidersHorizontal className="w-3.5 h-3.5" /> Stages
+              </Button>
               {/* Two shapes for the same rows. The choice sits beside the
                   search rather than in a menu, because it is the kind of
                   thing people flip back and forth. */}
@@ -1188,7 +1247,7 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
                         ? [{ value: "RETIRED", label: "Retired — any stage",
                              count: retired }]
                         : []),
-                      ...STATUS_VIEWS
+                      ...M.views
                         .filter((v) => v.id && v.id !== "IN_SERVICE")
                         .map((v) => ({
                           value: v.id, label: v.label,
@@ -1540,8 +1599,278 @@ export default function EquipmentPanel({ addOpen, onAddOpenChange, onFormOpenCha
         </div>
       )}
 
+      {stageAdmin && (
+        <StageAdminDialog
+          rows={M.rows}
+          onClose={() => setStageAdmin(false)}
+          onSaved={() => { M.reload(); onChanged?.(); }}
+        />
+      )}
 
     </div>
+  );
+}
+
+/** Every machine by the stage it is in, and by class within it.
+ *
+ *  Compact on purpose: one line of chips answers "what have we got", and the
+ *  class breakdown stays folded because it is the second question, not the
+ *  first. Nine stages as nine tiles would push the register off the screen.
+ */
+function StageStrip({ stage, onPick, label }: {
+  stage: string; onPick: (s: string) => void; label: Record<string, string>;
+}) {
+  const [data, setData] = useState<{
+    stages: { code: string; label: string; machines: number; in_fleet: boolean;
+              owned: number; hired: number }[];
+    classes: { type_name: string; total: number; by_stage: Record<string, number> }[];
+    total: number; in_fleet: number; in_service: number; on_sheet: number;
+  } | null>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    api.get("/minehub/stages/summary").then((r) => setData(r.data)).catch(() => {});
+  }, []);
+
+  if (!data) return null;
+  const shown = data.stages.filter((s) => s.machines > 0);
+  const cols = shown.map((s) => s.code);
+
+  return (
+    <div className="rounded-xl border border-border-light bg-bg-base px-3 py-2">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span className="text-[10px] uppercase tracking-wide text-txt-light mr-1">
+          By stage
+        </span>
+        {shown.map((s) => (
+          <button key={s.code} type="button"
+            onClick={() => onPick(stage === s.code ? "IN_SERVICE" : s.code)}
+            title={`${s.owned} owned, ${s.hired} hired`
+                   + (s.in_fleet ? "" : " — not counted in the fleet")}
+            className={`inline-flex items-baseline gap-1 rounded-md px-1.5 py-0.5
+                        text-[11px] border transition-colors
+                        ${stage === s.code
+                          ? "border-navy bg-navy text-white"
+                          : s.in_fleet
+                            ? "border-border bg-bg-light text-txt-secondary hover:border-navy"
+                            : "border-border-light bg-transparent text-txt-light hover:border-border"}`}>
+            <span className="tabular-nums font-semibold">{s.machines}</span>
+            <span>{s.label}</span>
+          </button>
+        ))}
+        <span className="text-[11px] text-txt-light ml-auto tabular-nums">
+          {data.in_fleet} in the fleet of {data.total} · {data.on_sheet} on the sheet
+        </span>
+        <button type="button" onClick={() => setOpen((v) => !v)}
+          className="text-[11px] text-navy hover:underline ml-1.5">
+          {open ? "hide classes" : "by class"}
+        </button>
+      </div>
+
+      {open && (
+        <div className="mt-2 overflow-x-auto">
+          <table className="text-[11px] w-full">
+            <thead>
+              <tr className="text-txt-light">
+                <th className="text-left font-medium pb-1 pr-3">Class</th>
+                {cols.map((c) => (
+                  <th key={c} className="font-medium pb-1 px-1.5 whitespace-nowrap">
+                    {label[c] ?? c}
+                  </th>
+                ))}
+                <th className="font-medium pb-1 pl-2 text-right">All</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.classes.map((c) => (
+                <tr key={c.type_name} className="border-t border-border-light">
+                  <td className="py-1 pr-3 text-txt-secondary whitespace-nowrap">
+                    {c.type_name}
+                  </td>
+                  {cols.map((code) => (
+                    <td key={code} className="py-1 px-1.5 text-center tabular-nums">
+                      {/* A dash, not a nought: the eye skips a dash and stops
+                          on a figure, which is the whole use of this table. */}
+                      {c.by_stage[code]
+                        ? <span className="text-txt-primary">{c.by_stage[code]}</span>
+                        : <span className="text-txt-light">—</span>}
+                    </td>
+                  ))}
+                  <td className="py-1 pl-2 text-right tabular-nums font-medium">
+                    {c.total}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The stage list, and what each stage means.
+ *
+ *  Until migration 206 this was a CHECK constraint naming eight words, and
+ *  fourteen places in the code each kept their own copy of which of them meant
+ *  "not working". The six switches here are those fourteen copies: each column
+ *  is a question some screen asks about a machine, answered once.
+ *
+ *  The switches are shown as a grid rather than as a form per stage because
+ *  the useful question is almost always a comparison down a column -- "which
+ *  stages count in the fleet" -- and a form per stage makes that nine clicks.
+ */
+function StageAdminDialog({ rows, onClose, onSaved }: {
+  rows: StageRow[]; onClose: () => void; onSaved: () => void;
+}) {
+  const FLAGS = [
+    ["in_fleet", "In fleet", "Counts in production, fuel and manpower figures"],
+    ["in_service", "In service", "Counts in the register's In service filter"],
+    ["on_sheet", "On sheet", "The pre-deployment sheet asks about it each morning"],
+    ["can_deploy", "Can work", "Readiness lets a machine in this stage be deployed"],
+    ["expects_return", "Returns", "The form offers a date it is expected back"],
+    ["needs_dispose_right", "Write-off", "Only the write-off right may set it"],
+  ] as const;
+
+  const [draft, setDraft] = useState<StageRow[]>(rows);
+  const [adding, setAdding] = useState(false);
+  const [code, setCode] = useState("");
+  const [label, setLabel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const flip = (id: number, k: string) => setDraft((d) => d.map((r) =>
+    r.stage_id === id ? { ...r, [k]: !(r as unknown as Record<string, boolean>)[k] } : r));
+
+  const dirty = React.useMemo(() => draft.filter((d) => {
+    const was = rows.find((r) => r.stage_id === d.stage_id);
+    return was && FLAGS.some(([k]) =>
+      (was as unknown as Record<string, boolean>)[k]
+      !== (d as unknown as Record<string, boolean>)[k]);
+  }), [draft, rows]);
+
+  async function save() {
+    setBusy(true); setErr("");
+    try {
+      for (const d of dirty) {
+        await api.put(`/minehub/stages/${d.stage_id}`,
+          Object.fromEntries(FLAGS.map(([k]) =>
+            [k, (d as unknown as Record<string, boolean>)[k]])));
+      }
+      onSaved(); onClose();
+    } catch (e) {
+      setErr((e as { response?: { data?: { detail?: string } } })
+             ?.response?.data?.detail
+             || "That did not save. Try again.");
+    } finally { setBusy(false); }
+  }
+
+  async function add() {
+    if (!code.trim() || !label.trim()) {
+      setErr("A stage needs a code and a name."); return;
+    }
+    setBusy(true); setErr("");
+    try {
+      await api.post("/minehub/stages", {
+        code, label,
+        // A stage somebody adds is off by default on every switch but one:
+        // it can be worked. Anything else would change what the dashboard
+        // counts the moment it is saved, before anybody has mapped it.
+        can_deploy: true, in_fleet: true, in_service: false,
+        on_sheet: false, expects_return: false, needs_dispose_right: false,
+        sort_order: 90,
+      });
+      setCode(""); setLabel(""); setAdding(false); onSaved();
+    } catch (e) {
+      setErr((e as { response?: { data?: { detail?: string } } })
+             ?.response?.data?.detail
+             || "That did not save. Try again.");
+    } finally { setBusy(false); }
+  }
+
+  return (
+    <Dialog open title="The stages a machine can be in" width={820}
+      onCancel={onClose} onConfirm={dirty.length ? save : onClose}
+      confirmLabel={dirty.length ? `Save ${dirty.length} change${dirty.length === 1 ? "" : "s"}` : "Done"}
+      cancelLabel={dirty.length ? "Cancel" : "Close"} busy={busy}>
+      <p className="text-xs text-txt-muted mb-3">
+        Each column is a question the portal asks about a machine. Set it here
+        and every screen follows — the register, the pre-deployment sheet,
+        production, fuel and manpower.
+      </p>
+
+      <div className="overflow-x-auto -mx-1 px-1">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="text-txt-light">
+              <th className="text-left font-medium pb-1.5">Stage</th>
+              <th className="text-right font-medium pb-1.5 pr-3">Machines</th>
+              {FLAGS.map(([k, head, why]) => (
+                <th key={k} title={why}
+                  className="font-medium pb-1.5 px-1.5 whitespace-nowrap">
+                  {head}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {draft.filter((r) => r.is_active).map((r) => (
+              <tr key={r.stage_id} className="border-t border-border-light">
+                <td className="py-1.5 pr-2">
+                  <span className="font-medium text-txt-primary">{r.label}</span>
+                  {!r.is_system && (
+                    <span className="ml-1.5 text-[10px] text-txt-light">added here</span>
+                  )}
+                </td>
+                <td className="py-1.5 pr-3 text-right tabular-nums text-txt-secondary">
+                  {r.machines ?? 0}
+                </td>
+                {FLAGS.map(([k]) => (
+                  <td key={k} className="py-1.5 px-1.5 text-center">
+                    <input type="checkbox" className="cursor-pointer"
+                      checked={!!(r as unknown as Record<string, boolean>)[k]}
+                      onChange={() => flip(r.stage_id, k)}
+                      aria-label={`${r.label}: ${k}`} />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {adding ? (
+        <div className="mt-3 p-2.5 rounded-lg bg-surface-sunken flex flex-wrap items-end gap-2">
+          <div>
+            <label className="block text-[10px] text-txt-light mb-0.5">Code</label>
+            <input value={code} className={inputClass + " w-36"}
+              placeholder="DE_HIRED"
+              onChange={(e) => setCode(e.target.value.toUpperCase())} />
+          </div>
+          <div>
+            <label className="block text-[10px] text-txt-light mb-0.5">Name</label>
+            <input value={label} className={inputClass + " w-44"}
+              placeholder="De-hired"
+              onChange={(e) => setLabel(e.target.value)} />
+          </div>
+          <Button size="sm" variant="primary" disabled={busy}
+            onClick={() => void add()}>Add</Button>
+          <Button size="sm" variant="secondary"
+            onClick={() => { setAdding(false); setErr(""); }}>Cancel</Button>
+          <p className="basis-full text-[10.5px] text-txt-light">
+            It starts in the fleet and able to work, with everything else off,
+            so adding one changes no figure until you map it.
+          </p>
+        </div>
+      ) : (
+        <button type="button" onClick={() => setAdding(true)}
+          className="mt-3 text-xs text-navy hover:underline">
+          + Add a stage
+        </button>
+      )}
+
+      {err && <div className="mt-2"><Alert tone="error">{err}</Alert></div>}
+    </Dialog>
   );
 }
 

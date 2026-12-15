@@ -1288,7 +1288,7 @@ function StageSheetDialog({ onClose, onSaved }: {
   return (
     <Dialog open bare width={560} title="Which machines this sheet asks about"
       confirmLabel="Save" busy={busy} onCancel={onClose} onConfirm={save}>
-      <p className="text-sm text-txt-secondary">
+      <p className="text-xs text-txt-secondary">
         A machine in any other stage is not listed, and cannot be declared
         against.
       </p>
@@ -1296,12 +1296,12 @@ function StageSheetDialog({ onClose, onSaved }: {
       {rows === null ? (
         <p className="py-6 text-center text-sm text-txt-muted">Reading…</p>
       ) : (
-        <ul className="mt-3 space-y-1">
+        <ul className="mt-2">
           {rows.map((r) => {
             const on = picked.has(r.code);
             return (
               <li key={r.code}>
-                <label className={`flex items-center gap-3 rounded-md px-2 py-1.5
+                <label className={`flex items-center gap-2.5 rounded-md px-2 py-1
                     ${r.retired ? "opacity-55" : "hover:bg-surface-sunken cursor-pointer"}`}>
                   <input
                     type="checkbox"
@@ -1314,12 +1314,12 @@ function StageSheetDialog({ onClose, onSaved }: {
                       return next;
                     })}
                   />
-                  <span className="flex-1 text-sm text-txt-primary">{r.label}</span>
+                  <span className="flex-1 text-[13px] text-txt-primary">{r.label}</span>
                   <span className="text-[11px] text-txt-muted tabular-nums">
                     {r.machines} machine{r.machines === 1 ? "" : "s"}
                   </span>
                   {r.retired && (
-                    <span className="text-[10.5px] text-txt-light w-[8.5rem] text-right">
+                    <span className="text-[10.5px] text-txt-light w-[7rem] text-right">
                       not coming to work
                     </span>
                   )}
@@ -1332,7 +1332,12 @@ function StageSheetDialog({ onClose, onSaved }: {
       <p className="mt-3 text-[12px] text-txt-muted">
         The sheet would carry <b className="tabular-nums">{counted}</b>{" "}
         machine{counted === 1 ? "" : "s"}.
-      </p>
+      
+        <span className="block mt-1 text-[10.5px] text-txt-light">
+          This is one of six things a stage decides. The rest — whether it
+          counts in the fleet, whether it can be sent to work — are set in
+          Equipment Registry, under Stages.
+        </span></p>
     </Dialog>
   );
 }
