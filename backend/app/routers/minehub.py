@@ -3150,6 +3150,78 @@ def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
 #
 # What the mine fills in before every shift. It writes through to
 # availability_event, so the fleet board and the handover see the same facts —
+@router.get("/predeployment/stages")
+def predeployment_stages(db: Session = Depends(get_minehub_db)) -> dict:
+    """Which stages the sheet carries, and what each one would bring with it.
+
+    The counts travel with the list because the question anybody actually has
+    when changing this is "how many machines does that add", and nobody should
+    have to save it to find out.
+    """
+    chosen = list(predeployment.in_service(db))
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    labels = {"ACTIVE": "Working", "MAINTENANCE": "In workshop",
+              "STANDBY": "Standby", "IDLE": "Idle", "OFF_ROAD": "Off road",
+              "CANNIBALISED": "Cannibalised", "SCRAPPED": "Scrapped",
+              "DISPOSED": "Disposed"}
+    # Written down rather than inferred: a stage that ends the machine's life
+    # has no business on a sheet asking what it did today, and the screen says
+    # so rather than letting somebody find out by trying it.
+    retired = {"CANNIBALISED", "SCRAPPED", "DISPOSED"}
+    return {
+        "stages": [{"code": c, "label": labels[c],
+                    "machines": int(counts.get(c, 0) or 0),
+                    "on_sheet": c in chosen,
+                    "retired": c in retired}
+                   for c in predeployment.ALL_STAGES],
+        "on_sheet_now": sum(int(counts.get(c, 0) or 0) for c in chosen),
+        "in_register": sum(int(v or 0) for v in counts.values()),
+    }
+
+
+@router.put("/predeployment/stages")
+def set_predeployment_stages(request: Request, body: dict = Body(...),
+                             db: Session = Depends(get_minehub_db)) -> dict:
+    """Change which stages the sheet carries."""
+    _require_manage(request, "change which stages the pre-deployment sheet carries")
+
+    picked = [str(x).strip().upper() for x in (body.get("stages") or [])]
+    unknown = [x for x in picked if x not in predeployment.ALL_STAGES]
+    if unknown:
+        raise HTTPException(400, f"Not a stage a machine can be in: "
+                                 f"{', '.join(unknown)}.")
+    if not picked:
+        raise HTTPException(400, "The sheet has to carry at least one stage. "
+                                 "With none it would show nothing, which reads "
+                                 "as a quiet day rather than a broken setting.")
+    gone = [x for x in picked if x in ("CANNIBALISED", "SCRAPPED", "DISPOSED")]
+    if gone:
+        raise HTTPException(400, (
+            f"A machine that has been {gone[0].lower()} is not coming to work, "
+            "so the sheet would be asking the mine to declare a status for it. "
+            "Off road is the furthest this sensibly goes."))
+
+    was = db.execute(text("SELECT value FROM platform_setting WHERE key = :k"),
+                     {"k": predeployment.IN_SERVICE_SETTING}).scalar()
+    now = ",".join(sorted(set(picked), key=predeployment.ALL_STAGES.index))
+    db.execute(text(
+        "INSERT INTO platform_setting (key, value, updated_by, updated_at) "
+        "VALUES (:k, :v, :by, now()) ON CONFLICT (key) DO UPDATE SET "
+        "value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, "
+        "updated_at = now()"
+    ), {"k": predeployment.IN_SERVICE_SETTING, "v": now, "by": _actor(request)})
+    _activity(db, request, "PREDEPLOYMENT_STAGES_CHANGED",
+              payload={"from": was, "to": now})
+    db.commit()
+
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    total = sum(int(counts.get(c, 0) or 0) for c in picked)
+    return {"ok": True, "stages": now, "machines": total,
+            "message": f"The sheet now carries {total} machines."}
+
+
 # see app/services/predeployment.py for why it does not get a table of its own.
 
 @router.get("/predeployment")
@@ -3179,6 +3251,34 @@ def equipment_availability(day: str = Query(""),
     except ValueError:
         raise HTTPException(400, f"{day!r} is not a date I can read.")
     return equipment_availability_svc.board(db, day=on, shift_code=(shift or None))
+
+
+def _declared_at(body: dict) -> datetime | None:
+    """When the machine actually went down, if the sheet says.
+
+    Refused rather than nudged: a time in the future is a typo, and one more
+    than a week back on a sheet that is filled in daily is far more likely to
+    be a mistyped date than a machine nobody mentioned for eight days.
+    """
+    raw = (body.get("started_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(400, "That is not a date and time I can read.")
+    if when.tzinfo is None:
+        when = when.astimezone()
+    now = datetime.now(when.tzinfo)
+    if when > now:
+        raise HTTPException(400, "A machine cannot have broken down in the "
+                                 "future. Give the time it actually stopped.")
+    if (now - when).days > 7:
+        raise HTTPException(400, (
+            f"{when.strftime('%d %b %Y %H:%M')} is more than a week ago. If "
+            "that is right, record it against the day it happened; if it is a "
+            "mistyped date, this is the message that catches it."))
+    return when
 
 
 @router.post("/predeployment/declare")
@@ -3212,6 +3312,7 @@ def predeployment_declare(request: Request,
 
     try:
         out = predeployment.declare(db, asset_id=asset_id, declaration=said,
+                                    started_at=_declared_at(body),
                                     reason=reason, day=on, who=_actor(request))
     except predeployment.NotInService as why:
         raise HTTPException(409, str(why))
@@ -3281,6 +3382,7 @@ def predeployment_declare_many(request: Request,
                                  "reads.")
 
     out = predeployment.declare_many(db, asset_ids=ids, declaration=said,
+                                     started_at=_declared_at(body),
                                      reason=reason, day=on,
                                      who=_actor(request))
     for asset_id in out["done"]:

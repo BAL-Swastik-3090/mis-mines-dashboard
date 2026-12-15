@@ -115,7 +115,30 @@ TIPPER_CATEGORY = "HAULAGE"
 # tippers where the register holds 46, and the 19 are off-road, scrapped,
 # cannibalised or in long-term maintenance -- a sheet listing them would ask
 # the mine to declare a status for a machine that was sold.
+# What the sheet has always listed, and what it falls back to if the setting
+# is missing or has been emptied: a sheet showing nothing would be read as
+# "no machines today" rather than as a broken setting.
 IN_SERVICE = ("ACTIVE", "MAINTENANCE")
+
+ALL_STAGES = ("ACTIVE", "MAINTENANCE", "STANDBY", "IDLE",
+              "OFF_ROAD", "CANNIBALISED", "SCRAPPED", "DISPOSED")
+
+IN_SERVICE_SETTING = "predeployment.in_service_stages"
+
+
+def in_service(db: Session) -> tuple[str, ...]:
+    """Which stages the sheet carries, as the mine has set it.
+
+    Read per request rather than held in a module variable, because the point
+    of moving it out of the source was that somebody can change it without a
+    deploy -- and a cached copy would mean the change took effect on whichever
+    worker happened to restart.
+    """
+    raw = db.execute(text("SELECT value FROM platform_setting WHERE key = :k"),
+                     {"k": IN_SERVICE_SETTING}).scalar()
+    picked = tuple(x for x in (p.strip().upper() for p in (raw or "").split(","))
+                   if x in ALL_STAGES)
+    return picked or IN_SERVICE
 
 
 # The day-staff shift. It overlaps the operating shifts rather than tiling the
@@ -253,7 +276,7 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
           LEFT JOIN party p ON p.party_id = a.owner_party_id
          WHERE a.status = ANY(:live)
          ORDER BY (t.category = :tipper) DESC, a.fleet_code
-    """), {"tipper": TIPPER_CATEGORY, "live": list(IN_SERVICE),
+    """), {"tipper": TIPPER_CATEGORY, "live": list(in_service(db)),
            "mine": SOURCE}).mappings().all()
 
     machines = []
@@ -500,8 +523,15 @@ class HeldElsewhere(Exception):
 
 
 def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
-            day: date, who: str, shift_instance_id: int | None = None) -> dict:
-    """Record what a machine is, and say plainly what changed."""
+            day: date, who: str, shift_instance_id: int | None = None,
+            started_at: datetime | None = None) -> dict:
+    """Record what a machine is, and say plainly what changed.
+
+    `started_at` is when the machine actually went down, which is not when
+    somebody got to the sheet. A tipper that stopped at 06:30 and is recorded
+    at 11:00 was stamped 11:00 until December 2026, so "Down for" lost those
+    four and a half hours on every breakdown the mine has ever recorded.
+    """
     if declaration not in DECLARATIONS:
         raise ValueError(f"not one of the sheet's words: {declaration}")
 
@@ -553,7 +583,7 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
     # register has it SCRAPPED, while the mine's own paper still lists it as a
     # machine with a transmission failure. The disagreement is worth knowing
     # about; silently swallowing the declaration is not.
-    if machine["status"] not in IN_SERVICE:
+    if machine["status"] not in in_service(db):
         raise NotInService(
             f"{name} is {str(machine['status']).lower().replace('_', ' ')} in "
             f"the register, so it is not on this sheet. If it is still a "
@@ -629,9 +659,10 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
             INSERT INTO availability_event
                    (asset_id, state, down_kind, reason, started_at, declared_for,
                     shift_instance_id, source, recorded_by)
-            VALUES (:a, :s, :k, :r, now(), :d, :si, :mine, :who)
+            VALUES (:a, :s, :k, :r, coalesce(:at, now()), :d, :si, :mine, :who)
         """), {"a": asset_id, "s": state, "k": down_kind, "r": reason or None,
-               "d": day, "si": shift_instance_id, "who": who, "mine": SOURCE})
+               "at": started_at, "d": day, "si": shift_instance_id,
+               "who": who, "mine": SOURCE})
     except IntegrityError as why:
         # The pre-161 index: one open window per machine, whoever wrote it.
         # Anything else is a real fault and goes on up untouched.
@@ -660,7 +691,8 @@ def declare(db: Session, *, asset_id: int, declaration: str, reason: str,
 
 def declare_many(db: Session, *, asset_ids: list[int], declaration: str,
                  reason: str, day: date, who: str,
-                 shift_instance_id: int | None = None) -> dict:
+                 shift_instance_id: int | None = None,
+                 started_at: datetime | None = None) -> dict:
     """Say the same thing about several machines in one go.
 
     WHY THIS IS NOT A LOOP IN THE BROWSER. Forty machines declared one request
@@ -694,9 +726,13 @@ def declare_many(db: Session, *, asset_ids: list[int], declaration: str,
             # machine the handover holds would take the other thirty-nine
             # down with it, after they had all appeared to save.
             with db.begin_nested():
+                # One moment for the whole batch: the four machines a
+                # failed conveyor stopped all stopped together, and typing
+                # the time four times is how they end up four minutes apart.
                 out = declare(db, asset_id=asset_id, declaration=declaration,
                               reason=reason, day=day, who=who,
-                              shift_instance_id=shift_instance_id)
+                              shift_instance_id=shift_instance_id,
+                              started_at=started_at)
         except (NotInService, LookupError, HeldElsewhere) as why:
             skipped.append({"asset_id": asset_id, "why": str(why)})
             continue
