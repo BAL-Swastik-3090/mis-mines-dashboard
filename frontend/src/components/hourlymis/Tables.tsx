@@ -5,8 +5,8 @@
  */
 import { AlertTriangle, CheckCircle2, Info, Lightbulb, MinusCircle, Target, TrendingDown, Users } from "lucide-react";
 import { ChartNote, Panel } from "@/components/sixsigma/shared";
-import type { HourlyMisResponse, KamRow, Mode, View } from "./types";
-import { dd, inr, n0, n1, n2, pct } from "./shared";
+import type { Basis, HourlyMisResponse, KamRow, LossKind, Mode, View } from "./types";
+import { dd, lakh, n0, n1, n2, pct } from "./shared";
 
 const RATING: Record<KamRow["rating"], { label: string; cls: string; Icon: React.ElementType }> = {
   good: { label: "Performing well", cls: "bg-emerald-bg text-emerald ring-emerald-ring", Icon: CheckCircle2 },
@@ -85,58 +85,86 @@ export function KamScorecard({ d, v, mode }: { d: HourlyMisResponse; v: View; mo
 }
 
 /* ── Where were trips lost ───────────────────────────────────────────────── */
-export function LossCauses({ d, v, mode, oreShare }: { d: HourlyMisResponse; v: View; mode: Mode; oreShare: number }) {
-  const ctrl = v.causes.filter((c) => !c.weather);
-  const tot = v.controllable_gap + v.rain_gap + (mode === "RW" ? v.wet_gap : 0);
-  const mx = Math.max(...ctrl.map((c) => c.gap), 1);
+const KIND: Record<LossKind, { label: string; tag: string; bar: string }> = {
+  controllable: { label: "Controllable", tag: "bg-rose-bg text-rose", bar: "bg-rose" },
+  non_controllable: { label: "Non-ctrl", tag: "bg-amber-bg text-amber", bar: "bg-amber" },
+  weather: { label: "Non-ctrl · weather", tag: "bg-sky-bg text-sky", bar: "bg-slate" },
+};
+const KINDS = Object.keys(KIND) as LossKind[];
+
+/** The same in both weather views: the toggle changes KAM rating, not what was lost. */
+export function LossCauses({ d, basis }: { d: HourlyMisResponse; basis: Basis }) {
+  const f = d.loss;
+  const total = f.lcm.total;
+  const ok = f.status === "ok" && total != null && !!f.lcm.bases[basis];
+  const rows = f.causes;
+  const byKind = (k: LossKind) => rows.filter((c) => c.kind === k).reduce((a, c) => a + c.trips, 0);
+  const tripsAll = rows.reduce((a, c) => a + c.trips, 0);
+  const mx = Math.max(...rows.map((c) => c.trips), 1);
+  // The LCM's other non-controllable heads, which "Planned break" carries.
+  const ncHeads = f.lcm.heads
+    .filter((h) => h.type !== "Controllable" && h.label !== f.lcm.weather_head)
+    .map((h) => h.label.toLowerCase());
+  const topCtrl = rows.find((c) => c.kind === "controllable");
   const seg = (val: number, cls: string, label: string) =>
-    val > 0 ? <div className={`${cls} flex items-center justify-center text-white text-[11px] font-semibold`} style={{ flex: val }} title={label}>{n0(val)}</div> : null;
+    val > 0 ? <div key={label} className={`${cls} flex items-center justify-center text-white text-[11px] font-semibold`} style={{ flex: val }} title={label}>{n0(val)}</div> : null;
   return (
     <Panel title="Where were trips lost? — shortfall against shift benchmark" icon={TrendingDown} tone="rose"
-      subtitle="For every hour below its shift benchmark, the gap (benchmark − actual trips) is added to the cause written in that hour's remark">
+      subtitle="Trips and hours from the hourly remarks, against the rain-excluded shift benchmark; value tied to the LCM">
       <div className="flex items-baseline gap-2 mb-1.5">
-        <b className="font-condensed text-[24px] text-navy">{n0(tot)}</b>
-        <span className="text-[12px] text-txt-muted">trips lost vs benchmark</span>
+        <b className="font-condensed text-[24px] text-navy">{n0(f.trips_short)}</b>
+        <span className="text-[12px] text-txt-muted">trips short of benchmark</span>
       </div>
       <div className="flex h-6 rounded overflow-hidden mb-1.5 bg-bg-light">
-        {seg(v.controllable_gap, "bg-rose", "Controllable")}
-        {mode === "RW" && seg(v.wet_gap, "bg-amber", "Wet ground (excluded)")}
-        {seg(v.rain_gap, "bg-slate", "Rain")}
+        {KINDS.map((k) => seg(byKind(k), KIND[k].bar, KIND[k].label))}
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-txt-muted mb-3">
-        <span><i className="inline-block w-2.5 h-2.5 rounded-sm bg-rose mr-1" />Controllable <b>{n0(v.controllable_gap)}</b> ({tot ? pct(v.controllable_gap / tot) : "—"})</span>
-        {mode === "RW" && v.wet_gap > 0 && <span><i className="inline-block w-2.5 h-2.5 rounded-sm bg-amber mr-1" />Wet ground, excluded <b>{n0(v.wet_gap)}</b></span>}
-        <span><i className="inline-block w-2.5 h-2.5 rounded-sm bg-slate mr-1" />Rain, non-controllable <b>{n0(v.rain_gap)}</b> ({tot ? pct(v.rain_gap / tot) : "—"})</span>
+        {KINDS.map((k) => (
+          <span key={k}><i className={`inline-block w-2.5 h-2.5 rounded-sm ${KIND[k].bar} mr-1`} />{KIND[k].label} <b>{n0(byKind(k))}</b> ({tripsAll ? pct(byKind(k) / tripsAll) : "—"})</span>
+        ))}
       </div>
       <table className="w-full text-[12px]">
         <thead className="text-txt-muted text-left">
           <tr className="border-b border-border-light">
-            <th className="py-1.5 pr-3">Controllable cause</th><th className="pr-3">Owner</th><th className="pr-3 w-[34%]">Trips lost</th>
-            <th className="pr-3 text-right">Hours</th><th className="pr-3 text-right">Share</th>
-            {d.costing.value_per_trip != null && <th className="text-right">Value</th>}
+            <th className="py-1.5 pr-3">Cause</th><th className="pr-3">Owner</th><th className="pr-3">Type</th>
+            <th className="pr-3 w-[26%]">Trips lost</th><th className="pr-3 text-right">Hours</th>
+            {ok && <th className="pr-3 text-right">Value</th>}{ok && <th className="text-right">Share</th>}
           </tr>
         </thead>
         <tbody>
-          {ctrl.map((c) => (
-            <tr key={c.cause} className="border-b border-border-light/60">
-              <td className="py-1.5 pr-3"><b className="text-navy">{c.cause}</b><div className="text-[11px] text-txt-muted">{c.desc}</div></td>
-              <td className="pr-3"><span className="text-[11px] px-1.5 py-0.5 rounded bg-bg-light text-txt-secondary">{c.owner}</span></td>
-              <td className="pr-3">
-                <div className="flex items-center gap-2">
-                  <div className={`h-2 rounded ${c.cause === "Unreported" ? "bg-slate-light" : "bg-rose/70"}`} style={{ width: `${Math.max(2, (100 * c.gap) / mx)}%` }} />
-                  <b>{n0(c.gap)}</b>
-                </div>
-              </td>
-              <td className="pr-3 text-right">{c.hours}</td>
-              <td className="pr-3 text-right font-semibold">{v.controllable_gap ? pct(c.gap / v.controllable_gap) : "—"}</td>
-              {d.costing.value_per_trip != null && <td className="text-right">{inr(c.value != null ? c.value * oreShare : null)}</td>}
-            </tr>
-          ))}
+          {rows.map((c) => {
+            const v = c.value[basis];
+            return (
+              <tr key={c.cause} className="border-b border-border-light/60">
+                <td className="py-1.5 pr-3"><b className="text-navy">{c.cause}</b><div className="text-[11px] text-txt-muted">{c.desc}</div></td>
+                <td className="pr-3"><span className="text-[11px] px-1.5 py-0.5 rounded bg-bg-light text-txt-secondary">{c.owner}</span></td>
+                <td className="pr-3"><span className={`text-[10.5px] px-1.5 py-0.5 rounded whitespace-nowrap ${KIND[c.kind].tag}`}>{KIND[c.kind].label}</span></td>
+                <td className="pr-3">
+                  <div className="flex items-center gap-2">
+                    <div className={`h-2 rounded ${c.cause === "Unreported" ? "bg-slate-light" : c.kind === "controllable" ? "bg-rose/70" : "bg-slate/50"}`}
+                      style={{ width: `${Math.max(2, (100 * c.trips) / mx)}%` }} />
+                    <b>{n0(c.trips)}</b>
+                  </div>
+                </td>
+                <td className="pr-3 text-right">{c.hours}</td>
+                {ok && <td className="pr-3 text-right font-semibold">{lakh(v)}</td>}
+                {ok && <td className="text-right">{v != null && total ? `${((100 * v) / total).toFixed(1)}%` : "—"}</td>}
+              </tr>
+            );
+          })}
+          <tr className="bg-bg-light font-semibold">
+            <td className="py-1.5 pr-3" colSpan={3}>Total{ok ? " — matches the LCM" : ""}</td>
+            <td className="pr-3">{n0(f.trips_short)}</td>
+            <td className="pr-3 text-right">{rows.reduce((a, c) => a + c.hours, 0)}</td>
+            {ok && <td className="pr-3 text-right">{lakh(rows.reduce((a, c) => a + (c.value[basis] ?? 0), 0))}</td>}
+            {ok && <td className="text-right">100%</td>}
+          </tr>
         </tbody>
       </table>
       <ChartNote
-        what={<>Each below-benchmark hour&apos;s shortfall is charged to the cause its remark names, read by the rules listed under &ldquo;How causes are read&rdquo; at the foot of the page. &ldquo;Unreported&rdquo; is a below-benchmark hour with no remark at all — a reporting gap in itself.</>}
-        now={ctrl[0] ? <>The largest controllable cause is {ctrl[0].cause}: about {n0(ctrl[0].gap)} trips over {ctrl[0].hours} hours.</> : undefined}
+        what={<>Each below-benchmark hour&apos;s shortfall is charged to the cause its remark names, read by the rules listed under &ldquo;How causes are read&rdquo; at the foot of the page; &ldquo;Unreported&rdquo; is a below-benchmark hour with no remark at all.
+          {ok && <> Value: Rain and Wet ground share the LCM head &ldquo;{f.lcm.weather_head}&rdquo;; Planned break carries the LCM&apos;s other non-controllable heads{ncHeads.length ? ` (${ncHeads.join(", ")})` : ""}; the remaining causes share the LCM controllable value in proportion to trips lost.</>}</>}
+        now={topCtrl ? <>The largest controllable cause is {topCtrl.cause}: about {n0(topCtrl.trips)} trips over {topCtrl.hours} hours{ok ? `, ${lakh(topCtrl.value[basis])}` : ""}.</> : undefined}
       />
     </Panel>
   );

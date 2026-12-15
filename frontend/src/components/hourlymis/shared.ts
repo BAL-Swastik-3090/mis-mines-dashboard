@@ -36,3 +36,7 @@ export const shortName = (n: string) => {
   const p = n.split(" ");
   return p.length > 1 ? `${p[0]} ${p[p.length - 1][0]}.` : n;
 };
+
+/** ₹ lakh as the LCM prints it: "₹5,019.77 L". */
+export const lakh = (v: number | null | undefined) =>
+  v == null ? "—" : `₹${v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} L`;

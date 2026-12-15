@@ -29,15 +29,36 @@ export interface ShiftRow {
   rate: number; idle_hours: number; best_kam: string | null; best_rate: number | null;
 }
 
+/** How the controllable / non-controllable split of the LCM value is read. */
+export type Basis = "cards" | "matrix";
+export type LossKind = "controllable" | "non_controllable" | "weather";
+
+/** Rupee figures are ₹ lakh throughout, as the LCM prints them. */
 export interface CauseRow {
-  cause: string; hours: number; gap: number; weather: boolean;
-  owner: string; desc: string; value: number | null;
+  cause: string; kind: LossKind; hours: number; gap: number; trips: number;
+  owner: string; desc: string; value: Partial<Record<Basis, number>>;
 }
 
 export interface FinShift {
   shift: ShiftCode; trips_lost: number; hours_below: number; hours: number;
-  value: number | null; value_per_hour: number | null;
-  top_hours: { d: string; h: number; kam: string; cause: string; gap: number }[];
+  value: number | null; share: number | null;
+  split: Partial<Record<Basis, { c: number; n: number }>>;
+  top_hours: { d: string; h: number; kam: string; cause: string; gap: number; value: number | null }[];
+}
+
+export interface Loss {
+  status: string; error: string | null;
+  lcm: {
+    total: number | null; ore_loss_mt: number | null; rate: number | null;
+    rate_source: string | null; rate_period: string | null; rate_stale: boolean | null;
+    weather: number | null; weather_head: string | null; cob: number | null;
+    bases: Partial<Record<Basis, { label: string; c: number; n: number }>>;
+    heads: { label: string; type: string; column: string; value: number }[];
+  };
+  trips_short: number; hours_below: number; weather_gap: number; other_gap: number;
+  per_day: number | null;
+  shifts: FinShift[];
+  causes: CauseRow[];
 }
 
 export interface View {
@@ -52,12 +73,6 @@ export interface View {
   shifts: ShiftRow[];
   night_gap_pct: number | null;
   hour_profile: { h: number; avg: number | null; n: number }[];
-  causes: CauseRow[];
-  controllable_gap: number; rain_gap: number; wet_gap: number;
-  financial: {
-    shifts: FinShift[]; trips_lost: number; hours_below: number;
-    value: number | null; value_per_day: number | null; ore_share_value: number | null;
-  };
   insights: { tone: "good" | "warn" | "crit" | "info"; text: string }[];
 }
 
@@ -71,17 +86,12 @@ export interface HourlyMisResponse {
   shift_windows: Record<ShiftCode, string>;
   hour_rows: HourRow[];
   day_totals: DayTotal[];
-  costing: {
-    rate: number | null; rate_status: string | null; rate_source: string | null;
-    rate_period: string | null; rate_stale: boolean | null; rate_error: string | null;
-    tipper_class: { id: number; code: string; label: string; payload_t: number | null } | null;
-    tipper_classes: { id: number; label: string; payload_t: number }[];
-    value_per_trip: number | null; ore_share: number | null;
-  };
+  /** Trips lost and the LCM's loss, the same in both weather views. */
+  loss: Loss;
   method: {
     min_rated_hours: number; above: number; below: number; low_fraction: number;
     best_min_hours: number; week_days: number; trend_eps: number;
-    causes: { key: string; owner: string; desc: string; weather: string | null }[];
+    causes: { key: string; owner: string; desc: string; weather: string | null; kind: LossKind }[];
   };
   views: Record<Mode, View>;
 }

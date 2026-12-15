@@ -8,8 +8,8 @@ import { CalendarDays, Clock3, IndianRupee, Layers3 } from "lucide-react";
 import {
   AXIS_LABEL, AXIS_NAME, COL, ChartNote, EChart, LEGEND, NoData, Panel, SPLIT, TOOLTIP, refLine,
 } from "@/components/sixsigma/shared";
-import type { HourlyMisResponse, View } from "./types";
-import { SHIFTS, SHIFT_COL, SHIFT_TINT, catColor, dd, dnum, inr, n0, n1, pct, shortName } from "./shared";
+import type { Basis, FinShift, HourlyMisResponse, View } from "./types";
+import { SHIFTS, SHIFT_COL, SHIFT_TINT, catColor, dd, dnum, lakh, n0, n1, pct, shortName } from "./shared";
 
 /* ── Day performance — trips by material ─────────────────────────────────── */
 export function DayChart({ d, v }: { d: HourlyMisResponse; v: View }) {
@@ -148,85 +148,86 @@ export function HourProfile({ d, v }: { d: HourlyMisResponse; v: View }) {
 }
 
 /* ── Financial loss impact ───────────────────────────────────────────────── */
-export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper, exporting = false }: {
-  d: HourlyMisResponse; v: View; oreOnly: boolean; setOreOnly: (b: boolean) => void;
-  tipper: number | undefined; setTipper: (id: number | undefined) => void;
-  /** Being captured for the HTML file — see HourlyMisSection's export. */
-  exporting?: boolean;
+const BASES: { id: Basis; label: string }[] = [
+  { id: "cards", label: "LCM headline cards" },
+  { id: "matrix", label: "LCM loss-head rows" },
+];
+
+/**
+ * The LCM's Total Loss Value for the period, divided across shifts by each
+ * hour's trip shortfall (services/hourly_mis.py _loss). The total is the
+ * LCM's; the hourly form only decides where it fell. The weather toggle does
+ * not move it.
+ */
+export function FinancialLoss({ d, basis, setBasis }: {
+  d: HourlyMisResponse; basis: Basis; setBasis: (b: Basis) => void;
 }) {
-  const f = v.financial;
-  const c = d.costing;
-  const share = oreOnly ? (c.ore_share ?? 0) : 1;
-  const val = (x: number | null) => (x == null ? null : x * share);
+  const f = d.loss;
+  const L = f.lcm;
+  const B = L.bases[basis];
+  const ok = f.status === "ok" && L.total != null && !!B;
+  const split = (s: FinShift) => s.split[basis];
   const option = {
     tooltip: {
       ...TOOLTIP, trigger: "axis", axisPointer: { type: "shadow" },
       formatter: (ps: { dataIndex: number }[]) => {
         const s = f.shifts[ps[0].dataIndex];
-        const top = s.top_hours.map((h) => `<div style="display:flex;justify-content:space-between;gap:14px"><span>${dd(h.d)} ${d.hours.find((x) => x.h === h.h)?.label ?? ""} · ${h.cause}</span><b>${n1(h.gap)} trips</b></div>`).join("");
-        return `<b>Shift ${s.shift} · ${d.shift_windows[s.shift] ?? ""}</b><br/>Loss <b>${inr(val(s.value))}</b> · ${n1(s.trips_lost)} trips · ${s.hours_below} h below benchmark<div style="margin-top:4px;opacity:.8">Largest loss hours:</div>${top}`;
+        const sp = split(s);
+        const top = s.top_hours.map((h) => `<div style="display:flex;justify-content:space-between;gap:14px"><span>${dd(h.d)} ${d.hours.find((x) => x.h === h.h)?.label ?? ""} · ${h.cause}</span><b>${n1(h.gap)} trips · ${lakh(h.value)}</b></div>`).join("");
+        return `<b>Shift ${s.shift} · ${d.shift_windows[s.shift] ?? ""}</b><br/>Loss <b>${lakh(s.value)}</b> · controllable ${lakh(sp?.c)} · non-controllable ${lakh(sp?.n)}<br/>${n0(s.trips_lost)} trips short · ${s.hours_below} h below benchmark<div style="margin-top:4px;opacity:.8">Largest shortfall hours:</div>${top}`;
       },
     },
-    grid: { left: 70, right: 16, top: 16, bottom: 30 },
+    legend: { ...LEGEND, top: 0, data: ["Controllable", "Non-controllable"] },
+    grid: { left: 70, right: 16, top: 30, bottom: 30 },
     xAxis: { type: "category", data: f.shifts.map((s) => `Shift ${s.shift}`), axisLabel: AXIS_LABEL, axisTick: { show: false } },
     yAxis: { type: "value", name: "₹ Lakh", nameTextStyle: AXIS_NAME, axisLabel: { ...AXIS_LABEL, formatter: (x: number) => n0(x) }, splitLine: SPLIT },
-    series: [{
-      type: "bar", barMaxWidth: 90,
-      data: f.shifts.map((s) => ({ value: s.value != null ? Math.round((val(s.value) as number) / 1e5) : 0,
-        itemStyle: { color: SHIFT_COL[s.shift], borderRadius: [5, 5, 0, 0] } })),
-      label: { show: true, position: "top", fontWeight: 700, color: COL.navy, formatter: (p: { value: number }) => `₹${n0(p.value)} L` },
-    }],
+    series: [
+      { type: "bar", stack: "v", barMaxWidth: 90, name: "Controllable",
+        data: f.shifts.map((s) => split(s)?.c ?? 0), itemStyle: { color: COL.navy } },
+      { type: "bar", stack: "v", barMaxWidth: 90, name: "Non-controllable",
+        data: f.shifts.map((s) => split(s)?.n ?? 0), itemStyle: { color: "#94a3b8", borderRadius: [5, 5, 0, 0] },
+        label: { show: true, position: "top", fontWeight: 700, color: COL.navy,
+          formatter: (p: { dataIndex: number }) => lakh(f.shifts[p.dataIndex].value) } },
+    ],
   };
-  const total = val(f.value);
   const maxVal = Math.max(...f.shifts.map((s) => s.value ?? 0), 1);
+  const pctOf = (v: number | null | undefined) => (ok && v != null && L.total ? `${((100 * v) / L.total).toFixed(1)}%` : "—");
   return (
-    <Panel title="Financial loss impact — hourly shortfall valued (shift-wise, INR)" icon={IndianRupee} tone="gold"
-      subtitle="Controllable shortfall against the shift benchmark, weather hours excluded, priced at tipper payload × IBM ore rate"
+    <Panel title="Financial loss impact — shift-wise, matched to the LCM (₹ lakh)" icon={IndianRupee} tone="gold"
+      subtitle="The LCM Total Loss Value for the period, apportioned to each hour by its trip shortfall against the shift benchmark"
       actions={
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
-          {exporting ? (() => {
-            // The saved file cannot ask the server for another tipper class,
-            // so it states the one the figures were priced at instead of
-            // showing a drop-down that would do nothing.
-            const t = c.tipper_classes.find((x) => x.id === (tipper ?? c.tipper_class?.id));
-            return t ? (
-              <span className="border border-border-light rounded-md px-2 py-1 bg-bg-base" title="Tipper class whose payload values a trip">
-                {t.label} · {t.payload_t} t
-              </span>
-            ) : null;
-          })() : (
-            <select value={tipper ?? c.tipper_class?.id ?? ""} onChange={(e) => setTipper(e.target.value ? Number(e.target.value) : undefined)}
-              className="border border-border-light rounded-md px-2 py-1 bg-bg-base" title="Tipper class whose payload values a trip">
-              {c.tipper_classes.map((t) => <option key={t.id} value={t.id}>{t.label} · {t.payload_t} t</option>)}
-            </select>
-          )}
-          {/* data-hm-* lets the saved HTML file switch these two itself
-              (HourlyMisSection's export); on the page they do nothing. */}
+          <span className="text-txt-muted">Controllable split</span>
+          {/* data-hm-* lets the saved HTML file switch this itself
+              (HourlyMisSection's export); on the page it does nothing. */}
           <div className="inline-flex rounded-md border border-border-light overflow-hidden">
-            <button type="button" onClick={() => setOreOnly(false)} className={`px-2 py-1 ${!oreOnly ? "bg-navy text-white" : "bg-bg-base"}`}
-              data-hm-set="ore=0" data-hm-base="px-2 py-1" data-hm-on="bg-navy text-white" data-hm-off="bg-bg-base">All trips at ore value</button>
-            <button type="button" onClick={() => setOreOnly(true)} className={`px-2 py-1 ${oreOnly ? "bg-navy text-white" : "bg-bg-base"}`}
-              data-hm-set="ore=1" data-hm-base="px-2 py-1" data-hm-on="bg-navy text-white" data-hm-off="bg-bg-base"
-              disabled={c.ore_share == null}>Ore share only</button>
+            {BASES.map((b) => (
+              <button key={b.id} type="button" onClick={() => setBasis(b.id)} disabled={!L.bases[b.id]}
+                className={`px-2 py-1 ${basis === b.id ? "bg-navy text-white" : "bg-bg-base"}`}
+                data-hm-set={`basis=${b.id}`} data-hm-base="px-2 py-1" data-hm-on="bg-navy text-white" data-hm-off="bg-bg-base">
+                {b.label}
+              </button>
+            ))}
           </div>
         </div>
       }>
-      {c.value_per_trip == null ? (
+      {!ok ? (
         <NoData>
-          The rupee value cannot be worked out for this period: {c.rate == null
-            ? <>the plan-weighted IBM ore rate is unavailable ({c.rate_error ?? c.rate_status ?? "no grade plan or bulletin"}).</>
-            : <>no active tipper class carries a payload.</>} The trip figures below are still right.
+          The rupee loss cannot be matched to the LCM for this period: {f.error ?? "the LCM has no loss value for it"}. The trip figures below are still right.
         </NoData>
       ) : (
         <div className="grid lg:grid-cols-[1fr_320px] gap-4">
-          <EChart option={option} height={240} />
+          <EChart option={option} height={250} />
           <div className="rounded-lg border border-border-light bg-bg-light p-3 text-[12px] text-txt-secondary space-y-1.5">
             <div className="font-semibold text-navy">Period summary</div>
-            <div className="text-[15px] font-bold text-navy">{inr(total)}</div>
-            <div>Trips lost: <b>{n0(f.trips_lost)}</b> ({f.hours_below} h below benchmark)</div>
-            <div>Per day: <b>{inr(val(f.value_per_day))}</b></div>
-            <div>Costing: {c.tipper_class?.payload_t} t × ₹{n0(c.rate)}/t = <b>₹{n0(c.value_per_trip)}</b> a trip{oreOnly && c.ore_share != null ? <> × ore share {pct(c.ore_share)}</> : null}</div>
-            <div className="text-[11px] text-txt-muted">{c.rate_source}{c.rate_stale ? " (last read copy)" : ""} · plan-weighted, as the LCM screen values ore</div>
+            <div className="text-[15px] font-bold text-navy">{lakh(L.total)}</div>
+            <div>= ₹{((L.total ?? 0) / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cr · matches the LCM Total Loss Value</div>
+            <div className="text-[11px] text-txt-muted">{n0(L.ore_loss_mt)} MT × ₹{n0(L.rate)}/MT</div>
+            <div>Controllable: <b>{lakh(B.c)}</b> ({pctOf(B.c)})</div>
+            <div>Non-controllable: <b>{lakh(B.n)}</b> ({pctOf(B.n)})</div>
+            <div>Per day: <b>{lakh(f.per_day)}</b></div>
+            <div>Trips short of benchmark: <b>{n0(f.trips_short)}</b></div>
+            <div className="text-[11px] text-txt-muted">{L.rate_source}{L.rate_stale ? " (last read copy)" : ""} · {B.label}</div>
           </div>
         </div>
       )}
@@ -234,9 +235,10 @@ export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper, ex
         <table className="w-full text-[12px]">
           <thead className="text-txt-muted text-left">
             <tr className="border-b border-border-light">
-              <th className="py-1.5 pr-3">Shift</th><th className="pr-3">Window</th><th className="pr-3 w-[34%]">Loss value</th>
+              <th className="py-1.5 pr-3">Shift</th><th className="pr-3">Window</th><th className="pr-3 w-[28%]">Loss value</th>
+              <th className="pr-3 text-right">Controllable</th><th className="pr-3 text-right">Non-controllable</th>
               <th className="pr-3 text-right">Trips lost</th><th className="pr-3 text-right">Hours below</th>
-              <th className="pr-3 text-right">Avg loss / evaluated hour</th><th className="text-right">Share</th>
+              <th className="text-right">Share</th>
             </tr>
           </thead>
           <tbody>
@@ -247,27 +249,32 @@ export function FinancialLoss({ d, v, oreOnly, setOreOnly, tipper, setTipper, ex
                 <td className="pr-3">
                   <div className="flex items-center gap-2">
                     <div className="h-2 rounded bg-gold/70" style={{ width: `${Math.max(2, (100 * (s.value ?? 0)) / maxVal)}%` }} />
-                    <b>{inr(val(s.value))}</b>
+                    <b>{lakh(s.value)}</b>
                   </div>
                 </td>
+                <td className="pr-3 text-right">{lakh(split(s)?.c)}</td>
+                <td className="pr-3 text-right">{lakh(split(s)?.n)}</td>
                 <td className="pr-3 text-right font-semibold">{n0(s.trips_lost)}</td>
                 <td className="pr-3 text-right">{s.hours_below} h</td>
-                <td className="pr-3 text-right">{inr(val(s.value_per_hour))}</td>
-                <td className="text-right font-semibold">{f.trips_lost ? pct(s.trips_lost / f.trips_lost) : "—"}</td>
+                <td className="text-right font-semibold">{pctOf(s.value)}</td>
               </tr>
             ))}
             <tr className="bg-bg-light font-semibold">
-              <td className="py-1.5 pr-3" colSpan={2}>Total controllable (weather-neutral)</td>
-              <td className="pr-3">{inr(total)}</td><td className="pr-3 text-right">{n0(f.trips_lost)}</td>
-              <td className="pr-3 text-right">{f.hours_below} h</td><td className="pr-3" /><td className="text-right">100%</td>
+              <td className="py-1.5 pr-3" colSpan={2}>Total{ok ? " — matches the LCM" : ""}</td>
+              <td className="pr-3">{lakh(ok ? f.shifts.reduce((a, s) => a + (s.value ?? 0), 0) : null)}</td>
+              <td className="pr-3 text-right">{lakh(ok ? f.shifts.reduce((a, s) => a + (split(s)?.c ?? 0), 0) : null)}</td>
+              <td className="pr-3 text-right">{lakh(ok ? f.shifts.reduce((a, s) => a + (split(s)?.n ?? 0), 0) : null)}</td>
+              <td className="pr-3 text-right">{n0(f.trips_short)}</td>
+              <td className="pr-3 text-right">{f.hours_below} h</td><td className="text-right">{ok ? "100%" : "—"}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <ChartNote
-        what={<>For every evaluated hour below its shift benchmark, the gap (benchmark − actual trips) is a lost trip, priced at the tipper payload (portal tipper class) × the plan-weighted IBM ore rate for the period. Rain{" "}
-          and, if selected, wet-ground hours are excluded — this is the controllable loss only. &ldquo;All trips at ore value&rdquo; is the IMS report&apos;s method; &ldquo;Ore share only&rdquo; scales it by the share of trips that were ore, because an OB trip does not carry ore value.</>}
-        now={<>{inr(total)} over {d.days.length} days — {n0(f.trips_lost)} trips in {f.hours_below} hours below benchmark.</>}
+        what={<>The total is taken from the LCM; it is <b>not</b> computed from trips. Each hour&apos;s shortfall (rain-excluded shift benchmark − actual trips) only decides how the LCM total is divided.
+          Rain and wet-ground hours share the LCM head &ldquo;{L.weather_head ?? "Rain & slippery problem"}&rdquo; ({lakh(L.weather)} over {n0(f.weather_gap)} trips short); every other short hour shares the balance ({n0(f.other_gap)} trips short).
+          The weather toggle at the top changes KAM ratings only, not the money.{L.cob ? <> Concentrate (COB) loss of {lakh(L.cob)} is outside the LCM Total Loss Value and is not included.</> : null}</>}
+        now={ok ? <>{lakh(L.total)} over {d.days.length} days — {n0(f.trips_short)} trips short in {f.hours_below} hours below benchmark.</> : undefined}
       />
     </Panel>
   );
