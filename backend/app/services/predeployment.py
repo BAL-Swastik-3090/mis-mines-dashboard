@@ -361,7 +361,52 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
         # The number worth a look every morning: how many machines the sheet
         # and the handover describe differently.
         "disagreements": sum(1 for m in machines if m["disagrees"]),
+        # WHAT IS NOT HERE, AND WHY. 19 of 98 machines are missing from this
+        # sheet and the sheet has never said so. A supervisor who knows the
+        # mine has 44 tippers and counts 33 has to go and find out where the
+        # other eleven went; said here, that is a sentence instead of an
+        # afternoon.
+        "excluded": _excluded(db),
     }
+
+
+def _excluded(db: Session) -> dict:
+    """The machines the sheet leaves out, grouped by the stage that left them.
+
+    Read from the register rather than inferred from what the sheet query
+    dropped, so it stays right if the setting changes under it.
+    """
+    live = in_service(db)
+    rows = db.execute(text("""
+        SELECT a.status, a.fleet_code, a.nickname, t.name AS type_name
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+         WHERE a.status <> ALL(:live)
+         ORDER BY a.status, a.fleet_code
+    """), {"live": list(live)}).mappings().all()
+
+    groups: dict[str, list] = {}
+    for r in rows:
+        groups.setdefault(r["status"], []).append({
+            "fleet_code": r["fleet_code"], "nickname": r["nickname"],
+            "type_name": r["type_name"]})
+    return {
+        "total": len(rows),
+        "stages": [{"code": code, "label": STAGE_WORDS.get(code, code.title()),
+                    "machines": len(items), "items": items}
+                   for code, items in sorted(
+                       groups.items(), key=lambda kv: -len(kv[1]))],
+    }
+
+
+# The register's words as the mine says them, so a footer reads as a sentence
+# rather than as database constants shouted at somebody.
+STAGE_WORDS = {
+    "ACTIVE": "working", "MAINTENANCE": "in the workshop",
+    "STANDBY": "on standby", "IDLE": "idle", "OFF_ROAD": "off road",
+    "CANNIBALISED": "cannibalised", "SCRAPPED": "scrapped",
+    "DISPOSED": "disposed of",
+}
 
 
 UNLABELLED = "__none__"

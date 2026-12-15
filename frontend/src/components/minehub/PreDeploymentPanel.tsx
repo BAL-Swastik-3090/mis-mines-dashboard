@@ -136,6 +136,14 @@ interface Sheet {
   // rows of zero — a table of empty rows reads as a broken table.
   unused_labels: string[];
   disagreements: number;
+  excluded?: {
+    total: number;
+    stages: {
+      code: string; label: string; machines: number;
+      items: { fleet_code: string | null; nickname: string | null;
+               type_name: string | null }[];
+    }[];
+  };
 }
 
 const SHIFTS = ["A", "B", "C", "GENERAL"];
@@ -276,6 +284,7 @@ export default function PreDeploymentPanel() {
   }
 
   const [tuning, setTuning] = useState(false);
+  const [showLeftOut, setShowLeftOut] = useState(false);
 
   async function declareMany(said: Declaration, reason: string, when?: string) {
     if (chosen.length === 0) return;
@@ -399,6 +408,52 @@ export default function PreDeploymentPanel() {
             />
           ))}
         </div>
+
+        {/* WHAT IS NOT IN THOSE BOXES, UNDER THOSE BOXES. A supervisor who
+            knows the mine has 44 tippers and counts 33 has to go and find out
+            where the other eleven went. Said here it is a sentence; the Stages
+            button beside it is where the rule lives, so the next question has
+            somewhere to go. */}
+        {(sheet?.excluded?.total ?? 0) > 0 && (
+          <div className="px-4 pb-3 -mt-1">
+            <button
+              type="button"
+              onClick={() => setShowLeftOut((v) => !v)}
+              className="text-[11px] text-txt-muted hover:text-txt-secondary
+                         text-left"
+            >
+              <span className="tabular-nums font-medium">
+                {sheet!.excluded!.total}
+              </span>{" "}
+              machine{sheet!.excluded!.total === 1 ? "" : "s"} not counted above —{" "}
+              {sheet!.excluded!.stages
+                .map((g) => `${g.machines} ${g.label}`)
+                .join(", ")}
+              <span className="text-txt-light">
+                {" "}· {showLeftOut ? "hide" : "which ones?"}
+              </span>
+            </button>
+            {showLeftOut && (
+              <div className="mt-1.5 space-y-1">
+                {sheet!.excluded!.stages.map((g) => (
+                  <div key={g.code} className="text-[11px] flex gap-2">
+                    <span className="text-txt-muted w-[7.5rem] shrink-0">
+                      {g.label}
+                    </span>
+                    <span className="text-txt-secondary">
+                      {g.items.map((x) => x.fleet_code || x.nickname || "—")
+                        .join(", ")}
+                    </span>
+                  </div>
+                ))}
+                <p className="text-[10.5px] text-txt-light pt-0.5">
+                  These stages are not on the sheet. Stages, above, is where
+                  that is decided.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
       </Card>
 
       {/* ── by what the machines ARE ────────────────────────────────────── */}
