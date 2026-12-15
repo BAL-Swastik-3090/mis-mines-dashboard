@@ -349,16 +349,6 @@ export default function PreDeploymentPanel() {
                 className={inputClass + " !w-[10.5rem] flex-none"}
                 aria-label="Which day"
               />
-              <button
-                type="button"
-                onClick={() => setTuning(true)}
-                title="Which stages this sheet carries"
-                aria-label="Which stages this sheet carries"
-                className="p-1.5 rounded-md text-txt-muted hover:text-txt-primary
-                           hover:bg-surface-sunken flex-none"
-              >
-                <Settings2 className="w-4 h-4" />
-              </button>
               <div className="flex flex-wrap gap-1">
                 {SHIFTS.map((s) => (
                   <button
@@ -372,6 +362,13 @@ export default function PreDeploymentPanel() {
                   </button>
                 ))}
               </div>
+              {/* A bare icon was there first and could not be found: small,
+                  grey, unlabelled, wedged between the date and the shifts.
+                  Next to Excel, in the same clothes, with the word on it. */}
+              <Button variant="secondary" onClick={() => setTuning(true)}
+                title="Choose which register stages this sheet asks about">
+                <Settings2 className="w-3.5 h-3.5" /> Stages
+              </Button>
               <Button
                 variant="secondary"
                 onClick={() => {
