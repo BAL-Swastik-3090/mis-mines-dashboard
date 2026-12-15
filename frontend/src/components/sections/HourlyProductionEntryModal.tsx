@@ -7,6 +7,7 @@ import FormShell from "@/components/ui/FormShell";
 import { useAuth } from "@/contexts/useAuth";
 import HourlyAddColumnDialog, { type Cat, type Loc, type Mat } from "./HourlyAddColumnDialog";
 import HourlyColumnsPanel from "./HourlyColumnsPanel";
+import HourlyGridEntry, { type GridDay } from "./HourlyGridEntry";
 
 /**
  * One day of the mine's hourly production report — AS THE MINE'S SHEET.
@@ -52,6 +53,8 @@ interface Point {
   location_name?: string | null; mrl?: string | null; material_name?: string | null;
 }
 interface DayForm {
+  /** "grid": the fixed locations x materials form (migration 205); "sheet": the earlier sheet. */
+  layout?: "grid" | "sheet";
   date: string; entered: boolean; last_edited_by: string | null; last_edited_at: string | null;
   slots: Slot[]; points: Point[];
   locations?: Loc[]; materials?: Mat[]; categories?: Cat[];
@@ -349,20 +352,15 @@ export default function HourlyProductionEntryModal({
 
   if (!open) return null;
 
-  /* ── look: Excel's gridlines, a green outline on the cell you are in ── */
-  const gl = "border-r border-b border-[#d4d4d4]";
-  const inp = "w-full h-full bg-transparent px-1 py-[3px] outline-none focus:bg-white focus:outline-2 focus:outline-[#217346] focus:-outline-offset-2 disabled:text-txt-secondary";
-  // The sheet's header row: bold, centred, on the light blue the mine uses.
-  const headCls = "sticky top-0 z-20 bg-[#9bc2e6] border-r border-b border-[#7f9db9] align-middle text-center font-bold text-[#0b2545]";
-
-  return (
-    <FormShell inline={inline} maxW="max-w-7xl" label="Enter hourly production" onClose={onClose}>
+  const isGrid = q.data?.layout === "grid";
+  const toolbarEl = (
+    <>
       {/* ── toolbar ──────────────────────────────────────────────────────── */}
       <div className="px-4 py-2.5 border-b border-border-light flex items-center gap-2 flex-wrap">
         <Clock size={15} className="text-accent" />
         <span className="font-condensed font-bold text-[13px] text-navy tracking-widest uppercase">Enter Hourly Production</span>
         <div className="ml-auto flex items-center gap-2">
-          {canManage && (
+          {canManage && !isGrid && (
             <button type="button" onClick={() => setShowColumns((v) => !v)} aria-expanded={showColumns}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-white text-[12px]
                                font-semibold text-navy hover:bg-bg-section">
@@ -383,7 +381,10 @@ export default function HourlyProductionEntryModal({
           )}
         </div>
       </div>
-
+    </>
+  );
+  const historyEl = (
+    <>
       {showHistory && (
         <div className="px-4 py-2.5 border-b border-border-light bg-bg-section/40">
           {hist.isLoading ? (
@@ -410,6 +411,32 @@ export default function HourlyProductionEntryModal({
           )}
         </div>
       )}
+    </>
+  );
+
+  if (isGrid && q.data) {
+    return (
+      <FormShell inline={inline} maxW="max-w-7xl" label="Enter hourly production" onClose={onClose}>
+        {toolbarEl}
+        {historyEl}
+        <HourlyGridEntry
+          data={q.data as unknown as GridDay} day={day} setDay={setDay} canEdit={canEdit} inline={inline} onClose={onClose}
+          onSaved={async () => { await q.refetch(); if (showHistory) await hist.refetch(); await onSaved(); }}
+        />
+      </FormShell>
+    );
+  }
+
+  /* ── look: Excel's gridlines, a green outline on the cell you are in ── */
+  const gl = "border-r border-b border-[#d4d4d4]";
+  const inp = "w-full h-full bg-transparent px-1 py-[3px] outline-none focus:bg-white focus:outline-2 focus:outline-[#217346] focus:-outline-offset-2 disabled:text-txt-secondary";
+  // The sheet's header row: bold, centred, on the light blue the mine uses.
+  const headCls = "sticky top-0 z-20 bg-[#9bc2e6] border-r border-b border-[#7f9db9] align-middle text-center font-bold text-[#0b2545]";
+
+  return (
+    <FormShell inline={inline} maxW="max-w-7xl" label="Enter hourly production" onClose={onClose}>
+      {toolbarEl}
+      {historyEl}
 
       {showColumns && canManage && (
         <HourlyColumnsPanel onChanged={async () => { await q.refetch(); }} />
