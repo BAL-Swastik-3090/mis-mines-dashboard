@@ -1270,8 +1270,8 @@ def stage_reasons(stage: str | None = Query(None), include_retired: bool = False
         SELECT stage_reason_id, stage, code, label, expects_return,
                is_system, is_active, sort_order
           FROM asset_stage_reason
-         WHERE (:stage IS NULL OR stage = :stage)
-           AND (is_active OR :all)
+         WHERE (CAST(:stage AS text) IS NULL OR stage = CAST(:stage AS text))
+           AND (is_active OR CAST(:all AS boolean))
          ORDER BY stage, sort_order, label
     """), {"stage": stage, "all": include_retired}).mappings().all()
     by_stage: dict[str, list] = {}
