@@ -6,7 +6,7 @@
  * computed on the server (services/hourly_mis.py) from what the Daily Entry
  * Hub's Hourly Production form stores, for whatever period is chosen. The
  * browser only switches between the two weather allowances (both are sent)
- * and the two ways of pricing a lost trip.
+ * and the two ways the LCM splits its loss into controllable and not.
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -15,7 +15,7 @@ import api from "@/lib/api";
 import { useDateFilter } from "@/contexts/useDateFilter";
 import { Alert, Chip, PageHeader, StatBar } from "@/components/minehub/ui";
 import { NoData, Panel } from "@/components/sixsigma/shared";
-import type { HourlyMisResponse, Mode, View } from "@/components/hourlymis/types";
+import type { Basis, HourlyMisResponse, Mode, View } from "@/components/hourlymis/types";
 import { dd, n0, n1, pct } from "@/components/hourlymis/shared";
 import { DayChart, FinancialLoss, HourProfile, ShiftPanel } from "@/components/hourlymis/Charts";
 import { Insights, KamConsistency, KamScorecard, LossCauses } from "@/components/hourlymis/Tables";
@@ -37,11 +37,11 @@ const MODES: { id: Mode; label: string }[] = [
  * THE SAVED FILE KEEPS ITS SWITCHES WORKING.
  *
  * The export is a copy of the page, and a copy has no React behind it: the
- * weather-allowance switch and "All trips / Ore share only" would arrive
+ * weather-allowance switch and the LCM "Controllable split" would arrive
  * looking live and doing nothing. Both are choices between figures the page
- * already has (the server sends both weather views; ore share is a multiplier),
+ * already has (the server sends both weather views and both LCM splits),
  * so while exporting the page draws EVERY variant, each wrapped in
- * data-hm-when="mode=…" / "ore=…", and this script — carried into the file
+ * data-hm-when="mode=…" / "basis=…", and this script — carried into the file
  * inside the section — shows the chosen one and swaps on click. Buttons name
  * what they set in data-hm-set and their classes in data-hm-base/on/off.
  *
@@ -102,13 +102,12 @@ export default function HourlyMisSection() {
   const from = pinned?.from ?? gFrom;
   const to = pinned?.to ?? gTo;
   const [mode, setMode] = useState<Mode>("R");
-  const [oreOnly, setOreOnly] = useState(false);
-  const [tipper, setTipper] = useState<number | undefined>(undefined);
+  const [basis, setBasis] = useState<Basis>("cards");
 
   const q = useQuery<HourlyMisResponse>({
-    queryKey: ["hourly-mis", from, to, tipper ?? ""],
+    queryKey: ["hourly-mis", from, to],
     queryFn: async () =>
-      (await api.get("/hourly-mis", { params: { from_date: from, to_date: to, tipper_class_id: tipper }, timeout: 120000 })).data,
+      (await api.get("/hourly-mis", { params: { from_date: from, to_date: to }, timeout: 120000 })).data,
     staleTime: 5 * 60 * 1000,
     placeholderData: (prev) => prev,
   });
@@ -159,13 +158,12 @@ export default function HourlyMisSection() {
   const oreMaterials = d?.categories.filter((c) => c.code === "ORE").flatMap((c) => c.materials) ?? [];
   const best = d?.day_totals.length ? d.day_totals.reduce((a, x) => (x.total > a.total ? x : a), d.day_totals[0]) : null;
 
-  // The ore-share variants the export carries: both when ore share is known,
-  // otherwise only "all trips" (the page disables the other button then too).
-  const oreChoices: boolean[] = exporting
-    ? (d?.costing.ore_share != null ? [false, true] : [false])
-    : [oreOnly];
-  const oreWrap = (o: boolean, node: React.ReactNode) =>
-    exporting ? <div key={o ? "ore" : "all"} data-hm-when={`ore=${o ? 1 : 0}`}>{node}</div> : node;
+  // The LCM-split variants the export carries: every split the LCM gave.
+  const basisChoices: Basis[] = exporting
+    ? (["cards", "matrix"] as Basis[]).filter((b) => d?.loss.lcm.bases?.[b])
+    : [basis];
+  const basisWrap = (b: Basis, node: React.ReactNode) =>
+    exporting ? <div key={b} data-hm-when={`basis=${b}`}>{node}</div> : node;
 
   // Everything that depends on the weather view, for one view.
   const renderView = (m: Mode, vv: View) => {
@@ -185,7 +183,7 @@ export default function HourlyMisSection() {
           { label: "Rain hours lost", value: `${vv.kpi.rain_hours} h`, icon: CloudRain, tone: "sky",
             hint: `${vv.kpi.hours ? pct(vv.kpi.rain_hours / vv.kpi.hours) : "—"} of ${vv.kpi.hours} h · ≈${n0(vv.kpi.rain_trips_lost)} trips · ${vv.kpi.wet_hours} wet-ground h` },
           { label: "Controllable idle hours", value: `${vv.kpi.idle_hours} h`, icon: Timer, tone: "rose",
-            hint: "zero-trip hours not due to weather" },
+            hint: "zero-trip hours not due to rain" },
         ]} />
 
         <div className="grid xl:grid-cols-[1.4fr_1fr_1fr] gap-4">
@@ -194,8 +192,8 @@ export default function HourlyMisSection() {
           <HourProfile d={d!} v={vv} />
         </div>
 
-        {oreChoices.map((o) => oreWrap(o,
-          <FinancialLoss key={o ? "ore" : "all"} d={d!} v={vv} oreOnly={o} setOreOnly={setOreOnly} tipper={tipper} setTipper={setTipper} exporting={exporting} />,
+        {basisChoices.map((b) => basisWrap(b,
+          <FinancialLoss key={b} d={d!} basis={b} setBasis={setBasis} />,
         ))}
 
         <div className="grid 2xl:grid-cols-[1.7fr_1fr] gap-4">
@@ -206,16 +204,14 @@ export default function HourlyMisSection() {
         <Heatmap d={d!} v={vv} mode={m} />
 
         <div className="grid xl:grid-cols-2 gap-4">
-          {/* The extra column wrapper only in the file, where both ore variants
+          {/* The extra column wrapper only in the file, where both LCM splits
               share the cell; on the page the panel stays a direct grid item. */}
           {exporting ? (
             <div className="space-y-4">
-              {oreChoices.map((o) => oreWrap(o,
-                <LossCauses key={o ? "ore" : "all"} d={d!} v={vv} mode={m} oreShare={o ? (d!.costing.ore_share ?? 0) : 1} />,
-              ))}
+              {basisChoices.map((b) => basisWrap(b, <LossCauses key={b} d={d!} basis={b} />))}
             </div>
           ) : (
-            <LossCauses d={d!} v={vv} mode={m} oreShare={oreOnly ? (d!.costing.ore_share ?? 0) : 1} />
+            <LossCauses d={d!} basis={basis} />
           )}
           <KamConsistency d={d!} v={vv} />
         </div>
@@ -327,6 +323,7 @@ export default function HourlyMisSection() {
                   <span className="text-txt-muted"> · owner: {c.owner}</span>
                   {c.weather === "R" && <span className="ml-1 text-[10.5px] px-1.5 rounded bg-sky-bg text-sky">excluded in both views</span>}
                   {c.weather === "RW" && <span className="ml-1 text-[10.5px] px-1.5 rounded bg-amber-bg text-amber">excluded in rain + wet view</span>}
+                  {c.kind === "non_controllable" && <span className="ml-1 text-[10.5px] px-1.5 rounded bg-amber-bg text-amber">valued as LCM non-controllable</span>}
                 </li>
               ))}
             </ol>
@@ -339,7 +336,7 @@ export default function HourlyMisSection() {
           {/* The file's own switch — see SWITCH_SCRIPT. Rendered only while
               the export is being captured; inert on the page. */}
           {exporting && (
-            <div hidden data-hm-state={`mode=${mode};ore=${oreOnly ? 1 : 0}`}
+            <div hidden data-hm-state={`mode=${mode};basis=${basis}`}
               dangerouslySetInnerHTML={{ __html: `<script>${SWITCH_SCRIPT}</script>` }} />
           )}
         </>

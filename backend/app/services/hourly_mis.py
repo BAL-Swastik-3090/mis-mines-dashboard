@@ -13,14 +13,18 @@ which was computed once by hand for 01-20 Nov 2026. Here it runs for
 whatever period is asked.
 
 ── WHAT IS READ FROM ELSEWHERE, AND WHY ────────────────────────────────────
-  * The rupee value of a lost trip = tipper payload x IBM ore rate.
-      payload   minehub.tipper_class (the portal's tipper classes; the
-                smallest active class unless another is asked for).
-      IBM rate  the plan-weighted IBM rate the LCM screen values ore at:
-                lcm._grade_plan (the grade plan -- planning data, MySQL)
-                weighted over ibm_rates.rates_for (minehub.mineral_price).
-    Nothing is typed in: a class or a bulletin that is missing leaves the
-    rupee figures blank and says why.
+  * The rupee loss is the LCM's, not computed here ("LCM matched", the IMS
+    department's revision of Dec 2026). For the same window:
+      total     the LCM Total Loss Value (lcm.get_lcm -- ore deviation x the
+                plan-weighted IBM rate), COB excluded as the LCM excludes it;
+      split     controllable / non-controllable, two ways: the LCM page's
+                headline cards (lcm.get_lcm totals) or its loss-head rows
+                (lcm.get_loss_structure, the KAM structure);
+      weather   the LCM head "Rain & slippery problem" (loss column
+                rain_slippery) from the loss-head rows.
+    The hourly form only DIVIDES that total: each hour's trip shortfall against
+    the rain-excluded shift benchmark decides its share (see _loss). An LCM that
+    cannot be read leaves the rupee figures blank and says why.
 
 ── THE METHOD (the IMS report's, kept as it was) ───────────────────────────
   * Weather hours are removed before anyone is rated. "R" removes rain hours;
@@ -37,10 +41,15 @@ whatever period is asked.
     first match wins. The rules are written out on the page.
   * Mid-day relay slots (shift_group MID) count in the mine's totals but are
     attributed to no KAM, as the sheet does.
+  * The weather toggle changes the KAM rating only (benchmark, rate, profile,
+    index, score). Rain-hours lost, controllable idle hours, the causes of lost
+    trips and the money are always on the rain-excluded basis, so the two views
+    never disagree about what was lost.
 """
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from collections import defaultdict
@@ -73,10 +82,10 @@ TREND_EPS = 0.03
 # never charged to anyone; wet ground before the road rules so "slippery haul
 # road" is ground, not road. Each rule is shown on the page as written here.
 CAUSES: list[dict[str, Any]] = [
-    {"key": "Rain", "weather": "R", "owner": "Non-controllable",
+    {"key": "Rain", "weather": "R", "lcm": "weather", "owner": "Non-controllable",
      "desc": "Rain, storm or heavy wind",
      "pattern": r"\brain|\bstorm|\bstrom\b|heavy wind"},
-    {"key": "Wet ground", "weather": "RW", "owner": "Mine planning",
+    {"key": "Wet ground", "weather": "RW", "lcm": "weather", "owner": "Mine planning",
      "desc": "Slippery / muddy ground after rain",
      "pattern": r"slipp|mudd|\bdew\b|\bwet\b|water ?logg"},
     {"key": "Illumination", "owner": "Electrical",
@@ -94,13 +103,20 @@ CAUSES: list[dict[str, Any]] = [
     {"key": "Dump / Haul road", "owner": "Mine planning",
      "desc": "Dump jam / congestion, long reverse, narrow or blocked road",
      "pattern": r"dump|\bjam|congest|long reverse|haul ?road|narrow|road (?:clean|mainten)|unloading"},
-    {"key": "Planned break", "owner": "KAM - shift management",
+    {"key": "Planned break", "lcm": "non_controllable", "owner": "KAM - shift management",
      "desc": "Tiffin, snacks, tea break",
      "pattern": r"tiffin|tiffine|snack|sancks|\btea\b|break\b"},
 ]
 OTHER = {"key": "Other", "owner": "-", "desc": "A remark that names none of the above"}
 UNREPORTED = {"key": "Unreported", "owner": "KAM - reporting", "desc": "Below benchmark with no remark recorded"}
 _COMPILED = [(c, re.compile(c["pattern"], re.I)) for c in CAUSES]
+# How each cause is valued against the LCM. "weather" shares the LCM head
+# "Rain & slippery problem"; "non_controllable" shares the LCM's other
+# non-controllable heads (tiffin, safety talk, PM, blasting, restriction);
+# everything else -- Other and Unreported included -- is controllable.
+LCM_CLASS = {c["key"]: c.get("lcm", "controllable") for c in CAUSES}
+# The LCM loss column whose value is the weather loss.
+LCM_WEATHER_COLUMN = "rain_slippery"
 
 
 def classify(remark: str | None) -> str:
@@ -148,37 +164,64 @@ def data_range(pg: Session) -> dict:
             "last": r["last"].isoformat() if r["last"] else None}
 
 
-def _tipper_classes(pg: Session) -> list[dict]:
-    return _rows(pg, """
-        SELECT tipper_class_id, code, label, payload_t, effective_cum
-          FROM minehub.tipper_class WHERE is_active ORDER BY effective_cum, tipper_class_id""")
+_LCM_CACHE: dict[tuple, tuple[float, dict]] = {}
+# The LCM reads the shift logs, the plan and SAP for the window (~10 s), and
+# moves only as those are filed, so it is held for half an hour.
+_LCM_TTL = 30 * 60
 
 
-_RATE_CACHE: dict[tuple, tuple[float, dict]] = {}
-_RATE_TTL = 6 * 3600
+def _lakh(rupees: float | None) -> float | None:
+    return None if rupees is None else round(float(rupees) / 1e5, 2)
 
 
-def _ore_rate(db: Session | None, fd: date, td: date) -> dict:
-    """The plan-weighted IBM ore rate for the period, as the LCM screen has it."""
+def _lcm_figures(db: Session | None, fd: date, td: date) -> dict:
+    """The LCM's own loss figures for the window, in rupees lakh.
+
+    Read through the LCM service itself, so this page and the LCM page answer
+    one window with one number. Nothing here is computed from trips.
+    """
     key = (fd, td)
-    hit = _RATE_CACHE.get(key)
-    if hit and time.time() - hit[0] < _RATE_TTL:
+    hit = _LCM_CACHE.get(key)
+    if hit and time.time() - hit[0] < _LCM_TTL:
         return hit[1]
     try:
-        from app.services import ibm_rates, lcm
+        from app.services import lcm
         if db is None:
             raise RuntimeError("the planning database is not configured")
-        grade_qty = lcm._grade_plan(db, fd, td)
-        costing = lcm._weighted_rate(grade_qty, ibm_rates.rates_for(td))
-        out = {"rate": costing.get("weighted_rate"), "status": costing.get("status"),
-               "source": costing.get("source"), "period": costing.get("rate_period"),
-               "stale": costing.get("rate_is_stale"), "breakdown": costing.get("breakdown"),
-               "error": None}
-    except Exception as e:   # a costing that cannot be read leaves rupees blank, never invented
-        logger.warning("hourly MIS: ore rate unavailable: %s", e)
-        out = {"rate": None, "status": "unavailable", "source": None, "period": None,
-               "stale": False, "breakdown": [], "error": str(e)}
-    _RATE_CACHE[key] = (time.time(), out)
+        base = lcm.get_lcm(db, fd, td)
+        struct = lcm.get_loss_structure(db, fd, td)
+        t, root, c = base["totals"], struct["root"], base["costing"]
+        if c.get("weighted_rate") is None or t.get("loss_amount") is None:
+            raise RuntimeError(f"the LCM has no IBM rate for this period ({c.get('status') or 'no rate'})")
+        heads = [{"label": h["loss_description"], "type": h["loss_type"], "column": h["column"],
+                  "value": h["value_lacs"]}
+                 for h in root["loss_heads"] if h.get("column") and h.get("value_lacs")]
+        weather = next((h for h in heads if h["column"] == LCM_WEATHER_COLUMN), None)
+        out = {
+            "status": "ok", "error": None,
+            "total": _lakh(t["loss_amount"]),
+            "ore_loss_mt": base["basis"]["ore_deviation"],
+            "rate": c.get("weighted_rate"), "rate_source": c.get("source"),
+            "rate_period": c.get("rate_period"), "rate_stale": c.get("rate_is_stale"),
+            "weather": weather["value"] if weather else 0.0,
+            "weather_head": weather["label"] if weather else None,
+            "cob": (root.get("cob") or {}).get("value_lacs"),
+            "bases": {
+                "cards": {"label": "LCM headline cards",
+                          "c": _lakh(t["controllable_loss_amount"]),
+                          "n": _lakh(t["non_controllable_loss_amount"])},
+                "matrix": {"label": "LCM loss-head rows",
+                           "c": root["controllable"]["value_lacs"],
+                           "n": root["non_controllable"]["value_lacs"]},
+            },
+            "heads": heads,
+        }
+    except Exception as e:   # an LCM that cannot be read leaves rupees blank, never invented
+        logger.warning("hourly MIS: LCM unavailable: %s", e)
+        out = {"status": "unavailable", "error": str(e), "total": None, "bases": {}, "heads": [],
+               "weather": None, "weather_head": None, "cob": None, "ore_loss_mt": None,
+               "rate": None, "rate_source": None, "rate_period": None, "rate_stale": None}
+    _LCM_CACHE[key] = (time.time(), out)
     return out
 
 
@@ -247,15 +290,21 @@ def _build_hours(slots: list[dict], trips: list[dict], notes: list[dict]):
     return hourly, rows, mid, days, cats
 
 
+def _bench(rows: list[dict], excluded) -> dict[str, float]:
+    """Mine-average trips per evaluated hour, per shift."""
+    out: dict[str, float] = {}
+    for s in SHIFTS:
+        a = [x["t"] for x in rows if x["s"] == s and not excluded(x)]
+        out[s] = (sum(a) / len(a)) if a else 0.0
+    return out
+
+
 def _view(rows: list[dict], days: list[date], mid: dict, mode: str, cats: dict,
-          value_per_trip: float | None, ore_share: float | None) -> dict:
+          bench_r: dict[str, float]) -> dict:
     wx = lambda x: _is_weather(x["cause"], mode)   # noqa: E731
     ev = [x for x in rows if not wx(x)]
 
-    bench: dict[str, float] = {}
-    for s in SHIFTS:
-        a = [x["t"] for x in ev if x["s"] == s]
-        bench[s] = (sum(a) / len(a)) if a else 0.0
+    bench = _bench(rows, wx)
     mine_rate = (sum(x["t"] for x in ev) / len(ev)) if ev else 0.0
 
     # ── KAMs ──
@@ -358,7 +407,10 @@ def _view(rows: list[dict], days: list[date], mid: dict, mode: str, cats: dict,
         shifts.append({"shift": s, "trips": sum(x["t"] for x in a), "hours": len(a),
                        "rain_hours": sum(1 for x in a if x["cause"] == "Rain"),
                        "weather_hours": sum(1 for x in a if wx(x)),
-                       "rate": _r(bench[s]), "idle_hours": sum(1 for x in e if x["t"] == 0),
+                       "rate": _r(bench[s]),
+                       # Not due to RAIN, in both views: a wet-ground hour with
+                       # no trips is still an idle hour somebody can act on.
+                       "idle_hours": sum(1 for x in a if x["t"] == 0 and x["cause"] != "Rain"),
                        "best_kam": best[0][0] if best else None,
                        "best_rate": _r(best[0][1]) if best else None})
     ab = [r["rate"] for r in shifts if r["shift"] in ("A", "B") and r["rate"]]
@@ -370,52 +422,6 @@ def _view(rows: list[dict], days: list[date], mid: dict, mode: str, cats: dict,
     for h in sorted({x["h"] for x in rows}):
         a = [x["t"] for x in ev if x["h"] == h]
         prof.append({"h": h, "avg": _r(sum(a) / len(a)) if a else None, "n": len(a)})
-
-    # ── where trips were lost ──
-    g: dict[str, dict] = {}
-    for x in rows:
-        b = bench[x["s"]]
-        if x["t"] >= b:
-            continue
-        if x["cause"] == "Rain":
-            c, w = "Rain", True
-        elif wx(x):
-            c, w = "Wet ground", True
-        else:
-            c, w = x["cause"] or "Unreported", False
-        o = g.setdefault(c, {"cause": c, "hours": 0, "gap": 0.0, "weather": w})
-        o["hours"] += 1
-        o["gap"] += b - x["t"]
-    meta = {c["key"]: c for c in CAUSES + [OTHER, UNREPORTED]}
-    causes = sorted(g.values(), key=lambda o: (o["weather"], -o["gap"]))
-    for o in causes:
-        o["gap"] = _r(o["gap"], 1)
-        o["owner"] = meta.get(o["cause"], {}).get("owner", "-")
-        o["desc"] = meta.get(o["cause"], {}).get("desc", o["cause"])
-        o["value"] = _r(o["gap"] * value_per_trip, 0) if value_per_trip else None
-    ctrl = sum(o["gap"] for o in causes if not o["weather"])
-    rain_gap = sum(o["gap"] for o in causes if o["cause"] == "Rain")
-    wet_gap = sum(o["gap"] for o in causes if o["cause"] == "Wet ground" and o["weather"])
-
-    # ── financial: controllable shortfall valued ──
-    fin_shifts = []
-    for s in SHIFTS:
-        hrs = [x for x in ev if x["s"] == s]
-        gaps = [{"d": x["d"].isoformat(), "h": x["h"], "kam": x["kam"], "cause": x["cause"] or "Unreported",
-                 "gap": _r(bench[s] - x["t"], 1)} for x in hrs if bench[s] - x["t"] > 0]
-        tl = sum(gp["gap"] for gp in gaps)
-        fin_shifts.append({"shift": s, "trips_lost": _r(tl, 1), "hours_below": len(gaps), "hours": len(hrs),
-                           "value": _r(tl * value_per_trip, 0) if value_per_trip else None,
-                           "value_per_hour": _r(tl * value_per_trip / len(hrs), 0) if value_per_trip and hrs else None,
-                           "top_hours": sorted(gaps, key=lambda gp: -gp["gap"])[:10]})
-    tot_lost = sum(f["trips_lost"] for f in fin_shifts)
-    tot_below = sum(f["hours_below"] for f in fin_shifts)
-    financial = {
-        "shifts": fin_shifts, "trips_lost": _r(tot_lost, 1), "hours_below": tot_below,
-        "value": _r(tot_lost * value_per_trip, 0) if value_per_trip else None,
-        "value_per_day": _r(tot_lost * value_per_trip / len(days), 0) if value_per_trip and days else None,
-        "ore_share_value": _r(tot_lost * value_per_trip * ore_share, 0) if value_per_trip and ore_share is not None else None,
-    }
 
     # ── KPIs ──
     cat_tot: dict[int, int] = defaultdict(int)
@@ -434,18 +440,130 @@ def _view(rows: list[dict], days: list[date], mid: dict, mode: str, cats: dict,
         "by_category": {str(c): v for c, v in cat_tot.items()},
         "mine_rate": _r(mine_rate), "rain_hours": len(rain_h), "wet_hours": len(wet_h),
         "hours": len(rows),
-        "rain_trips_lost": _r(sum(max(0.0, bench[x["s"]] - x["t"]) for x in rain_h), 0),
+        # Against the RAIN-excluded benchmark in both views: the weather
+        # toggle changes the KAM rating, not what was lost.
+        "rain_trips_lost": _r(sum(max(0.0, bench_r[x["s"]] - x["t"]) for x in rain_h), 0),
         "wet_avg_rate": _r(sum(x["t"] for x in wet_h) / len(wet_h)) if wet_h else None,
-        "idle_hours": sum(1 for x in ev if x["t"] == 0),
+        "idle_hours": sum(1 for x in rows if x["t"] == 0 and x["cause"] != "Rain"),
     }
 
     return {"benchmark": {s: _r(v) for s, v in bench.items()}, "kpi": kpi, "kams": kams,
-            "weeks": weeks, "shifts": shifts, "night_gap_pct": night_gap, "hour_profile": prof,
-            "causes": causes, "controllable_gap": _r(ctrl, 1), "rain_gap": _r(rain_gap, 1),
-            "wet_gap": _r(wet_gap, 1), "financial": financial}
+            "weeks": weeks, "shifts": shifts, "night_gap_pct": night_gap, "hour_profile": prof}
 
 
-def _insights(v: dict, alt: dict, day_tot: list[dict], hours: list[dict]) -> list[dict]:
+def _foot(vals: list[float], total: float, dp: int) -> list[float]:
+    """Round shares so they add to the rounded total exactly (largest remainder).
+
+    The IMS sheet's rounding, so every printed column foots to the LCM figure
+    printed under it."""
+    k = 10 ** dp
+    t = math.floor(total * k + 0.5)
+    s = sum(vals) or 1.0
+    raw = [v / s * t for v in vals]
+    out = [math.floor(v) for v in raw]
+    rem = t - sum(out)
+    for i in sorted(range(len(raw)), key=lambda i: -(raw[i] - out[i]))[:max(rem, 0)]:
+        out[i] += 1
+    return [v / k for v in out]
+
+
+LOSS_KINDS = ("controllable", "non_controllable", "weather")
+
+
+def _loss(rows: list[dict], days: list[date], bench_r: dict[str, float], lcm: dict) -> dict:
+    """Trips lost and the LCM's rupee loss, hour by hour — "LCM matched".
+
+    The same in both weather views (the toggle changes KAM rating only):
+      shortfall(hour) = rain-excluded shift benchmark - trips, floor 0, for
+                        every hour, weather hours included;
+      a rain or wet-ground hour shares the LCM head "Rain & slippery problem"
+                        in proportion to its shortfall;
+      every other hour shares the LCM controllable value, and the rest of the
+                        LCM total, in proportion to its shortfall.
+    So the rupees always add to the LCM Total Loss Value; the hourly form only
+    decides where in the day and the shift it fell."""
+    H = []
+    for x in rows:
+        gap = max(0.0, bench_r[x["s"]] - x["t"])
+        cause = x["cause"] or "Unreported"
+        H.append({"x": x, "gap": gap, "cause": cause,
+                  "kind": LCM_CLASS.get(cause, "controllable"),
+                  "weather": LCM_CLASS.get(cause) == "weather"})
+    WG = sum(h["gap"] for h in H if h["weather"])
+    DG = sum(h["gap"] for h in H if not h["weather"])
+    all_gap = WG + DG
+
+    ok = lcm.get("status") == "ok" and lcm.get("total") is not None
+    T = lcm.get("total") or 0.0
+    W = lcm.get("weather") or 0.0
+    bases = lcm.get("bases") or {}
+    for h in H:
+        if not ok:
+            h["val"] = None
+            continue
+        h["val"] = (h["gap"] * W / WG if WG else 0.0) if h["weather"] else (h["gap"] * (T - W) / DG if DG else 0.0)
+
+    # ── shifts ──
+    sg = _foot([sum(h["gap"] for h in H if h["x"]["s"] == s) for s in SHIFTS], all_gap, 0)
+    sv = _foot([sum(h["val"] for h in H if h["x"]["s"] == s) for s in SHIFTS], T, 2) if ok else [None] * 3
+    split = {}
+    for b, L in bases.items():
+        if not ok or L.get("c") is None:
+            continue
+        sc = _foot([sum(h["gap"] * L["c"] / DG for h in H if h["x"]["s"] == s and not h["weather"]) if DG else 0.0
+                    for s in SHIFTS], L["c"], 2)
+        split[b] = [{"c": c, "n": round(v - c, 2)} for c, v in zip(sc, sv)]
+    shifts = []
+    for i, s in enumerate(SHIFTS):
+        hs = [h for h in H if h["x"]["s"] == s]
+        top = sorted((h for h in hs if h["gap"] > 0), key=lambda h: -h["gap"])[:10]
+        shifts.append({
+            "shift": s, "trips_lost": int(sg[i]), "hours": len(hs),
+            "hours_below": sum(1 for h in hs if h["gap"] > 0),
+            "value": sv[i], "share": _r(sv[i] / T, 4) if ok and T else None,
+            "split": {b: v[i] for b, v in split.items()},
+            "top_hours": [{"d": h["x"]["d"].isoformat(), "h": h["x"]["h"], "kam": h["x"]["kam"],
+                           "cause": h["cause"], "gap": _r(h["gap"], 1),
+                           "value": _r(h["val"], 2) if ok else None} for h in top],
+        })
+
+    # ── causes ──
+    g: dict[str, dict] = {}
+    for h in H:
+        if h["gap"] <= 0:
+            continue
+        o = g.setdefault(h["cause"], {"cause": h["cause"], "kind": h["kind"], "hours": 0, "gap": 0.0})
+        o["hours"] += 1
+        o["gap"] += h["gap"]
+    meta = {c["key"]: c for c in CAUSES + [OTHER, UNREPORTED]}
+    causes = sorted(g.values(), key=lambda o: (LOSS_KINDS.index(o["kind"]), o["cause"] == "Rain", -o["gap"]))
+    for o in causes:
+        o["trips"] = int(math.floor(o["gap"] + 0.5))
+        o["gap"] = _r(o["gap"], 1)
+        o["owner"] = meta.get(o["cause"], {}).get("owner", "-")
+        o["desc"] = meta.get(o["cause"], {}).get("desc", o["cause"])
+        o["value"] = {}
+    # Each kind's pot of the LCM value, shared by whole trips lost.
+    for b, L in bases.items():
+        if not ok or L.get("c") is None:
+            continue
+        pots = {"weather": W, "controllable": L["c"], "non_controllable": T - L["c"] - W}
+        for kind, pot in pots.items():
+            grp = [o for o in causes if o["kind"] == kind]
+            for o, v in zip(grp, _foot([o["trips"] for o in grp], pot, 2) if grp else []):
+                o["value"][b] = v
+
+    return {
+        "status": lcm.get("status"), "error": lcm.get("error"),
+        "lcm": {k: v for k, v in lcm.items() if k not in ("status", "error")},
+        "trips_short": int(sum(sg)), "hours_below": sum(s["hours_below"] for s in shifts),
+        "weather_gap": _r(WG, 1), "other_gap": _r(DG, 1),
+        "per_day": _r(T / len(days), 2) if ok and days else None,
+        "shifts": shifts, "causes": causes,
+    }
+
+
+def _insights(v: dict, alt: dict, day_tot: list[dict], hours: list[dict], loss: dict) -> list[dict]:
     """Plain sentences derived from the view, the way the IMS report closes."""
     out: list[dict] = []
     ks = [k for k in v["kams"] if k["kam"] != "Not recorded"]
@@ -480,14 +598,19 @@ def _insights(v: dict, alt: dict, day_tot: list[dict], hours: list[dict]) -> lis
                     f"{k['mine_rate']:.1f} — {verdict}. "
                     + ("The KAM ranking is identical under both weather allowances." if same else
                        "The KAM ranking changes when wet-ground hours are also excluded — review both views.")})
-    ctrl = [c for c in v["causes"] if not c["weather"] and c["cause"] != "Unreported"]
-    unrep = next((c for c in v["causes"] if c["cause"] == "Unreported"), None)
+    ctrl = [c for c in loss["causes"] if c["kind"] == "controllable" and c["cause"] != "Unreported"]
+    unrep = next((c for c in loss["causes"] if c["cause"] == "Unreported"), None)
     if ctrl:
-        t = f"Largest recorded controllable loss: {ctrl[0]['cause']} (about {int(ctrl[0]['gap'])} trips, {ctrl[0]['hours']} h)"
+        t = f"Largest recorded controllable loss: {ctrl[0]['cause']} (about {ctrl[0]['trips']:,} trips, {ctrl[0]['hours']} h)"
         if len(ctrl) > 1:
-            t += f", then {ctrl[1]['cause']} (about {int(ctrl[1]['gap'])})"
+            t += f", then {ctrl[1]['cause']} (about {ctrl[1]['trips']:,})"
         out.append({"tone": "warn", "text": (f"{unrep['hours']} below-benchmark hours had no reason recorded "
-                                              f"(about {int(unrep['gap'])} trips). " if unrep else "") + t + "."})
+                                              f"(about {unrep['trips']:,} trips). " if unrep else "") + t + "."})
+    heads = sorted((h for h in loss["lcm"].get("heads", []) if h["type"] == "Controllable"), key=lambda h: -h["value"])[:2]
+    if len(heads) == 2:
+        out.append({"tone": "warn", "text": f"The LCM's two largest controllable heads are {heads[0]['label']} "
+                    f"(₹{heads[0]['value']:,.2f} L) and {heads[1]['label']} (₹{heads[1]['value']:,.2f} L). "
+                    "Hourly remarks should name these so both reports agree on cause."})
     prof = [p for p in v["hour_profile"] if p["avg"] is not None]
     if prof and v["night_gap_pct"] is not None:
         weakest = min(prof, key=lambda p: p["avg"])
@@ -502,9 +625,8 @@ _CACHE: dict[tuple, tuple[float, dict]] = {}
 _TTL = 300
 
 
-def get_dashboard(pg: Session, db: Session | None, fd: date, td: date,
-                  tipper_class_id: int | None = None) -> dict:
-    key = (fd, td, tipper_class_id)
+def get_dashboard(pg: Session, db: Session | None, fd: date, td: date) -> dict:
+    key = (fd, td)
     hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < _TTL:
         return hit[1]
@@ -513,11 +635,7 @@ def get_dashboard(pg: Session, db: Session | None, fd: date, td: date,
     trips, notes = _load(pg, fd, td)
     hourly, rows, mid, days, cats = _build_hours(slots, trips, notes)
 
-    classes = _tipper_classes(pg)
-    tc = next((c for c in classes if c["tipper_class_id"] == tipper_class_id), None) or (classes[0] if classes else None)
-    rate = _ore_rate(db, fd, td) if rows else {"rate": None, "status": "no_data"}
-    payload = float(tc["payload_t"]) if tc and tc["payload_t"] is not None else None
-    vpt = payload * rate["rate"] if payload and rate.get("rate") else None
+    lcm = _lcm_figures(db, fd, td) if rows else {"status": "no_data", "error": None}
 
     cat_tot: dict[int, int] = defaultdict(int)
     for x in rows:
@@ -526,9 +644,6 @@ def get_dashboard(pg: Session, db: Session | None, fd: date, td: date,
     for m in mid.values():
         for c, v in m.items():
             cat_tot[c] += v
-    total = sum(cat_tot.values())
-    ore_ids = [c for c, o in cats.items() if o["code"] == "ORE"]
-    ore_share = (sum(cat_tot[c] for c in ore_ids) / total) if total and ore_ids else None
 
     hours_meta = [{"h": i, "slot": s["slot_code"], "label": s["start_time"].strftime("%H:%M"),
                    "shift": s["shift_group"]} for i, s in enumerate(hourly)]
@@ -558,9 +673,13 @@ def get_dashboard(pg: Session, db: Session | None, fd: date, td: date,
                         "shift_trips": {s: sum(x["t"] for x in dr if x["s"] == s) for s in SHIFTS},
                         "kams": kam_by_shift})
 
-    views = {m: _view(rows, days, mid, m, cats, vpt, ore_share) for m in ("R", "RW")}
+    # The rain-excluded benchmark: what every loss figure is measured against,
+    # whichever weather view the KAM rating is read in.
+    bench_r = _bench(rows, lambda x: _is_weather(x["cause"], "R"))
+    loss = _loss(rows, days, bench_r, lcm)
+    views = {m: _view(rows, days, mid, m, cats, bench_r) for m in ("R", "RW")}
     for m, alt in (("R", "RW"), ("RW", "R")):
-        views[m]["insights"] = _insights(views[m], views[alt], day_tot, hours_meta)
+        views[m]["insights"] = _insights(views[m], views[alt], day_tot, hours_meta, loss)
 
     out = {
         "from_date": fd.isoformat(), "to_date": td.isoformat(),
@@ -576,23 +695,15 @@ def get_dashboard(pg: Session, db: Session | None, fd: date, td: date,
                        "m": {str(c): v for c, v in x["m"].items()}, "cause": x["cause"], "remark": x["remark"]}
                       for x in rows],
         "day_totals": day_tot,
-        "costing": {
-            "rate": rate.get("rate"), "rate_status": rate.get("status"), "rate_source": rate.get("source"),
-            "rate_period": rate.get("period"), "rate_stale": rate.get("stale"), "rate_error": rate.get("error"),
-            "tipper_class": ({"id": tc["tipper_class_id"], "code": tc["code"], "label": tc["label"],
-                              "payload_t": payload} if tc else None),
-            "tipper_classes": [{"id": c["tipper_class_id"], "label": c["label"], "payload_t": float(c["payload_t"])}
-                               for c in classes if c["payload_t"] is not None],
-            "value_per_trip": _r(vpt, 0) if vpt else None,
-            "ore_share": _r(ore_share, 4) if ore_share is not None else None,
-        },
+        "loss": loss,
         "method": {
             "min_rated_hours": MIN_RATED_HOURS, "above": ABOVE, "below": BELOW,
             "low_fraction": LOW_FRACTION, "best_min_hours": BEST_MIN_HOURS, "week_days": WEEK_DAYS,
             "trend_eps": TREND_EPS,
             "causes": [{"key": c["key"], "owner": c["owner"], "desc": c["desc"],
-                        "weather": c.get("weather")} for c in CAUSES]
-                      + [{"key": OTHER["key"], "owner": OTHER["owner"], "desc": OTHER["desc"], "weather": None}],
+                        "weather": c.get("weather"), "kind": LCM_CLASS[c["key"]]} for c in CAUSES]
+                      + [{"key": OTHER["key"], "owner": OTHER["owner"], "desc": OTHER["desc"], "weather": None,
+                          "kind": "controllable"}],
         },
         "views": views,
     }

@@ -25,6 +25,7 @@ Machine split supplied by the mine:
 """
 from __future__ import annotations
 import math
+import time
 from datetime import date
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -36,6 +37,7 @@ from app.services import equipment_plan as eqp
 from app.services import est_actual
 from app.services import lcm_settings as lset
 from app.services import equipment_settings as eqs
+from app.services import shift_log
 from app.services.oee import EXCAVATORS as _FLEET_SPEC
 
 # Actuals are net of SAP reversal documents. Without this the ore deviation
@@ -322,6 +324,52 @@ def _label_from_column(col: str) -> str:
     return " ".join(out)
 
 
+_OLD_COLS: dict = {"at": 0.0, "v": None}
+
+
+def _old_loss_columns(db: Session) -> list[str]:
+    """The old table's loss columns, in its own order. Remembered for five
+    minutes: it is asked once per machine group, and a table's columns do not
+    change between page loads."""
+    if _OLD_COLS["v"] is not None and time.monotonic() - _OLD_COLS["at"] < 300:
+        return _OLD_COLS["v"]
+    rows = db.execute(text("""
+        SELECT COLUMN_NAME AS col
+        FROM   INFORMATION_SCHEMA.COLUMNS
+        WHERE  TABLE_SCHEMA = DATABASE()
+          AND  TABLE_NAME   = 'mines_tipper_details'
+        ORDER BY ORDINAL_POSITION
+    """)).fetchall()
+    _OLD_COLS["v"] = [r.col for r in rows if r.col.lower() not in NON_LOSS_COLUMNS]
+    _OLD_COLS["at"] = time.monotonic()
+    return _OLD_COLS["v"]
+
+
+def _loss_columns(db: Session) -> list[str]:
+    """Which loss heads exist: the Daily Shift Report's loss columns
+    (minehub.dsr_loss_column), so a head added there appears here with no code
+    change -- the rule this list always followed, now read from the form the
+    mine actually fills in. A column only the old table has is kept after
+    them, so a window reaching back before the cutover still shows it.
+
+    If minehub cannot be reached, the old table's columns answer alone, as
+    they did before the switch."""
+    old = _old_loss_columns(db)
+    try:
+        with shift_log.session() as pg:
+            if pg is None:
+                return old
+            new = shift_log.loss_columns(pg)
+    except Exception:                                    # noqa: BLE001
+        shift_log.logger.warning("shift log: loss heads from mines_tipper_details only",
+                                 exc_info=True)
+        return old
+    if not new:
+        return old
+    seen = {c.lower() for c in new}
+    return new + [c for c in old if c.lower() not in seen]
+
+
 def discover_loss_heads(db: Session,
                         settings: dict | None = None) -> list[dict]:
     """Loss heads, discovered from the table, in the mine's reporting sequence.
@@ -338,15 +386,7 @@ def discover_loss_heads(db: Session,
     than a matrix with no owners on it. Either way a column nobody has
     classified is reported as Unclassified at the bottom rather than dropped.
     """
-    rows = db.execute(text("""
-        SELECT COLUMN_NAME AS col
-        FROM   INFORMATION_SCHEMA.COLUMNS
-        WHERE  TABLE_SCHEMA = DATABASE()
-          AND  TABLE_NAME   = 'mines_tipper_details'
-        ORDER BY ORDINAL_POSITION
-    """)).fetchall()
-
-    cols = [r.col for r in rows if r.col.lower() not in NON_LOSS_COLUMNS]
+    cols = _loss_columns(db)
     chosen = (settings or {})
 
     def pick(col: str, field: str, fallback):
@@ -413,19 +453,45 @@ def _machine_filter(machines: list[dict]) -> str:
 
 def _shift_hours(db: Session, machines: list[dict], fd: date, td: date,
                  columns: list[str]) -> dict:
-    """Per-head hour totals from the IMOS shift log for one machine group.
+    """Per-head hour totals from the shift log for one machine group.
 
     `columns` comes from discover_loss_heads(), so a newly added loss column is
     summed here without this function changing.
+
+    The shift log is the Daily Shift Report, and the old IMOS table only for
+    the days before it (services/shift_log.py). _downtime and
+    _per_machine_hours read through here too, so they follow.
     """
     # An empty group is a real state now that the groups come from a plan --
     # a month where every machine was put on ore leaves the OB group empty.
     # Without this the WHERE clause would be built as "AND ()".
     if not machines:
         return {c: 0.0 for c in columns} | {"_rows": 0, "_days": 0}
+    names = [m["name"] for m in machines]
+
+    def new(pg, a, b):
+        got = shift_log.head_sums(pg, names, a, b, columns)
+        return {c: _n(got[c]) for c in columns} | {"_rows": got["_rows"], "_days": got["_days"]}
+
+    def merge(x, y):
+        # The parts never share a day, so rows and days add as well.
+        return {k: x[k] + y[k] for k in x}
+
+    return shift_log.answer(
+        fd, td,
+        old=lambda a, b: _shift_hours_old(db, machines, a, b, columns),
+        new=new, merge=merge)
+
+
+def _shift_hours_old(db: Session, machines: list[dict], fd: date, td: date,
+                     columns: list[str]) -> dict:
+    """_shift_hours from the OLD table alone. A head only the Daily Shift
+    Report has is not a column there, and reads 0 rather than failing."""
+    have = {c.lower() for c in _old_loss_columns(db)}
+    asked, columns = columns, [c for c in columns if c.lower() in have]
     sums = ", ".join(
         f"SUM(COALESCE(CAST(NULLIF(`{c}`,'') AS DECIMAL(14,2)),0)) AS s_{c}" for c in columns
-    )
+    ) or "0 AS s__none"
     params: dict = {"fd": fd, "td": td}
     for i, m in enumerate(machines):
         params[f"c{i}"] = m["code"]
@@ -440,7 +506,7 @@ def _shift_hours(db: Session, machines: list[dict], fd: date, td: date,
     """), params).fetchone()
 
     m = dict(row._mapping) if row else {}
-    out = {c: _n(m.get(f"s_{c}")) for c in columns}
+    out = {c: _n(m.get(f"s_{c}")) for c in asked}
     out["_rows"] = int(m.get("n_rows") or 0)
     out["_days"] = int(m.get("n_days") or 0)
     return out
