@@ -3272,7 +3272,11 @@ def add_stage(request: Request, body: dict = Body(...),
     """Add a stage the mine needs and the eight seeded ones do not cover."""
     _require_stage_admin(request, "add a stage")
 
-    code = str(body.get("code") or "").strip().upper().replace(" ", "_")
+    # Any run of characters that cannot be in a code becomes one underscore.
+    # It replaced spaces only, so "De-hired" typed on the register form arrived
+    # as DE-HIRED and was refused for a hyphen the person never thought about.
+    code = re.sub(r"[^A-Z0-9]+", "_",
+                  str(body.get("code") or "").strip().upper()).strip("_")
     label = str(body.get("label") or "").strip()
     if not code or not label:
         raise HTTPException(400, "A stage needs a code and a name.")
