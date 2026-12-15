@@ -723,7 +723,7 @@ def export_crews(request: Request,
           LEFT JOIN operator o ON o.operator_id = oa.operator_id
                               AND o.profile_status = 'ACTIVE' 
           LEFT JOIN party p ON p.party_id = o.party_id
-         WHERE a.status NOT IN ('DISPOSED', 'SCRAPPED', 'CANNIBALISED')
+         WHERE a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
          ORDER BY t.name, a.fleet_code, oa.role, p.legal_name
     """)).mappings()]
 
@@ -957,7 +957,7 @@ def who_can_run(request: Request,
          -- CANNIBALISED belongs here with the other two: a machine stripped
          -- for parts cannot be run, and offering drivers for it is offering
          -- cover for work that cannot happen.
-         WHERE a.status NOT IN ('DISPOSED', 'SCRAPPED', 'CANNIBALISED')
+         WHERE a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
            AND (CAST(:aid AS bigint) IS NULL OR a.asset_id = CAST(:aid AS bigint))
            AND (CAST(:atid AS bigint) IS NULL
                 OR a.asset_type_id = CAST(:atid AS bigint))
@@ -2228,7 +2228,7 @@ def worklife(operator_id: int, request: Request,
                t.name AS asset_type,
                (SELECT count(*) FROM asset a
                  WHERE a.asset_type_id = c.asset_type_id
-                   AND COALESCE(a.status, 'ACTIVE') NOT IN ('DISPOSED', 'INACTIVE')) AS machines
+                   AND COALESCE(a.status, 'ACTIVE') IN (SELECT code FROM asset_stage WHERE in_fleet)) AS machines
         FROM operator_competency c
         JOIN asset_type t ON t.asset_type_id = c.asset_type_id
         WHERE c.operator_id = :id AND c.dimension = 'OVERALL'

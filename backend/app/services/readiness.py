@@ -24,6 +24,8 @@ from datetime import date
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from . import stages
+
 # Machine states that stop work outright. Everything else is a note.
 #
 # THESE MUST BE THE WORDS THAT ARE ACTUALLY WRITTEN. Every availability_event
@@ -48,6 +50,24 @@ BLOCKING_MACHINE_STATES = {
 # works with a limit on it (a face it may not enter, a load it may not carry),
 # which is a thing to tell the supervisor, not a reason to refuse the shift.
 WARNING_MACHINE_STATES = {"RESTRICTED", "FUEL_REQUIRED", "LOCATION_RESTRICTED"}
+
+# Stages a machine cannot be deployed from, whatever else is true of it.
+#
+# This read ("DISPOSED", "INACTIVE") until December 2026, and INACTIVE is not
+# one of the eight stages asset_status_check allows -- so the only stage it
+# ever caught was DISPOSED. A machine that had been SCRAPPED or stripped for
+# parts passed the readiness check and could be put on a shift. The
+# pre-deployment sheet had this right all along: see predeployment.IN_SERVICE,
+# which lists what a machine may be for the mine to declare it at all.
+#
+# OFF_ROAD is deliberately not here. It means "not expected back this month",
+# which is a planning fact rather than a physical one, and a machine that is
+# patched up and pressed into service for a day is a thing that happens -- the
+# warning below says so without refusing the shift.
+# Since migration 206 this is the fallback, not the answer: the live list is
+# whichever stages the mine has left out of the fleet, read through
+# stages.retired(db). Kept here so a database without 206 still behaves.
+RETIRED_STAGES = {"DISPOSED", "SCRAPPED", "CANNIBALISED"}
 
 # Operator states, likewise.
 BLOCKING_OPERATOR_STATES = {"ABSENT", "LEAVE", "MEDICAL_HOLD", "SUSPENDED"}
@@ -122,7 +142,7 @@ def machine_state(db: Session, asset_id: int) -> dict:
     # The single word for the fleet board, in the order that matters: what stops
     # work first is what the machine is.
     hold_states = [h["state"] for h in holds]
-    if row["status"] in ("DISPOSED", "INACTIVE"):
+    if row["status"] in stages.retired(db):
         state = "DECOMMISSIONED"
     elif any(s in BLOCKING_MACHINE_STATES for s in hold_states):
         state = next(s for s in hold_states if s in BLOCKING_MACHINE_STATES)
@@ -298,13 +318,20 @@ def deployment_readiness(db: Session, asset_id: int, operator_id: int | None,
     """
     blockers: list[str] = []
     warnings: list[str] = []
+    retired = stages.retired(db)
 
     machine = machine_state(db, asset_id)
     if not machine["found"]:
         return Readiness("BLOCKED", ["Machine not found"], [], {})
 
-    if machine["register_status"] in ("DISPOSED", "INACTIVE"):
-        blockers.append(f"Machine is {machine['register_status'].lower()} on the register")
+    if machine["register_status"] in retired:
+        blockers.append(f"Machine is {machine['register_status'].lower()} "
+                        "on the register")
+    elif machine["register_status"] == "OFF_ROAD":
+        # Not a refusal: off road is a planning fact, and a machine pressed
+        # into service for a day is a thing that happens. But the supervisor
+        # should know the register does not expect it to be working.
+        warnings.append("Machine is off road on the register")
     if machine["approval_status"] != "APPROVED":
         warnings.append("Machine registration has not been approved")
 
@@ -388,6 +415,10 @@ def fleet_readiness(db: Session, plant_id: int | None = None) -> list[dict]:
     deployment_readiness — deliberately, because two functions that decide
     readiness differently would be worse than a slow one.
     """
+    # Asked once for the whole fleet. Inside the loop this would be one query
+    # per machine, which is the mistake this function exists to avoid.
+    retired = stages.retired(db)
+
     where = "(CAST(:plant AS bigint) IS NULL OR a.plant_id = CAST(:plant AS bigint))"
     params = {"plant": plant_id}
 
@@ -502,7 +533,7 @@ def fleet_readiness(db: Session, plant_id: int | None = None) -> list[dict]:
         hoto = open_hoto.get(asset_id)
         docs_expired = expired.get(asset_id, [])
 
-        if m["register_status"] in ("DISPOSED", "INACTIVE"):
+        if m["register_status"] in retired:
             state = "DECOMMISSIONED"
         elif any(s in BLOCKING_MACHINE_STATES for s in hold_states):
             state = next(s for s in hold_states if s in BLOCKING_MACHINE_STATES)
@@ -520,8 +551,11 @@ def fleet_readiness(db: Session, plant_id: int | None = None) -> list[dict]:
         blockers: list[str] = []
         warnings: list[str] = []
 
-        if m["register_status"] in ("DISPOSED", "INACTIVE"):
-            blockers.append(f"Machine is {m['register_status'].lower()} on the register")
+        if m["register_status"] in retired:
+            blockers.append(f"Machine is {m['register_status'].lower()} "
+                            "on the register")
+        elif m["register_status"] == "OFF_ROAD":
+            warnings.append("Machine is off road on the register")
         if m["approval_status"] != "APPROVED":
             warnings.append("Machine registration has not been approved")
         for h in machine_holds:

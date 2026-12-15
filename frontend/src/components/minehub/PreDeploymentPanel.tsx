@@ -28,12 +28,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle, CalendarDays, CheckCircle2, Download, Info, Layers, Loader2,
-  Search, Tags, Truck, Wrench, X,
+  Search, Settings2, Tags, Truck, Wrench, X,
 } from "lucide-react";
 
 import api from "@/lib/api";
 import { useAuth } from "@/contexts/useAuth";
 import MachineDrawer from "./MachineDrawer";
+import Dialog from "./Dialog";
 import {
   inClass as inClassOf, LABEL_TOTAL, matches, UNLABELLED, wearsLabel,
 } from "./preDeploymentFilter";
@@ -41,6 +42,11 @@ import {
   Alert, Button, Card, CardHeader, Chip, EmptyRow, filterSelectClass,
   inputClass, Td, Th, Tile, type Tone,
 } from "./ui";
+
+interface StageChoice {
+  code: string; label: string; machines: number;
+  on_sheet: boolean; retired: boolean;
+}
 
 // ── the four words the sheet uses ───────────────────────────────────────────
 //
@@ -130,6 +136,14 @@ interface Sheet {
   // rows of zero — a table of empty rows reads as a broken table.
   unused_labels: string[];
   disagreements: number;
+  excluded?: {
+    total: number;
+    stages: {
+      code: string; label: string; machines: number;
+      items: { fleet_code: string | null; nickname: string | null;
+               type_name: string | null }[];
+    }[];
+  };
 }
 
 const SHIFTS = ["A", "B", "C", "GENERAL"];
@@ -248,11 +262,13 @@ export default function PreDeploymentPanel() {
     });
   }, []);
 
-  async function declare(m: Machine, said: Declaration, reason: string) {
+  async function declare(m: Machine, said: Declaration, reason: string,
+                         when?: string) {
     setSaving(m.asset_id); setError(null);
     try {
       const r = await api.post("/minehub/predeployment/declare", {
         asset_id: m.asset_id, declaration: said, reason, day,
+        started_at: when || undefined,
       });
       setSaid(r.data?.message
         ? { text: r.data.message, clash: Boolean(r.data.clash) }
@@ -267,13 +283,17 @@ export default function PreDeploymentPanel() {
     }
   }
 
-  async function declareMany(said: Declaration, reason: string) {
+  const [tuning, setTuning] = useState(false);
+  const [showLeftOut, setShowLeftOut] = useState(false);
+
+  async function declareMany(said: Declaration, reason: string, when?: string) {
     if (chosen.length === 0) return;
     setBulking(true); setError(null);
     try {
       const r = await api.post("/minehub/predeployment/declare-many", {
         asset_ids: chosen.map((m) => m.asset_id),
         declaration: said, reason, day,
+        started_at: when || undefined,
       });
       setSaid(r.data?.message
         ? { text: r.data.message, clash: Boolean(r.data.clash) }
@@ -351,6 +371,13 @@ export default function PreDeploymentPanel() {
                   </button>
                 ))}
               </div>
+              {/* A bare icon was there first and could not be found: small,
+                  grey, unlabelled, wedged between the date and the shifts.
+                  Next to Excel, in the same clothes, with the word on it. */}
+              <Button variant="secondary" onClick={() => setTuning(true)}
+                title="Choose which register stages this sheet asks about">
+                <Settings2 className="w-3.5 h-3.5" /> Stages
+              </Button>
               <Button
                 variant="secondary"
                 onClick={() => {
@@ -381,6 +408,52 @@ export default function PreDeploymentPanel() {
             />
           ))}
         </div>
+
+        {/* WHAT IS NOT IN THOSE BOXES, UNDER THOSE BOXES. A supervisor who
+            knows the mine has 44 tippers and counts 33 has to go and find out
+            where the other eleven went. Said here it is a sentence; the Stages
+            button beside it is where the rule lives, so the next question has
+            somewhere to go. */}
+        {(sheet?.excluded?.total ?? 0) > 0 && (
+          <div className="px-4 pb-3 -mt-1">
+            <button
+              type="button"
+              onClick={() => setShowLeftOut((v) => !v)}
+              className="text-[11px] text-txt-muted hover:text-txt-secondary
+                         text-left"
+            >
+              <span className="tabular-nums font-medium">
+                {sheet!.excluded!.total}
+              </span>{" "}
+              machine{sheet!.excluded!.total === 1 ? "" : "s"} not counted above —{" "}
+              {sheet!.excluded!.stages
+                .map((g) => `${g.machines} ${g.label}`)
+                .join(", ")}
+              <span className="text-txt-light">
+                {" "}· {showLeftOut ? "hide" : "which ones?"}
+              </span>
+            </button>
+            {showLeftOut && (
+              <div className="mt-1.5 space-y-1">
+                {sheet!.excluded!.stages.map((g) => (
+                  <div key={g.code} className="text-[11px] flex gap-2">
+                    <span className="text-txt-muted w-[7.5rem] shrink-0">
+                      {g.label}
+                    </span>
+                    <span className="text-txt-secondary">
+                      {g.items.map((x) => x.fleet_code || x.nickname || "—")
+                        .join(", ")}
+                    </span>
+                  </div>
+                ))}
+                <p className="text-[10.5px] text-txt-light pt-0.5">
+                  These stages are not on the sheet. Stages, above, is where
+                  that is decided.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
       </Card>
 
       {/* ── by what the machines ARE ────────────────────────────────────── */}
@@ -551,6 +624,16 @@ export default function PreDeploymentPanel() {
       )}
 
       <MachineDrawer assetId={looking} onClose={() => setLooking(null)} />
+
+      {tuning && (
+        <StageSheetDialog
+          onClose={() => setTuning(false)}
+          onSaved={(msg) => {
+            setTuning(false);
+            setSaid({ text: msg, clash: false });
+            void load();
+          }} />
+      )}
     </div>
   );
 }
@@ -749,14 +832,37 @@ function ClassCard({ box, on, onClick }: {
 
 /* ── the bar that appears once anything is ticked ─────────────────────────── */
 
+/** Now, in the shape a datetime-local input accepts, in local time.
+ *  toISOString would hand it UTC, which on this estate is 5h30 adrift -- the
+ *  max would sit in tomorrow morning and the field would accept a time that
+ *  has not happened. */
+function localNow(): string {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+}
+
+/** How long the machine will have been down, said back while it is typed, so
+ *  a mistyped date is caught by reading rather than by arithmetic. */
+function downFor(when: string): string {
+  const mins = Math.round((Date.now() - new Date(when).getTime()) / 60000);
+  if (!Number.isFinite(mins)) return "";
+  if (mins < 0) return "that is in the future";
+  if (mins < 60) return `down ${mins} min`;
+  const h = Math.floor(mins / 60), m = mins % 60;
+  if (h < 24) return `down ${h}h${m ? ` ${m}m` : ""}`;
+  return `down ${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
 function Chosen({ machines, busy, onDeclare, onClear }: {
   machines: Machine[];
   busy: boolean;
-  onDeclare: (said: Declaration, reason: string) => void;
+  onDeclare: (said: Declaration, reason: string, when?: string) => void;
   onClear: () => void;
 }) {
   const [said, setSaid] = useState<Declaration | null>(null);
   const [reason, setReason] = useState("");
+  const [when, setWhen] = useState("");
   const needsReason = said === "RUNNING_BD" || said === "LONG_BD";
 
   // The same reason goes on every machine in the batch, which is right for
@@ -808,6 +914,25 @@ function Chosen({ machines, busy, onDeclare, onClear }: {
               className={inputClass}
               autoFocus
             />
+            {/* One moment for the whole selection. The four machines a failed
+                conveyor stopped all stopped together, and typing the time four
+                times is how they end up four minutes apart. */}
+            <label className="flex flex-wrap items-center gap-2
+                              text-[11px] text-txt-muted">
+              <span className="shrink-0">Stopped at</span>
+              <input
+                type="datetime-local"
+                value={when}
+                max={localNow()}
+                onChange={(e) => setWhen(e.target.value)}
+                className={inputClass + " !w-[14rem] flex-none"}
+              />
+              <span className="text-txt-light">
+                {when
+                  ? downFor(when) + (many ? `, all ${machines.length}` : "")
+                  : "leave it to record now"}
+              </span>
+            </label>
             {many && (
               <p className="text-[10.5px] text-txt-light flex items-start gap-1">
                 <Info className="w-3 h-3 mt-[1px] shrink-0" />
@@ -821,7 +946,7 @@ function Chosen({ machines, busy, onDeclare, onClear }: {
         <div className="flex items-center gap-2">
           <Button
             variant="primary"
-            onClick={() => { if (said) onDeclare(said, reason); }}
+            onClick={() => { if (said) onDeclare(said, reason, when); }}
             disabled={busy || !said || (needsReason && !reason.trim())}
           >
             {busy
@@ -846,7 +971,8 @@ function Group({ title, icon: Icon, machines, onDeclare, onLook, saving,
   title: string;
   icon: React.ElementType;
   machines: Machine[];
-  onDeclare: (m: Machine, said: Declaration, reason: string) => void;
+  onDeclare: (m: Machine, said: Declaration, reason: string,
+               when?: string) => void;
   onLook: (asset_id: number) => void;
   saving: number | null;
   mayDeclare: boolean;
@@ -929,7 +1055,8 @@ function Group({ title, icon: Icon, machines, onDeclare, onLook, saving,
 
 function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
   m: Machine;
-  onDeclare: (m: Machine, said: Declaration, reason: string) => void;
+  onDeclare: (m: Machine, said: Declaration, reason: string,
+              when?: string) => void;
   onLook: (asset_id: number) => void;
   saving: boolean;
   mayDeclare: boolean;
@@ -939,6 +1066,7 @@ function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
   const [open, setOpen] = useState(false);
   const [chose, setChose] = useState<Declaration>(m.declaration);
   const [reason, setReason] = useState(m.reason);
+  const [when, setWhen] = useState("");
 
   // The row's own copy only lives while the editor is open; once the save
   // lands the sheet reloads and the prop is the truth again.
@@ -1059,18 +1187,38 @@ function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
               ))}
             </div>
             {needsReason && (
-              <input
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="What is wrong with it? The workshop reads this."
-                className={inputClass + " mb-2"}
-                autoFocus
-              />
+              <>
+                <input
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="What is wrong with it? The workshop reads this."
+                  className={inputClass + " mb-2"}
+                  autoFocus
+                />
+                {/* When it stopped, not when the sheet was filled in. A tipper
+                    that went down at 06:30 and is recorded at 11:00 used to be
+                    stamped 11:00, and "Down for" lost the difference -- which
+                    is largest exactly when the morning is busiest. */}
+                <label className="flex flex-wrap items-center gap-2 mb-2
+                                  text-[11px] text-txt-muted">
+                  <span className="shrink-0">Stopped at</span>
+                  <input
+                    type="datetime-local"
+                    value={when}
+                    max={localNow()}
+                    onChange={(e) => setWhen(e.target.value)}
+                    className={inputClass + " !w-[14rem] flex-none"}
+                  />
+                  <span className="text-txt-light">
+                    {when ? downFor(when) : "leave it to record now"}
+                  </span>
+                </label>
+              </>
             )}
             <div className="flex items-center gap-2">
               <Button
                 variant="primary"
-                onClick={() => { onDeclare(m, chose, reason); setOpen(false); }}
+                onClick={() => { onDeclare(m, chose, reason, when); setOpen(false); }}
                 disabled={saving || (needsReason && !reason.trim())}
               >
                 {saving
@@ -1091,5 +1239,105 @@ function Row({ m, onDeclare, onLook, saving, mayDeclare, picked, onPick }: {
         </tr>
       )}
     </>
+  );
+}
+
+
+/* ── which stages this sheet carries ──────────────────────────────────────
+   This lived in a Python tuple until December 2026. It was right, and the
+   trap in it was that Standby and Idle both describe a machine that is fit
+   and standing on site -- so the first time anybody used either word, the
+   machine would quietly leave the sheet. */
+function StageSheetDialog({ onClose, onSaved }: {
+  onClose: () => void; onSaved: (msg: string) => void;
+}) {
+  const [rows, setRows] = useState<StageChoice[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const r = await api.get("/minehub/predeployment/stages");
+        const list: StageChoice[] = r.data?.stages ?? [];
+        setRows(list);
+        setPicked(new Set(list.filter((x) => x.on_sheet).map((x) => x.code)));
+      } catch { setErr("The stage list could not be read."); }
+    })();
+  }, []);
+
+  const counted = (rows ?? [])
+    .filter((r) => picked.has(r.code))
+    .reduce((n, r) => n + r.machines, 0);
+
+  async function save() {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api.put("/minehub/predeployment/stages",
+        { stages: [...picked] });
+      onSaved(r.data?.message ?? "Saved.");
+    } catch (e) {
+      const detail = (e as { response?: { data?: { detail?: string } } })
+        ?.response?.data?.detail;
+      setErr(detail ?? "That could not be saved.");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open bare width={560} title="Which machines this sheet asks about"
+      confirmLabel="Save" busy={busy} onCancel={onClose} onConfirm={save}>
+      <p className="text-xs text-txt-secondary">
+        A machine in any other stage is not listed, and cannot be declared
+        against.
+      </p>
+      {err && <div className="mt-2"><Alert tone="error">{err}</Alert></div>}
+      {rows === null ? (
+        <p className="py-6 text-center text-sm text-txt-muted">Reading…</p>
+      ) : (
+        <ul className="mt-2">
+          {rows.map((r) => {
+            const on = picked.has(r.code);
+            return (
+              <li key={r.code}>
+                <label className={`flex items-center gap-2.5 rounded-md px-2 py-1
+                    ${r.retired ? "opacity-55" : "hover:bg-surface-sunken cursor-pointer"}`}>
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    disabled={r.retired}
+                    onChange={() => setPicked((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(r.code)) next.delete(r.code);
+                      else next.add(r.code);
+                      return next;
+                    })}
+                  />
+                  <span className="flex-1 text-[13px] text-txt-primary">{r.label}</span>
+                  <span className="text-[11px] text-txt-muted tabular-nums">
+                    {r.machines} machine{r.machines === 1 ? "" : "s"}
+                  </span>
+                  {r.retired && (
+                    <span className="text-[10.5px] text-txt-light w-[7rem] text-right">
+                      not coming to work
+                    </span>
+                  )}
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <p className="mt-3 text-[12px] text-txt-muted">
+        The sheet would carry <b className="tabular-nums">{counted}</b>{" "}
+        machine{counted === 1 ? "" : "s"}.
+      
+        <span className="block mt-1 text-[10.5px] text-txt-light">
+          This is one of six things a stage decides. The rest — whether it
+          counts in the fleet, whether it can be sent to work — are set in
+          Equipment Registry, under Stages.
+        </span></p>
+    </Dialog>
   );
 }

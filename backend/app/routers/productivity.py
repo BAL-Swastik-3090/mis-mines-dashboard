@@ -257,7 +257,7 @@ def machines(request: Request, db: Session = Depends(get_minehub_db)) -> list[di
           LEFT JOIN party sup ON sup.party_id = a.supplier_party_id
           LEFT JOIN excavator_cycle ec ON ec.asset_id = a.asset_id
          WHERE t.name ILIKE '%%excavat%%'
-           AND a.status NOT IN ('DISPOSED', 'SCRAPPED', 'CANNIBALISED')
+           AND a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
          ORDER BY (a.fitted_bucket_cum IS NULL AND a.rated_bucket_cum IS NULL),
                   a.ownership, a.fleet_code
     """)).mappings().all()
@@ -1210,7 +1210,7 @@ def data_quality(request: Request, db: Session = Depends(get_minehub_db)) -> dic
                a.capacity_uom, a.rated_bucket_cum, a.fitted_bucket_cum
           FROM asset a JOIN asset_type t ON t.asset_type_id = a.asset_type_id
          WHERE t.name ILIKE '%%excavat%%'
-           AND a.status NOT IN ('DISPOSED','SCRAPPED','CANNIBALISED')
+           AND a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
          ORDER BY a.fleet_code
     """)).mappings().all():
         _cum, _fit, problem = _bucket_of(dict(r))
@@ -1230,7 +1230,7 @@ def data_quality(request: Request, db: Session = Depends(get_minehub_db)) -> dic
                                  from 'ex[ -]*([0-9]+)')) AS n
             FROM asset a JOIN asset_type t ON t.asset_type_id = a.asset_type_id
            WHERE t.name ILIKE '%%excavat%%'
-             AND a.status NOT IN ('DISPOSED','SCRAPPED','CANNIBALISED')
+             AND a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
         )
         SELECT n, json_agg(json_build_object(
                      'asset_id', asset_id, 'fleet_code', fleet_code,
@@ -1243,7 +1243,7 @@ def data_quality(request: Request, db: Session = Depends(get_minehub_db)) -> dic
         SELECT a.fleet_code, a.nickname, a.ownership
           FROM asset a JOIN asset_type t ON t.asset_type_id = a.asset_type_id
          WHERE t.name ILIKE '%%excavat%%'
-           AND a.status NOT IN ('DISPOSED','SCRAPPED','CANNIBALISED')
+           AND a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
            AND NOT EXISTS (SELECT 1 FROM asset_identity i
                             WHERE i.asset_id = a.asset_id
                               AND i.system = 'BUSINESS_PLAN')
@@ -1269,7 +1269,7 @@ def data_quality(request: Request, db: Session = Depends(get_minehub_db)) -> dic
         SELECT a.asset_id, a.fleet_code, a.nickname
           FROM asset a JOIN asset_type t ON t.asset_type_id = a.asset_type_id
          WHERE t.name ILIKE '%%excavat%%'
-           AND a.status NOT IN ('DISPOSED','SCRAPPED','CANNIBALISED')
+           AND a.status IN (SELECT code FROM asset_stage WHERE in_fleet)
            AND NOT EXISTS (SELECT 1 FROM asset_identity i
                             WHERE i.asset_id = a.asset_id
                               AND i.system = 'BUSINESS_PLAN')
