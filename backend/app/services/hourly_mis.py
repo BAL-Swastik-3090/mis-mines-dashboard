@@ -221,7 +221,9 @@ def _lcm_figures(db: Session | None, fd: date, td: date) -> dict:
         out = {"status": "unavailable", "error": str(e), "total": None, "bases": {}, "heads": [],
                "weather": None, "weather_head": None, "cob": None, "ore_loss_mt": None,
                "rate": None, "rate_source": None, "rate_period": None, "rate_stale": None}
-    _LCM_CACHE[key] = (time.time(), out)
+    # A failed read is not held: the rupees come back on the next load after the LCM does.
+    if out["status"] == "ok":
+        _LCM_CACHE[key] = (time.time(), out)
     return out
 
 
@@ -621,15 +623,31 @@ def _insights(v: dict, alt: dict, day_tot: list[dict], hours: list[dict], loss: 
     return out
 
 
-_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CACHE: dict[tuple, tuple[float, tuple, dict]] = {}
 _TTL = 300
+
+
+def _stamp(pg: Session, fd: date, td: date) -> tuple:
+    """Changes whenever the form's data for the window does, so a save shows at
+    once. Read from the data, not cleared on save: the API runs more than one
+    worker and a save reaches only one of them. The counts catch a cleared cell,
+    which leaves no updated_at behind."""
+    r = _rows(pg, """
+        SELECT (SELECT count(*) FROM minehub.mines_hourly_trip WHERE report_date BETWEEN :fd AND :td) AS tn,
+               (SELECT max(updated_at) FROM minehub.mines_hourly_trip WHERE report_date BETWEEN :fd AND :td) AS tu,
+               (SELECT sum(trips) FROM minehub.mines_hourly_trip WHERE report_date BETWEEN :fd AND :td) AS ts,
+               (SELECT count(*) FROM minehub.mines_hourly_note WHERE report_date BETWEEN :fd AND :td) AS nn,
+               (SELECT max(updated_at) FROM minehub.mines_hourly_note WHERE report_date BETWEEN :fd AND :td) AS nu,
+               (SELECT max(updated_at) FROM minehub.mines_hourly_point) AS pu""", {"fd": fd, "td": td})[0]
+    return tuple(r.values())
 
 
 def get_dashboard(pg: Session, db: Session | None, fd: date, td: date) -> dict:
     key = (fd, td)
+    stamp = _stamp(pg, fd, td)
     hit = _CACHE.get(key)
-    if hit and time.time() - hit[0] < _TTL:
-        return hit[1]
+    if hit and hit[1] == stamp and time.time() - hit[0] < _TTL:
+        return hit[2]
 
     slots = _slots(pg)
     trips, notes = _load(pg, fd, td)
@@ -707,5 +725,6 @@ def get_dashboard(pg: Session, db: Session | None, fd: date, td: date) -> dict:
         },
         "views": views,
     }
-    _CACHE[key] = (time.time(), out)
+    if lcm.get("status") != "unavailable":
+        _CACHE[key] = (time.time(), stamp, out)
     return out
