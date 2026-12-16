@@ -283,6 +283,32 @@ async def _fuel_mirror():
         await asyncio.sleep(fuel_sync.SYNC_SECONDS)
 
 
+async def _punch_copy():
+    """Keep our copy of the gate readers' punches current (migration 215).
+
+    The Activity tab read the readers' SQL Server live and took 10-25 s a load,
+    because the column that decides a punch's day is not in their index. The
+    copy is indexed here; see app/services/punch_sync.py for how it is kept
+    exact. Both API workers run this loop; an advisory lock lets one copy at a
+    time and the other skip its turn.
+    """
+    from app.services import punch_sync
+
+    await asyncio.sleep(55)     # after the fuel mirror, not against it
+    while True:
+        try:
+            out = await run_in_threadpool(punch_sync.run_once)
+            if out.get("error"):
+                logger.warning("punch copy: %s", out["error"])
+            elif out.get("backfilled") or out.get("added") or out.get("removed"):
+                logger.info("punch copy: %s", out)
+        except asyncio.CancelledError:
+            raise
+        except Exception:                               # noqa: BLE001
+            logger.warning("punch copy pass failed", exc_info=True)
+        await asyncio.sleep(punch_sync.SYNC_SECONDS)
+
+
 # How far apart the two clocks may be before it is worth saying something.
 # Hosts drift by seconds against NTP; this is looking for whole hours.
 CLOCK_TOLERANCE = timedelta(minutes=5)
@@ -419,6 +445,9 @@ async def lifespan(app: FastAPI):
     # The SAP fuel rows, for the same reason: 2,068 rows we were reading four
     # million to find.
     fuel_task = asyncio.create_task(_fuel_mirror())
+    # The gate readers' punches, so Manpower > Activity reads its own copy
+    # instead of waiting 10-25 s on the readers' database.
+    punch_task = asyncio.create_task(_punch_copy())
     # Release pooled connections when the app goes quiet. The MySQL instance is
     # shared and has been refusing connections, so holding idle ones costs
     # somebody else their connection.
@@ -433,6 +462,7 @@ async def lifespan(app: FastAPI):
     market_task.cancel()
     usage_task.cancel()
     fuel_task.cancel()
+    punch_task.cancel()
     reaper_task.cancel()
     # Close every pooled connection rather than leaving the server to time them
     # out eight hours later.

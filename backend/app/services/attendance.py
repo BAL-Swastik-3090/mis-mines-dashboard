@@ -326,6 +326,15 @@ def punch_days(day_from: date | str, day_to: date | str,
     if not wanted:
         return {}
 
+    # THE COPY FIRST (migration 215, app/services/punch_sync.py). Indexed
+    # here, so a month for the whole roll is milliseconds instead of the 10-25 s
+    # the readers take to hand back the same rows. None means the copy does not
+    # cover this question yet -- a range before COPY_FROM, or somebody added
+    # to the register since the last pass -- and it is asked live, as before.
+    copied = _days_from_copy(frm_d, to_d, wanted)
+    if copied is not None:
+        return copied
+
     import time as _time
     key = _days_key(frm, to, wanted)
     hit = _DAYS_CACHE.get(key)
@@ -411,6 +420,9 @@ def punches_on(day: date | str, emp_no: str) -> list[dict]:
         ORDER BY a.PunchTime
     """
     on_d = day if isinstance(day, date) else date.fromisoformat(on)
+    copied = _punches_from_copy(on_d, emp_no.strip())
+    if copied is not None:
+        return copied
     with _connect() as conn:
         with conn.cursor(as_dict=True) as cur:
             emp_id = _employee_ids(cur).get(emp_no.strip())
@@ -441,3 +453,106 @@ def operator_codes(db: Session) -> dict[int, str]:
                  array_position(:systems, i.system)
     """), {"systems": list(IDENTITY_SYSTEMS)}).mappings().all()
     return {r["operator_id"]: r["external_code"].strip() for r in rows}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Reading the copy (migration 215)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def copy_status() -> dict | None:
+    """When the copy last caught up with the readers, for the screen to say."""
+    from app import minehub_db
+    if minehub_db.SessionLocal is None:
+        return None
+    try:
+        with minehub_db.SessionLocal() as pg:
+            r = pg.execute(text("""
+                SELECT last_ok_at, last_error, last_run_at
+                  FROM frs_punch_sync WHERE sync_id = 1
+            """)).mappings().first()
+            return dict(r) if r else None
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _copy_covers(pg, frm: date, emp_nos: list[str]) -> bool:
+    """True when every person asked about has been copied from before `frm`.
+
+    People the readers do not know at all (frs_punch_sync.unmatched) count as
+    covered: there is nothing of theirs to copy, live or otherwise.
+    """
+    from app.services.punch_sync import COPY_FROM
+    if frm < COPY_FROM:
+        return False
+    st = pg.execute(text(
+        "SELECT last_ok_at, unmatched FROM frs_punch_sync WHERE sync_id = 1")).first()
+    if not st or st[0] is None:
+        return False
+    unmatched = set(st[1] or [])
+    have = {r[0] for r in pg.execute(text(
+        "SELECT emp_no FROM frs_punch_coverage WHERE emp_no = ANY(:n) AND covered_from <= :f"),
+        {"n": emp_nos, "f": frm}).all()}
+    return all(e in have or e in unmatched for e in emp_nos)
+
+
+def _days_from_copy(frm: date, to: date, emp_nos: list[str]) -> dict | None:
+    from app import minehub_db
+    if minehub_db.SessionLocal is None or not emp_nos:
+        return None
+    try:
+        with minehub_db.SessionLocal() as pg:
+            if not _copy_covers(pg, frm, emp_nos):
+                return None
+            rows = pg.execute(text("""
+                SELECT p.emp_no, p.attendance_date AS on_date,
+                       MIN(p.punch_time) FILTER (WHERE p.in_out = 1) AS first_in,
+                       MAX(p.punch_time) FILTER (WHERE p.in_out = 2) AS last_out,
+                       COUNT(*)                                      AS punches,
+                       COUNT(DISTINCT p.device_id)                   AS devices,
+                       MIN(p.device_id) FILTER (WHERE p.in_out = 1)  AS in_device,
+                       MIN(p.device_id) FILTER (WHERE p.in_out = 2)  AS out_device
+                  FROM frs_punch p
+                 WHERE p.emp_no = ANY(:n)
+                   AND p.attendance_date BETWEEN :f AND :t
+                 GROUP BY p.emp_no, p.attendance_date
+            """), {"n": emp_nos, "f": frm, "t": to}).mappings().all()
+            names = dict(pg.execute(text("SELECT device_id, name FROM frs_device")).all())
+    except Exception:                                    # noqa: BLE001
+        logger.warning("punch copy unreadable; asking the readers", exc_info=True)
+        return None
+    return {
+        (r["emp_no"], r["on_date"].isoformat()): {
+            "first_in": r["first_in"],
+            "last_out": r["last_out"],
+            "punches": int(r["punches"] or 0),
+            "devices": int(r["devices"] or 0),
+            "in_gate": names.get(r["in_device"]),
+            "out_gate": names.get(r["out_device"]),
+        }
+        for r in rows
+    }
+
+
+def _punches_from_copy(on: date, emp_no: str) -> list[dict] | None:
+    from app import minehub_db
+    if minehub_db.SessionLocal is None or not emp_no:
+        return None
+    try:
+        with minehub_db.SessionLocal() as pg:
+            if not _copy_covers(pg, on, [emp_no]):
+                return None
+            rows = pg.execute(text("""
+                SELECT p.punch_time, p.in_out, p.device_id, d.name
+                  FROM frs_punch p
+                  LEFT JOIN frs_device d ON d.device_id = p.device_id
+                 WHERE p.emp_no = :n AND p.attendance_date = :d
+                 ORDER BY p.punch_time
+            """), {"n": emp_no, "d": on}).all()
+    except Exception:                                    # noqa: BLE001
+        logger.warning("punch copy unreadable; asking the readers", exc_info=True)
+        return None
+    return [{
+        "at": t,
+        "direction": "IN" if m == 1 else "OUT",
+        "device": (name or f"reader {dev}").strip(),
+    } for t, m, dev, name in rows]
