@@ -81,7 +81,13 @@ async def _daily_insights_digest():
             # Two sessions since 3 December 2026: most of the prompt is built
             # from the shared MySQL, the excavator sensor count from minehub.
             # Both in the same `with`, so neither leaks if the other raises.
-            with SessionLocal() as db, MinehubSession() as mh:
+            from app.services.job_lock import exclusive
+            # Both API workers wake at 07:00; one makes the model call.
+            with exclusive("insights_digest") as mine, \
+                    SessionLocal() as db, MinehubSession() as mh:
+                if not mine:
+                    logger.info("7AM digest: the other worker is generating it")
+                    continue
                 result = await generate_insights(
                     db, mh,
                     today.replace(day=1),
@@ -122,10 +128,14 @@ async def _weekly_compliance_digest():
             if MinehubSession is None:
                 logger.error("Compliance digest skipped: no minehub connection.")
                 continue
-            with MinehubSession() as mh:
-                d = compliance_digest.build(mh)
-                key = compliance_digest.raise_episode(mh, d)
-                mh.commit()
+            from app.services.job_lock import exclusive
+            with exclusive("compliance_digest") as mine:
+                if not mine:
+                    continue
+                with MinehubSession() as mh:
+                    d = compliance_digest.build(mh)
+                    key = compliance_digest.raise_episode(mh, d)
+                    mh.commit()
             if key:
                 logger.info(f"Compliance digest raised as {key}: {d.title()}")
             else:
@@ -150,15 +160,18 @@ async def _market_collector():
     await asyncio.sleep(120)
     while True:
         try:
+            from app.services.job_lock import exclusive
             if MineHubSession is not None:
-                db = MineHubSession()
-                try:
-                    ran = market_svc.run_all(db)
-                    if ran:
-                        ok = sum(1 for r in ran if r.get("ok"))
-                        logger.info("market collectors: %d of %d answered", ok, len(ran))
-                finally:
-                    db.close()
+                with exclusive("market_collector") as mine:
+                    if mine:
+                        db = MineHubSession()
+                        try:
+                            ran = market_svc.run_all(db)
+                            if ran:
+                                ok = sum(1 for r in ran if r.get("ok"))
+                                logger.info("market collectors: %d of %d answered", ok, len(ran))
+                        finally:
+                            db.close()
         except Exception as exc:
             logger.warning("market collector pass failed: %s", exc)
         await asyncio.sleep(3600)
@@ -228,10 +241,16 @@ async def _usage_mirror():
     while True:
         try:
             def go() -> dict:
+                from app.services.job_lock import exclusive
                 if MineHubSession is None:
                     return {"errors": ["minehub is not configured"]}
-                with MineHubSession() as pg:
-                    return usage_sync.run_once(pg)
+                # One worker per pass. Two copying at once queued on each
+                # other's row locks -- inserts seen waiting up to 299 s.
+                with exclusive("usage_mirror") as mine:
+                    if not mine:
+                        return {}
+                    with MineHubSession() as pg:
+                        return usage_sync.run_once(pg)
             out = await run_in_threadpool(go)
             if out.get("errors"):
                 logger.warning("usage mirror: %s", "; ".join(out["errors"]))
@@ -266,10 +285,14 @@ async def _fuel_mirror():
     while True:
         try:
             def go() -> dict:
+                from app.services.job_lock import exclusive
                 if MineHubSession is None:
                     return {"errors": ["minehub is not configured"]}
-                with SessionLocal() as db, MineHubSession() as pg:
-                    return fuel_sync.run_once(db, pg)
+                with exclusive("fuel_mirror") as mine:
+                    if not mine:
+                        return {}
+                    with SessionLocal() as db, MineHubSession() as pg:
+                        return fuel_sync.run_once(db, pg)
             out = await run_in_threadpool(go)
             if out.get("errors"):
                 logger.warning("fuel mirror: %s", "; ".join(out["errors"]))
@@ -822,6 +845,29 @@ _SECURITY_HEADERS = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
+
+
+# ── Request timing ────────────────────────────────────────────
+# Until 16 Dec 2026 the only way to find a slow screen was from the database
+# side (pg_stat_statements), which cannot see time spent in MySQL, the gate
+# readers, SAP or Python. Every response now carries Server-Timing (visible in
+# the browser's network panel), and anything at or over SLOW_REQUEST_MS is
+# logged as one line: method, path, status, milliseconds. The path only --
+# never the query string, which can carry employee numbers.
+SLOW_REQUEST_MS = 1000
+
+
+@app.middleware("http")
+async def request_timing(request: Request, call_next):
+    import time as _t
+    started = _t.perf_counter()
+    response = await call_next(request)
+    ms = (_t.perf_counter() - started) * 1000.0
+    response.headers["Server-Timing"] = f"app;dur={ms:.0f}"
+    if ms >= SLOW_REQUEST_MS and request.url.path.startswith("/api"):
+        logger.warning("slow request %s %s %s %.0fms", request.method,
+                       request.url.path, response.status_code, ms)
+    return response
 
 
 @app.middleware("http")
