@@ -166,6 +166,55 @@ def _analysis_sql(prod_day: str):
 _ANALYSIS_SQL_MY = _analysis_sql(_PROD_DAY_MY)
 _ANALYSIS_SQL_PG = _analysis_sql(_PROD_DAY_PG)
 
+# ── SUKINDA FILES THE SAME COMPOSITE UNDER A DIFFERENT NAME ─────────────────
+# Balasore writes the identity as `F1/COMP/01.12.2026` -- furnace, marker, and
+# the production day, which is what _analysis_sql digs out. Sukinda writes
+# `COMPOSITE METAL`: no marker, no furnace, no date anywhere in the string.
+# The `/COMP/` test above therefore removed every Sukinda row before anything
+# else ran, and plant 1110's five chemistry columns were blank on the chart
+# EVERY day while 526 composite rows sat in the table unread.
+#
+# WHY A SECOND QUERY RATHER THAN A WIDER WHERE. Widening the clause above was
+# tried first and moved sixteen Balasore values. Not because it admitted a
+# Balasore row -- the two patterns are disjoint, no Balasore identity begins
+# `COMPOSITE` and no Sukinda identity contains `/COMP/` -- but because 88
+# Balasore day/furnace/characteristic groups hold TWO conflicting composite
+# results, the query carries no ORDER BY, and `analysis[key][param] = value`
+# lets whichever row came back last win. Editing the statement changed the
+# plan, so a different row won. That non-determinism is a real defect and it
+# is NOT this change's to settle -- one of the duplicates is often 0.0000, so
+# picking a winner decides what the plant's published Carbon and Sulphur are.
+# Leaving the statement above untouched, byte for byte, is what makes this
+# change provably neutral for Balasore: same SQL, same data, same plan, same
+# arbitrary-but-unchanged winner.
+#
+# The day comes from SAMPLEDATE, which both engines spell the same way. It is
+# populated on all 526 Sukinda composite rows, and all 106 of its days match a
+# day that already carries yield -- checked, because a day that joined to
+# nothing would have looked exactly like this bug fixed.
+#
+# COMPOSITE HEAT is deliberately not matched. Sukinda files it 28 times and it
+# carries Chromium and Silicon only, at a visibly higher Cr (avg 53.4 against
+# METAL's 51.4), so it is not evidently the same material. It never shares a
+# day with COMPOSITE METAL, so admitting it later cannot collide with
+# anything -- but what it is should come from the plant, not from us.
+_COMPOSITE_SQL = text("""
+    SELECT PLANT              AS plant,
+           SAMPLELOCATION     AS furnace,
+           SAMPLEDATE         AS d,
+           UPPER(SHORTTEXTCHARA) AS chara,
+           RESULT             AS val
+      FROM qm_inprocess_inspect_result
+     WHERE SHIFT = :shift
+       AND PLANT IN :plants
+       AND SAMPLEIDENTITY = 'COMPOSITE METAL'
+       AND SAMPLELOCATION IN :furnaces
+       AND UPPER(SHORTTEXTCHARA) IN :chars
+       AND SAMPLEDATE BETWEEN :frm AND :to
+""").bindparams(bindparam("plants", expanding=True),
+                bindparam("chars", expanding=True),
+                bindparam("furnaces", expanding=True))
+
 
 def _f(v: Any) -> float | None:
     return None if v is None else float(v)
@@ -223,6 +272,16 @@ def get_plant_output(db: Session, frm: date, to: date) -> dict:
     }):
         key = (r.plant, r.d, r.furnace)
         analysis[key][CHARS[r.chara]] = _f(r.val)
+
+    # The composite-named read, for the plants that spell it that way. Keys
+    # carry the plant and the two conventions never meet on one plant, so
+    # this cannot overwrite anything the read above established.
+    for r in sap_rows(db, _COMPOSITE_SQL, {
+        "frm": frm, "to": to, "plants": plants,
+        "shift": COMPOSITE_SHIFT, "chars": list(CHARS),
+        "furnaces": FURNACE_CODES,
+    }):
+        analysis[(r.plant, r.d, r.furnace)][CHARS[r.chara]] = _f(r.val)
 
     rows: list[dict] = []
     for p in produced:
