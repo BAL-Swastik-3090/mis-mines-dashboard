@@ -29,6 +29,12 @@ class AmiraStage(BaseModel):
     # Against the last stage that carries a figure, which while the chain is
     # part-sourced is not always the stage immediately to the left.
     chromium_loss:     Optional[float] = None
+    # SHOWN AS "Monetary Chromium Loss" SINCE THE ORE-PRICED FORMULA LANDED,
+    # but the key keeps its old name on purpose. services/six_sigma_projects.py
+    # reads it, and the whole point of this schema is that a key the model does
+    # not name is dropped in silence -- a rename here would blank a figure on
+    # another screen with nothing failing in between. The label lives in
+    # AmiraAccountingTable.tsx; this is the wire name, and they differ.
     contribution_loss: Optional[float] = None
     # WHICH stage the loss above was measured against. KEEP DECLARED -- without
     # it response_model drops the key and the screen silently stops saying that
@@ -87,15 +93,26 @@ class AmiraResponse(BaseModel):
     #: Both balances, ore first. The screen renders one table per chain.
     chains:    list[AmiraChain]
     cr2o3_to_cr: float
-    # The three terms behind Contribution Loss, published rather than reduced to
-    # the single factor they currently multiply out to. When NSR moves, the
-    # screen has to be able to show which input changed.
+    # THE TERM MONETARY CHROMIUM LOSS IS PRICED WITH, since migration 186:
+    # Rs per tonne of Cr2O3. A loss in MT of chromium is divided by cr2o3_to_cr
+    # above to get the oxide tonnage, then multiplied by this. Published so the
+    # screen can show the figure behind the money rather than a factor nobody
+    # can point at.
+    #
+    # KEEP DECLARED -- response_model drops any field the schema does not name,
+    # so leaving it out sends the rate footnote to the browser without the one
+    # number it is now about.
+    cr2o3_value_per_t:         float | None = None
+    # The three terms behind the OLD ferro-chrome route, kept because they are
+    # what every figure filed before migration 186 was computed from. AMIRA no
+    # longer prices with them; a report re-run over an earlier month still has
+    # to be able to say what it used.
     #
     # OPTIONAL SINCE MIGRATION 143, because they now come from an
     # effective-dated table rather than from constants in the service. If no
     # period can be read -- none filed, or minehub unreachable -- they are
-    # None and every Contribution Loss on the screen is blank, which is the
-    # deliberate choice: an unpriced loss is better than one priced at a
+    # None and every Monetary Chromium Loss on the screen is blank, which is
+    # the deliberate choice: an unpriced loss is better than one priced at a
     # number nobody can point at. Declared None-able so that state survives
     # the response model instead of failing validation and turning a blank
     # footnote into a 500.

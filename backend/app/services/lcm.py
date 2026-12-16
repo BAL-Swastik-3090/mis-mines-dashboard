@@ -24,6 +24,7 @@ Machine split supplied by the mine:
     OB  excavation → TATA-370(5), TATA-370(4), TATA-220(8)
 """
 from __future__ import annotations
+import logging
 import math
 import time
 from datetime import date
@@ -39,6 +40,10 @@ from app.services import lcm_settings as lset
 from app.services import equipment_settings as eqs
 from app.services import shift_log
 from app.services.oee import EXCAVATORS as _FLEET_SPEC
+
+# Only the AMIRA fetch below logs, and it logs because it SWALLOWS. A bare
+# except that says nothing is how a card goes quietly missing for a month.
+logger = logging.getLogger(__name__)
 
 # Actuals are net of SAP reversal documents. Without this the ore deviation
 # was UNDERSTATED — Aug 2026 read 8,366 MT / Rs 13.75 Cr instead of
@@ -1532,6 +1537,54 @@ def _money(v: float | None) -> float | None:
     return None if v is None else round(v / 100000.0, 2)
 
 
+#: The settings key AMIRA's ROM loss is classified under. It is NOT a column
+#: of mines_tipper_details and never will be -- discover_loss_heads() walks
+#: that table's columns and looks each one up in the settings, so this row is
+#: invisible there and the equipment matrix can never try to SELECT it. This
+#: is the one place that asks for it by name. See migration 201.
+AMIRA_LOSS_COLUMN = "chromium_loss_amira"
+AMIRA_LOSS_LABEL  = "Chromium Loss (AMIRA)"
+
+
+def _amira_rom_loss_rs(db: Session, from_date: date, to_date: date) -> float | None:
+    """AMIRA's ROM Monetary Chromium Loss for this window, in RUPEES.
+
+    THE ROM COLUMN ONLY, of the Ore chain -- the metal the block model said
+    was there and the weighed, assayed ROM did not carry. The stages after it
+    are somebody else's: ROM Stack and Mines Despatch are charged as a quality
+    variance, and Plant Receipt is the plant's gate. Mines Operation answers
+    for what came out of the ground, so that is the one column that lands on
+    this structure.
+
+    RUPEES, NOT LACS, because every figure in this module is rupees until
+    _money() divides it at the edge. AMIRA publishes lacs, so it is multiplied
+    back up here -- once, named, in the one place that knows both conventions.
+    A figure a hundred thousand times too small would still look plausible on
+    a card, which is exactly why this does not happen inline.
+
+    NEVER RAISES. AMIRA reads minehub for its rate and SAP for its despatch;
+    either can be down, and an LCM structure that 500s because a figure it
+    merely adds on could not be fetched would be a worse trade than a card
+    that is briefly missing one line. None means "not available", and the
+    reconciliation block below reports it rather than hiding it.
+    """
+    try:
+        from app.services.amira import get_amira_accounting
+        a = get_amira_accounting(db, from_date, to_date)
+        for chain in a.get("chains") or []:
+            if chain.get("key") != "ore":
+                continue
+            for st in chain.get("stages") or []:
+                if st.get("key") == "rom":
+                    lacs = st.get("contribution_loss")
+                    return None if lacs is None else lacs * 100000.0
+        return None
+    except Exception:                                   # noqa: BLE001
+        logger.warning("AMIRA ROM loss unavailable for the LCM structure",
+                       exc_info=True)
+        return None
+
+
 def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
     """The summary and the seven-head loss structure, for one window."""
     eq = get_lcm_by_equipment(db, from_date, to_date)
@@ -1546,7 +1599,31 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
     cob = get_cob_lcm(db, from_date, to_date)
     cob_total = (cob.get("totals") or {}).get("loss_amount")
 
+    # AMIRA rides alongside too, and for the same reason COB does: it is a
+    # real loss this estate already measures, in rupees, that no downtime row
+    # can ever produce. The difference is WHOSE it is -- COB belongs to the
+    # plant and sits on its own card, this belongs to Mines Operation and sits
+    # on theirs. It carries no MT: contained chromium is not ore tonnage, and
+    # adding it to a column of ore MT would corrupt the one figure that has to
+    # keep matching the deviation.
+    amira_total = _amira_rom_loss_rs(db, from_date, to_date)
+
     settings = lset.resolve_detached(from_date)
+
+    # HOW IT IS CLASSIFIED IS THE MINE'S, NOT THIS FILE'S. Loss type, KAM and
+    # the node it rolls up to all come from the LCM KAM Selector, exactly like
+    # the other twenty-six heads. The defaults below apply only when minehub
+    # cannot be read, and they are what migration 201 seeded, so an outage
+    # shows the same figure in the same place rather than a different one.
+    _ah = ((settings or {}).get("heads") or {}).get(AMIRA_LOSS_COLUMN) or {}
+    amira_type  = _ah.get("loss_type") or "Controllable"
+    amira_role  = _ah.get("role_code") or ROLE_MINES_OP
+    amira_kam   = _ah.get("kam_name")
+    amira_label = _ah.get("label") or AMIRA_LOSS_LABEL
+    # Switched off on the selector means switched off here. A head the mine has
+    # retired must stop moving money, not just stop being listed.
+    if _ah.get("is_active") is False:
+        amira_total = None
     all_roles = (settings or {}).get("roles") or []
     if not all_roles:                       # minehub unreachable
         all_roles = ([{"role_code": CHIEF_OF_MINES["role"],
@@ -1608,6 +1685,35 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
             "value_lacs":       _money(rs),
         })
 
+    # ── AMIRA'S ROM LOSS JOINS THE BUCKETS, IT DOES NOT SIT BESIDE THEM ────
+    # Put through the same split as every other head, so a figure the mine has
+    # called Controllable is counted as controllable EVERYWHERE -- the card
+    # here, the KAM-wise table on the Executive Summary, and the controllable
+    # loss the KAM ratings are scored on. Adding it only to the total, as the
+    # first cut did, left those three screens disagreeing: the Executive
+    # Summary showed Ctrl + Non-Ctrl falling short of its own Total with
+    # nothing on the row to say why.
+    #
+    # NO MT, on purpose. Contained chromium is not ore at the face, and the MT
+    # columns have to keep footing to the ore deviation.
+    if amira_total is not None:
+        _ab = buckets.get(amira_role) or buckets[ROLE_UNMAPPED]
+        if amira_type == "Controllable":
+            _ab["ctrl_rs"] += amira_total
+        elif amira_type == "Non Controllable":
+            _ab["nctrl_rs"] += amira_total
+        else:
+            _ab["uncl_rs"] += amira_total
+        _ab["heads"] += 1
+        _ab["loss_heads"].append({
+            "loss_description": amira_label,
+            "loss_type":        amira_type,
+            "column":           AMIRA_LOSS_COLUMN,
+            "kam":              amira_kam,
+            "variance_mt":      None,
+            "value_lacs":       _money(amira_total),
+        })
+
     rate_available = rate is not None
 
     def node(code: str) -> dict:
@@ -1617,6 +1723,13 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
         b = buckets[code]
         b["loss_heads"].sort(key=lambda x: -(x["variance_mt"] or 0))
         is_cob = code == ROLE_COB
+        # WHOSE CARD IT LANDS ON, by role and never by the person's name --
+        # the owner of Head Mines Operation has changed once already, and a
+        # name match would have silently moved the figure to nobody.
+        # ALREADY INSIDE ctrl/nctrl/uncl ABOVE. Carried here only so the card
+        # can name it under the split it belongs to -- never added again.
+        amira_rs = (amira_total if (amira_total is not None
+                                    and code == amira_role) else None)
         # COB carries ONE figure and no split: LCM for COB attributes the
         # plant's deviation to causes, and has no controllability dimension
         # anywhere in it. Zeros here would claim the plant had no controllable
@@ -1655,6 +1768,13 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
             # the plant -- which is exactly why the card itself shows a dash.
             "loss_heads_unit":  "concentrate_mt" if is_cob else "ore_mt",
             "loss_heads":       b["loss_heads"],
+            # A BREAKDOWN LINE, NOT A FOURTH TOTAL. It sits inside whichever of
+            # the three rows above the mine classified it into, and the card
+            # prints it beneath that row as "of which" -- so the split still
+            # adds up while the figure stays named.
+            "amira":            {"variance_mt": None, "value_lacs": _money(amira_rs)},
+            "amira_type":       amira_type if amira_rs is not None else None,
+            "shows_amira":      amira_rs is not None,
         }
 
     children = [node(c["role_code"]) for c in
@@ -1710,6 +1830,14 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
                              "value_lacs": across("unclassified", "value_lacs")},
         "cob":              {"variance_mt": None, "value_lacs": _money(cob_total)},
         "shows_cob":        True,
+        # The Chief's figures are across() over the children, so this is
+        # ALREADY inside his Controllable (or whichever split the mine chose)
+        # by way of Head Mines Operation -- nothing is added here. Carried so
+        # his card can print the same "of which" line his head's card does,
+        # and so the two visibly agree.
+        "amira":            {"variance_mt": None, "value_lacs": _money(amira_total)},
+        "amira_type":       amira_type if amira_total is not None else None,
+        "shows_amira":      amira_total is not None,
         "loss_heads_unit":  "ore_mt",
         # THE CHIEF'S LIST IS EVERY HEAD UNDER HIM, AND IT FOOTS TO HIS CARD.
         # His Total carries COB, so the list carries a COB line too -- the
@@ -1772,10 +1900,15 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
             "ore_deviation":        basis["ore_deviation"],
             "matrix_value_lacs":    _money(eq["totals"]["loss_amount"]),
             "cob_value_lacs":       _money(cob_total),
+            # STATED AND ADDED INTO THE EXPECTATION. Left out, this block
+            # would report value_matches false on a root that is right, and
+            # the banner it drives would call a correct structure broken.
+            "amira_value_lacs":     _money(amira_total),
             "root_mt":              root["total"]["variance_mt"],
             "root_value_lacs":      root["total"]["value_lacs"],
             "expected_value_lacs":  _money((eq["totals"]["loss_amount"] or 0.0)
-                                           + (cob_total or 0.0))
+                                           + (cob_total or 0.0)
+                                           + (amira_total or 0.0))
                                     if rate_available else None,
             "mt_matches": (root["total"]["variance_mt"] is not None
                            and abs(root["total"]["variance_mt"]
@@ -1785,6 +1918,7 @@ def get_loss_structure(db: Session, from_date: date, to_date: date) -> dict:
                 or (root["total"]["value_lacs"] is not None
                     and abs(root["total"]["value_lacs"]
                             - _money((eq["totals"]["loss_amount"] or 0.0)
-                                     + (cob_total or 0.0))) < 0.05)),
+                                     + (cob_total or 0.0)
+                                     + (amira_total or 0.0))) < 0.05)),
         },
     }

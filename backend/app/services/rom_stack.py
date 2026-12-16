@@ -366,7 +366,129 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
     return out
 
 
+def _shape_sample(r: Any) -> dict:
+    """One ROM sample as the entry screen wants it."""
+    d = dict(r)
+    for k in ("qty_mt", "moisture_pct", "cr2o3_pct", "feo_pct",
+              "block_cr2o3_pct", "stacked_mt"):
+        d[k] = float(d[k]) if d[k] is not None else None
+    d["on_date"] = d["on_date"].isoformat()
+    d["ratio"] = ratio(d["cr2o3_pct"], d["feo_pct"])
+    d["remaining_mt"] = round((d["qty_mt"] or 0.0) - (d["stacked_mt"] or 0.0), 3)
+    d["block_number"] = block_number(d["block_mrl"], d["block_x"],
+                                     d["block_y"], d["block_z"])
+    return d
+
+
+def unstacked_samples(pg: Session) -> list[dict]:
+    """Every ROM sample that has never been put on a stack.
+
+    THE MINE'S RULE, 12 December 2026: a sample belongs to one stack. Once it
+    is drawn on, it leaves this list for good -- so the person building
+    tomorrow's stack cannot pick up a parcel that went into yesterday's, which
+    is the way the same ore got counted twice.
+
+    `available_samples` asks a different question and still offers a drawn-on
+    sample with its remaining tonnage beside it, because correcting a stack
+    that already holds one has to show it. This list is for choosing what to
+    build next, and there a used sample is simply gone.
+
+    Oldest first, deliberately: this is a backlog, and the oldest unstacked
+    parcel is the one most likely to be forgotten.
+    """
+    rows = pg.execute(text("""
+        SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
+               e.qty_mt, e.moisture_pct, e.cr2o3_pct, e.feo_pct,
+               e.block_mrl, e.block_cr2o3_pct, e.destination,
+               e.block_x, e.block_y, e.block_z,
+               0 AS stacked_mt
+          FROM minehub.mines_rom_entry e
+          JOIN minehub.mines_rom_location l ON l.location_id = e.location_id
+         WHERE NOT EXISTS (SELECT 1
+                             FROM minehub.mines_rom_stack_line n
+                            WHERE n.rom_id = e.rom_id)
+         ORDER BY e.on_date, e.shift, e.rom_id
+    """)).mappings()
+    return [_shape_sample(r) for r in rows]
+
+
 # ── the despatch side ───────────────────────────────────────────────────────
+
+def overdraw(pg: Session, stack_id: int | None,
+             lines: list[dict]) -> list[str]:
+    """Which lines take more of a sample than the sample still has.
+
+    A SAMPLE IS APPORTIONED ACROSS STACKS, so what is left of one is its own
+    tonnage less every share already taken. The shares to subtract are the
+    OTHER stacks' -- this stack's stored lines are being replaced by the ones
+    in hand, so counting them too would make every correction read as a
+    second draw.
+
+    -- WHY IT ALLOWS AN OVERDRAW IT DID NOT CAUSE -------------------------
+    Twenty-three samples were already overdrawn when this was written, by
+    stacks built from the mine's workbook: the sheet's M QTY and the typed
+    ROM entry are two separate measurements and nobody reconciled them. A
+    plain `taken > left` would refuse to save those stacks at all -- and an
+    unsaveable stack is the exact fault this change exists to remove. So the
+    bar is what the stack ALREADY draws: keep it, or reduce it, but never
+    push it further past what the sample holds. A clean sample is held to the
+    sample; a spoiled one can only improve.
+    """
+    want: dict[int, list[tuple[int, float]]] = {}
+    for i, ln in enumerate(lines):
+        if ln.get("rom_id"):
+            want.setdefault(ln["rom_id"], []).append((i, float(ln["qty_mt"])))
+    if not want:
+        return []
+    # `sid` is -1 for a stack that does not exist yet, never NULL: a
+    # comparison against NULL is neither true nor false, so both subqueries
+    # would come back empty and every overdraw would read as allowed. No
+    # stack_id is -1, so a new stack matches nothing and `elsewhere` -- the
+    # tonnage already taken by other stacks -- correctly means every line.
+    rows = pg.execute(text("""
+        SELECT e.rom_id, e.qty_mt,
+               (e.trips IS NOT NULL AND e.qty_mt = e.trips * 10) AS nominal,
+               COALESCE((SELECT SUM(n.qty_mt)
+                           FROM minehub.mines_rom_stack_line n
+                          WHERE n.rom_id = e.rom_id
+                            AND n.stack_id <> :sid), 0)
+                 AS elsewhere,
+               COALESCE((SELECT SUM(n.qty_mt)
+                           FROM minehub.mines_rom_stack_line n
+                          WHERE n.rom_id = e.rom_id
+                            AND n.stack_id = :sid), 0)
+                 AS mine
+          FROM minehub.mines_rom_entry e
+         WHERE e.rom_id = ANY(:ids)
+    """), {"ids": list(want), "sid": stack_id if stack_id else -1}).mappings()
+
+    out: list[str] = []
+    for r in rows:
+        # A NOMINAL ROM FIGURE IS NOT A BALANCE TO HOLD ANYONE TO.
+        # 29 of November 2026's 64 ROM rows were typed as exactly trips x 10
+        # -- ten tonnes a trip, which is nobody's measurement. Across those
+        # rows the stacks come to 1.135 times the ROM; across the rows that
+        # ARE measurements they come to 0.715, and only 2 of 21 exceed it.
+        # So 21 of the 23 "overdrawn" samples are not overdrawn at all: the
+        # weighbridge figure on the stack is right and the ROM figure is
+        # light. Enforcing against it would refuse real tonnage in favour of
+        # a placeholder. December's 23 rows carry none of this, so the check
+        # binds on everything entered since -- which is the point.
+        if r["nominal"]:
+            continue
+        taken = sum(q for _, q in want[r["rom_id"]])
+        left = float(r["qty_mt"]) - float(r["elsewhere"])
+        # The floor described above: never refuse what is already stored.
+        bar = max(left, float(r["mine"]))
+        if taken > bar + 0.001:
+            at = " and ".join(f"line {i + 1}" for i, _ in want[r["rom_id"]])
+            out.append(
+                f"{at[0].upper()}{at[1:]}: {taken:.3f} MT drawn from a sample "
+                f"with {max(left, 0):.3f} MT left of its "
+                f"{float(r['qty_mt']):.3f} MT. "
+                f"Reduce it by {taken - bar:.3f} MT.")
+    return out
+
 
 def despatch_for(pg: Session, keys: list[str]) -> dict[str, dict]:
     """What SAP shipped under each stack key: {key: {batch, trips, qty_mt}}.

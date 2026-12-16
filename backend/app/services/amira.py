@@ -73,41 +73,50 @@ from app.services.quality_e2e import get_quality_e2e, totals_by_stream
 logger = logging.getLogger(__name__)
 
 # Cr2O3 -> Cr. Stoichiometric: (2 x 52.00) / (2 x 52.00 + 3 x 16.00).
-CR2O3_TO_CR = 104.0 / 152.0
+#
+# BOUND, NOT RESTATED. The same ratio runs backwards when a loss is valued
+# (Cr -> Cr2O3), and the entry screen previews that figure, so fecr_rates
+# needs it too. It is defined there -- the module this one imports -- and
+# bound here so there is one definition rather than two that can drift.
+CR2O3_TO_CR = fecr_rates.CR2O3_TO_CR
 
-# ── CONTRIBUTION, AS THE WORKBOOK COMPUTES IT ────────────────────────────────
-# Summary!D10 is  =(D9/0.6) * Contribution!$E$3 / 10^5 , and Contribution!E3 is
-# =E1-E2, NSR minus variable cost. So the chain is NOT a rate per MT of
-# chromium; it goes through the ferrochrome that chromium would have become:
+# ── MONETARY CHROMIUM LOSS: THE ORE IS PRICED, NOT THE METAL ─────────────────
+# A chromium loss is converted back to the oxide it was weighed and assayed as,
+# and that oxide is priced:
 #
 #     chromium lost (MT)
-#       / 0.60                 -> MT of ferrochrome not produced (HC FeCr is
-#                                 60% Cr, so a tonne of metal needs 0.6 t of Cr)
-#       x 45,000 Rs/MT         -> contribution forgone on that metal
-#       / 100,000              -> expressed in Rs. Lacs
+#       x 152/104              -> tonnes of Cr2O3 lost (= / 0.6842, x 1.4615)
+#       x cr2o3_value_per_t    -> Rs
+#       / 100,000              -> Rs. Lacs
 #
-# It happens to reduce to "chromium loss x 0.75", and an earlier version of this
-# file was written that way. That number is right and tells you nothing: the
-# moment NSR moves it is wrong, and nobody reading 0.75 could see which of the
-# three inputs had changed. Kept as the workbook's own three terms.
+# At the mine's 20,000 Rs/t that is 29,230.77 Rs per MT of chromium, and the
+# sheet this came from checks out on it: 142.28 MT -> 207.94 t Cr2O3 ->
+# Rs 41.59 lacs, and -6.56 -> Rs (1.92) lacs.
 #
-# HARD-CODED FOR NOW, AT THE MINE'S INSTRUCTION, and named so the day they move
-# is a one-line change here rather than a hunt for a magic number. NSR is a
-# market price and will eventually want a source of its own, the way the IBM
-# rate got one in services/ibm_rates.py.
-# THESE THREE ARE NO LONGER CONSTANTS. They come from
+# WHAT IT REPLACED, AND WHY THE FIGURES MOVED. Until migration 186 the loss was
+# valued through the ferro-chrome it would have become -- divide by the FeCr
+# grade, multiply by (NSR - variable cost) -- which came to 50,000 Rs per MT of
+# chromium on the November period. Every money figure on AMIRA therefore falls
+# to 0.5846 of what it was. NOTHING ABOUT THE CHROMIUM CHANGED: every Net
+# Chromium and every Chromium Loss in MT is the figure it was before, because
+# only the price of a lost tonne moved, not the count of them.
+#
+# The old route assumed two things the oxide route does not: that the furnace
+# was idle for want of this ore, and that contained chromium all reaches metal.
+# This material is sold and assayed as Cr2O3, so the oxide price is the one
+# term that is actually observed rather than modelled.
+#
+# THE PRICE IS NOT A CONSTANT, THE RATIO IS. cr2o3_value_per_t comes from
 # minehub.mines_fecr_contribution_rate, effective-dated, through
-# services/fecr_rates.py -- the source the paragraph above said NSR would
-# eventually want. A report uses the period in force in the month it ends in,
-# so a past month reproduces instead of being silently repriced.
+# services/fecr_rates.py; a report uses the period in force in the month it
+# ends in, so a past month reproduces instead of being silently repriced.
+# 152/104 stays in code because it is stoichiometry, not policy.
 #
-# NOTHING IS KEPT HERE AS A FALLBACK, deliberately. The values that used to
-# sit here are the seed row in migration 143, so the day it is applied every
-# figure on the screen is unchanged to the paisa. A second copy here would be
+# NOTHING IS KEPT HERE AS A FALLBACK, deliberately. A second copy here would be
 # a number that can disagree with the table while looking authoritative --
 # which is precisely how the IBM rates in lcm.py went a month stale without
-# anybody noticing. If no period can be read, Contribution Loss is blank and
-# the screen says why.
+# anybody noticing. If no period can be read, Monetary Chromium Loss is blank
+# and the screen says why.
 
 # Rs -> Rs. Lacs, the 10^5 in the formula.
 LAKH = 100_000.0
@@ -612,15 +621,16 @@ def _net_chromium(ore_qty: float | None,
     return ore_qty * (1.0 - moisture / 100.0) * (cr2o3 / 100.0) * CR2O3_TO_CR
 
 
-def _contribution(cr_loss: float | None,
-                  rate: dict[str, Any]) -> float | None:
-    """Rs. Lacs of contribution forgone on `cr_loss` MT of chromium.
+def _monetary_chromium_loss(cr_loss: float | None,
+                            rate: dict[str, Any]) -> float | None:
+    """Rs. Lacs lost on `cr_loss` MT of chromium, priced as the oxide it was.
 
-    Summary!D10 verbatim: (loss / 0.6) x 45,000 / 10^5 — except that the 0.6
-    and the 45,000 are now the period's, not the file's. Sign is carried
-    through, so a stage that GAINED chromium shows a negative contribution
-    loss rather than being clamped at zero — the workbook prints that as
-    (55.07) and the Total column depends on it being signed.
+    Converts back to Cr2O3 by the same stoichiometry that made it chromium
+    (divide by 104/152, i.e. multiply by 1.4615) and prices that at the
+    period's Rs/t. Sign is carried through, so a stage that GAINED chromium
+    shows a negative figure rather than being clamped at zero — the workbook
+    prints those in brackets and the chain's own total depends on them being
+    signed.
 
     NO RATE MEANS NO FIGURE. If no period could be read the cell is blank, the
     same as a missing moisture leaves Net Chromium blank: an unpriced loss
@@ -629,10 +639,15 @@ def _contribution(cr_loss: float | None,
     """
     if cr_loss is None or not rate.get("available"):
         return None
-    content = rate["fecr_cr_content"]
-    if not content:
+    oxide_rate = rate.get("cr2o3_value_per_t")
+    if not oxide_rate:
         return None
-    return (cr_loss / content) * rate["contribution_per_mt"] / LAKH
+    # cr_loss / CR2O3_TO_CR is the oxide tonnage, NOT cr_loss * CR2O3_TO_CR.
+    # Chromium is the lighter part of the compound, so there is always MORE
+    # oxide than chromium: 142.28 MT of Cr was 207.94 t of Cr2O3. Multiplying
+    # instead would understate every figure by a factor of 2.14 and still look
+    # entirely plausible on the screen.
+    return (cr_loss / CR2O3_TO_CR) * oxide_rate / LAKH
 
 
 def _round(v: float | None, places: int = 2) -> float | None:
@@ -905,7 +920,7 @@ def _cob_balance(db: Session, frm: date, to: date,
             # for the keys in COB_CONTRIBUTION_WITHHELD.
             "contribution_loss": (
                 None if key in COB_CONTRIBUTION_WITHHELD
-                else _round(_contribution(chromium_loss, rate))),
+                else _round(_monetary_chromium_loss(chromium_loss, rate))),
             "loss_against": against if chromium_loss is not None else None,
         })
 
@@ -1234,7 +1249,7 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],  # noqa: C901
             "stacks": f.get("stacks"),
             "net_chromium": _round(net),
             "chromium_loss": _round(loss),
-            "contribution_loss": _round(_contribution(loss, rate)),
+            "contribution_loss": _round(_monetary_chromium_loss(loss, rate)),
             "loss_against": loss_against,
             # WHY THIS COLUMN IS EMPTY, when its source could say. Set only on
             # a stage with no figures, and only by the source that knows --
@@ -1397,10 +1412,10 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
                          "and Tailings restates the plant’s own loss by "
                          "a second route. Two moistures are not readings — "
                          "COB Stack takes Production’s, and Tailings "
-                         "carries the mine’s stated 30%. The contribution "
-                         "loss on Production and COB Stack is held back at "
-                         "the mine’s request; both chromium losses are "
-                         "unchanged."),
+                         "carries the mine’s stated 30%. The monetary "
+                         "chromium loss on Production and COB Stack is "
+                         "held back at the mine’s request; both "
+                         "chromium losses are unchanged."),
                 "stages": cob_stages,
                 "total": cob_total,
                 "pending_stages": [x["label"] for x in cob_stages
@@ -1417,6 +1432,8 @@ def get_amira_accounting(db: Session, frm: date, to: date) -> dict[str, Any]:
         # response_model=AmiraResponse, which drops any field the schema does
         # not name, so a renamed key reaches the browser as undefined with
         # nothing failing in between.
+        # The term the money is actually built from since migration 186.
+        "cr2o3_value_per_t": rate["cr2o3_value_per_t"],
         "nsr_per_mt_fecr": rate["nsr_per_mt"],
         "variable_cost_per_mt_fecr": rate["variable_cost_per_mt"],
         "contribution_per_mt_fecr": rate["contribution_per_mt"],

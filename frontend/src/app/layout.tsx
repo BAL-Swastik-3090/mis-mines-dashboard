@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Barlow_Condensed, IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import { Archivo, Barlow_Condensed, IBM_Plex_Mono, IBM_Plex_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
 /* ── THE FONTS COME FROM US, NOT FROM GOOGLE ──────────────────────────────
@@ -37,6 +37,33 @@ const mono = IBM_Plex_Mono({
   weight: ["400", "500", "600"],
   variable: "--font-ibm-plex-mono",
 });
+/* ── TWO MORE FACES, FOR THE REBUILT SCREENS ──────────────────────────────
+ *
+ * Archivo carries a WIDTH axis, and the design uses it narrowed — 'wdth' 76
+ * for headings, 72 for figures. That compression is most of what makes the
+ * rebuilt screens read as a spec sheet rather than a web page, and no weight
+ * of Barlow Condensed substitutes for it: Barlow is condensed at one width,
+ * and this design moves between two.
+ *
+ * JetBrains Mono carries the part numbers and labels on those screens. Its
+ * figures are wider-set and its zero is slashed, which matters when somebody
+ * reads MAN-41 or L260423 off the screen onto a phone.
+ *
+ * Both are ADDITIVE. The three families above keep their variables, so every
+ * screen already built renders exactly as it did; a face is retired only once
+ * the last screen using it has been rebuilt. Loaded at build time and served
+ * from this origin for the same reasons as the others — see the note above. */
+const archivo = Archivo({
+  subsets: ["latin"], display: "swap",
+  axes: ["wdth"],
+  variable: "--font-archivo",
+});
+const jetbrains = JetBrains_Mono({
+  subsets: ["latin"], display: "swap",
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-jetbrains",
+});
+
 import Providers   from "./providers";
 import AuthWrapper from "@/components/layout/AuthWrapper";
 
@@ -48,7 +75,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${sans.variable} ${condensed.variable} ${mono.variable}`}>
+    <html lang="en" className={`${sans.variable} ${condensed.variable} ${mono.variable} ${archivo.variable} ${jetbrains.variable}`}>
       {/* Browser extensions write their own classes and attributes onto <body>
           before React hydrates — ClickUp adds clickup-chrome-ext_installed, and
           password managers do the same. React then reports a mismatch it can do

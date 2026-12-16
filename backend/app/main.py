@@ -535,6 +535,11 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # permission rather than a corner of somebody else's.
     ("/api/usage",   ("usage.view", "access.users.view")),
     ("/api/roles",   ("access.users.manage",)),
+    # Data Health matched NO rule here and no page in page_for_path, so any
+    # signed-in person could read it whether or not the rail offered it. It is
+    # Management's screen now (migration 210); the rail entry is the
+    # convenience and this line is the enforcement.
+    ("/api/data-health", ("platform.datahealth.view",)),
     ("/api/minehub", ("platform.registry.view",)),
     # The three plans the mine files. Reading needs plan.view; which of
     # the two departments may WRITE which plan is checked inside the

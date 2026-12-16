@@ -51,6 +51,8 @@ interface Period {
   effective_from: string;
   nsr_per_mt: number;
   variable_cost_per_mt: number;
+  /** Rs per tonne of Cr2O3 — the only term AMIRA now prices a loss with. */
+  cr2o3_value_per_t: number;
   contribution_per_mt: number;
   fecr_cr_content: number;
   lacs_per_mt_chromium: number;
@@ -100,6 +102,7 @@ export default function FecrRateEntryModal({
   const [nsr, setNsr] = useState("");
   const [vcost, setVcost] = useState("");
   const [crPct, setCrPct] = useState("");
+  const [oxide, setOxide] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
@@ -147,10 +150,18 @@ export default function FecrRateEntryModal({
   const fNsr = Number(nsr);
   const fVar = Number(vcost);
   const fCr = Number(crPct) / 100;
-  const filled = nsr !== "" && vcost !== "" && crPct !== "";
-  const numeric = filled && [fNsr, fVar, fCr].every(Number.isFinite);
+  const fOxide = Number(oxide);
+  const filled = nsr !== "" && vcost !== "" && crPct !== "" && oxide !== "";
+  const numeric = filled && [fNsr, fVar, fCr, fOxide].every(Number.isFinite);
   const contribution = numeric ? fNsr - fVar : null;
-  const perMtCr = numeric && fCr > 0 ? (fNsr - fVar) / fCr / 100000 : null;
+  /* WHAT A LOST TONNE OF CHROMIUM COSTS, by the formula AMIRA actually runs:
+     back to the oxide (x 152/104) and priced there. The FeCr terms above are
+     still filed, but they no longer produce this number — so this preview
+     must not be computed from them, or the screen would promise a figure the
+     report does not produce. */
+  const perMtCr = numeric && fOxide > 0
+    ? (fOxide * (152 / 104)) / 100000 : null;
+  const badOxide = oxide !== "" && !(fOxide > 0);
   const lossMaking = numeric && fVar > fNsr;
   const badCr = crPct !== "" && (!(fCr > 0) || fCr > 1);
 
@@ -161,6 +172,7 @@ export default function FecrRateEntryModal({
     setNsr(String(p.nsr_per_mt));
     setVcost(String(p.variable_cost_per_mt));
     setCrPct(String(p.fecr_cr_content * 100));
+    setOxide(String(p.cr2o3_value_per_t));
     setError(null);
     setDone(null);
   }
@@ -176,10 +188,11 @@ export default function FecrRateEntryModal({
         variable_cost_per_mt: fVar,
         // The server wants the fraction; the box asked for a percentage.
         fecr_cr_content: fCr,
+        cr2o3_value_per_t: fOxide,
       });
       setDone(
         (data.replaced ? "Corrected " : "Filed ") + monthOf(effective) +
-        " — " + rupee(data.contribution_per_mt) + "/MT FeCr contribution." +
+        " — " + rupee(data.cr2o3_value_per_t) + "/t Cr\u2082O\u2083." +
         (data.warning ? " " + data.warning : ""));
       await list.refetch();
       await onSaved();
@@ -198,7 +211,7 @@ export default function FecrRateEntryModal({
       `Remove the period starting ${m}?\n\n` +
       `Every AMIRA report from ${m} onwards — up to the next period — will ` +
       `be repriced on whichever period comes before it. If there is none, ` +
-      `those months will show no Contribution Loss at all.`)) return;
+      `those months will show no Monetary Chromium Loss at all.`)) return;
     setBusy(true);
     setError(null);
     try {
@@ -217,7 +230,8 @@ export default function FecrRateEntryModal({
 
   if (!open) return null;
 
-  const canSave = mayEdit && numeric && !badCr && fNsr > 0 && fVar >= 0 && !busy;
+  const canSave = mayEdit && numeric && !badCr && !badOxide
+                  && fNsr > 0 && fVar >= 0 && !busy;
 
   return (
     <FormShell
@@ -235,9 +249,11 @@ export default function FecrRateEntryModal({
             Contribution Rate
           </h2>
           <p className="text-[11px] text-txt-muted leading-relaxed mt-0.5">
-            What a tonne of lost chromium is worth, through the ferro-chrome it
-            would have become. Every Contribution Loss figure on AMIRA is
+            What a tonne of lost chromium is worth, as the Cr₂O₃ it was weighed
+            and assayed as. Every Monetary Chromium Loss figure on AMIRA is
             calculated from the period in force for the month being reported.
+            The ferro-chrome terms are still recorded here, but no longer price
+            anything.
           </p>
         </div>
       </div>
@@ -250,19 +266,20 @@ export default function FecrRateEntryModal({
             <p className="text-[11px] text-txt-secondary leading-relaxed">
               <strong className="text-navy">In force now</strong> — the period
               from {monthOf(inForce.effective_from)}:{" "}
-              NSR {rupee(inForce.nsr_per_mt)} − variable cost{" "}
-              {rupee(inForce.variable_cost_per_mt)} ={" "}
-              <strong>{rupee(inForce.contribution_per_mt)}</strong> per MT FeCr,
-              at {n(inForce.fecr_cr_content * 100, 2)}% Cr. That makes one MT of
-              lost chromium worth{" "}
+              <strong>{rupee(inForce.cr2o3_value_per_t)}</strong> per tonne of
+              Cr₂O₃, which makes one MT of lost chromium worth{" "}
               <strong>{n(inForce.lacs_per_mt_chromium, 4)} Rs. Lacs</strong>.
+              {" "}Also on record: NSR {rupee(inForce.nsr_per_mt)} − variable
+              cost {rupee(inForce.variable_cost_per_mt)} ={" "}
+              {rupee(inForce.contribution_per_mt)} per MT FeCr at{" "}
+              {n(inForce.fecr_cr_content * 100, 2)}% Cr.
             </p>
           ) : (
             <p className="text-[11px] text-amber-900 leading-relaxed flex items-start gap-1.5">
               <AlertTriangle size={12} className="text-amber-600 mt-0.5 shrink-0" />
               <span>
                 <strong>No rate has been filed.</strong> Until one is, AMIRA
-                shows the chromium losses but no Contribution Loss at all —
+                shows the chromium losses but no Monetary Chromium Loss at all —
                 deliberately, because a rupee figure priced at a number nobody
                 can point at is worse than a blank one.
               </span>
@@ -307,29 +324,47 @@ export default function FecrRateEntryModal({
                  onChange={setVcost} disabled={!mayEdit} />
           <Field label="FeCr chromium" unit="% Cr" value={crPct}
                  onChange={setCrPct} disabled={!mayEdit} step="0.01" />
+          {/* THE ONE BOX THAT MOVES AMIRA'S MONEY. The three above are filed
+              for the record; this is what every Monetary Chromium Loss on the
+              screen is calculated from. */}
+          <Field label="Cr₂O₃ value" unit="₹ / tonne Cr₂O₃" value={oxide}
+                 onChange={setOxide} disabled={!mayEdit} />
         </div>
 
         {/* ── 3 · what it will do ──────────────────────────────────────────
             The arithmetic, before it is saved rather than after. A figure
             with a digit missing is obvious here and invisible on a
             dashboard a month later. */}
-        {numeric && !badCr && (
+        {numeric && !badCr && !badOxide && (
           <div className="mt-3 rounded border border-border-light bg-bg-section/40 px-3 py-2">
+            {/* THE FIGURE THAT ACTUALLY REACHES AMIRA IS STATED FIRST, and
+                it comes only from the Cr2O3 value. The FeCr line below is
+                kept because the period still records it, but it is labelled
+                as a record rather than left to read like the working behind
+                the number above it — which is what it used to be. */}
             <p className="text-[11px] text-txt-secondary leading-relaxed">
-              Contribution <strong>{rupee(contribution)}</strong> per MT FeCr
-              ({rupee(fNsr)} − {rupee(fVar)}), at {n(Number(crPct), 2)}% Cr.
+              One MT of lost chromium is{" "}
+              <strong>{n((152 / 104), 4)} t of Cr₂O₃</strong> at{" "}
+              {rupee(fOxide)}/t
               {perMtCr != null && (
-                <> One MT of lost chromium is then worth{" "}
-                  <strong className="text-navy">{n(perMtCr, 4)} Rs. Lacs</strong>.</>
+                <> — worth{" "}
+                  <strong className="text-navy">{n(perMtCr, 4)} Rs. Lacs</strong>{" "}
+                  on every Monetary Chromium Loss cell in AMIRA.</>
               )}
+            </p>
+            <p className="text-[11px] text-txt-light mt-1 leading-relaxed">
+              Also recorded, and no longer used to price a loss: contribution{" "}
+              <strong>{rupee(contribution)}</strong> per MT FeCr
+              ({rupee(fNsr)} − {rupee(fVar)}), at {n(Number(crPct), 2)}% Cr.
             </p>
             {existing && (
               <p className="text-[11px] text-amber-900 mt-1.5 leading-relaxed">
                 <strong>{monthOf(effective)} already has a period</strong> —
                 NSR {rupee(existing.nsr_per_mt)}, variable cost{" "}
                 {rupee(existing.variable_cost_per_mt)},{" "}
-                {n(existing.fecr_cr_content * 100, 2)}% Cr. Saving corrects it
-                rather than adding another.
+                {n(existing.fecr_cr_content * 100, 2)}% Cr,{" "}
+                {rupee(existing.cr2o3_value_per_t)}/t Cr₂O₃. Saving corrects
+                it rather than adding another.
               </p>
             )}
             {lossMaking && (
@@ -391,6 +426,7 @@ export default function FecrRateEntryModal({
                   <th className="text-right font-bold py-1 pr-3">Var cost</th>
                   <th className="text-right font-bold py-1 pr-3">Contribution</th>
                   <th className="text-right font-bold py-1 pr-3">% Cr</th>
+                  <th className="text-right font-bold py-1 pr-3">₹ / t Cr₂O₃</th>
                   <th className="text-right font-bold py-1 pr-3">Rs. Lacs / MT Cr</th>
                   <th className="w-8" />
                 </tr>
@@ -419,6 +455,9 @@ export default function FecrRateEntryModal({
                     </td>
                     <td className="py-1.5 pr-3 text-right tabular-nums">
                       {n(p.fecr_cr_content * 100, 2)}
+                    </td>
+                    <td className="py-1.5 pr-3 text-right tabular-nums font-semibold text-navy">
+                      {rupee(p.cr2o3_value_per_t)}
                     </td>
                     <td className="py-1.5 pr-3 text-right tabular-nums">
                       {n(p.lacs_per_mt_chromium, 4)}

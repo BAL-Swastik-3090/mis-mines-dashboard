@@ -290,7 +290,8 @@ function Face({ node, size = 44 }: { node: LossStructureNode; size?: number }) {
 /** The 4×2 grid on every card: the rows the mine's template lays out. */
 function Measures({ n, dense }: { n: LossStructureNode; dense?: boolean }) {
   const pad = dense ? "py-[3px]" : "py-1";
-  const rows: { label: string; mt: number | null; rs: number | null; tone: string }[] = [
+  const rows: { label: string; mt: number | null; rs: number | null;
+                tone: string; sub?: boolean }[] = [
     { label: "Total", mt: n.total.variance_mt, rs: n.total.value_lacs,
       tone: "font-bold text-navy" },
     { label: "Contrl", mt: n.controllable.variance_mt, rs: n.controllable.value_lacs,
@@ -303,6 +304,24 @@ function Measures({ n, dense }: { n: LossStructureNode; dense?: boolean }) {
   if (n.shows_cob) {
     rows.push({ label: "COB Loss", mt: n.cob.variance_mt, rs: n.cob.value_lacs,
                 tone: "text-[#00838f]" });
+  }
+  // AMIRA's ROM loss is INSIDE one of the three rows above — whichever the
+  // mine classified it into on the KAM Selector — so it is drawn directly
+  // beneath that row as an "of which", never as a fourth figure. Listing it
+  // separately would make the card read as though the split did not add up,
+  // which is exactly the complaint the Executive Summary's own table drew
+  // while this money sat outside the split.
+  if (n.shows_amira) {
+    const host = n.amira_type === "Non Controllable" ? "Non Contrl"
+               : n.amira_type === "Controllable" ? "Contrl"
+               : "Unclassified";
+    const at = rows.findIndex((r) => r.label === host);
+    const line = { label: "\u21B3 Chromium Loss (AMIRA)", mt: n.amira.variance_mt,
+                   rs: n.amira.value_lacs, tone: "text-[#6a1b9a]", sub: true };
+    // If the host row is missing (an Unclassified row is only drawn when it
+    // is non-zero) the line still has to appear, so it goes at the end rather
+    // than being silently dropped.
+    if (at >= 0) rows.splice(at + 1, 0, line); else rows.push(line);
   }
   // A head nobody has classified would otherwise vanish between the two
   // rows above while still sitting in the total.
@@ -318,12 +337,14 @@ function Measures({ n, dense }: { n: LossStructureNode; dense?: boolean }) {
         <tr className="border-b border-border-light">
           <th />
           <th className="px-1.5 pb-1 text-right font-condensed font-bold text-[8.5px]
-                         tracking-widest uppercase text-txt-secondary leading-tight">
+                         tracking-widest uppercase text-txt-secondary leading-tight
+                         whitespace-nowrap">
             Prod Var<span className="block font-normal normal-case tracking-normal
                                      text-[8px] text-txt-light">MT</span>
           </th>
           <th className="px-1.5 pb-1 text-right font-condensed font-bold text-[8.5px]
-                         tracking-widest uppercase text-txt-secondary leading-tight">
+                         tracking-widest uppercase text-txt-secondary leading-tight
+                         whitespace-nowrap">
             Value Var<span className="block font-normal normal-case tracking-normal
                                       text-[8px] text-txt-light">₹ Lacs</span>
           </th>
@@ -332,13 +353,25 @@ function Measures({ n, dense }: { n: LossStructureNode; dense?: boolean }) {
       <tbody>
         {rows.map((r) => (
           <tr key={r.label} className="border-b border-border-light last:border-0">
-            <td className={`${pad} pr-1.5 text-[10px] whitespace-nowrap ${r.tone}`}>
+            {/* THE LABEL WRAPS, THE NUMBERS DO NOT. These cards are a fixed
+                230-270px with overflow-hidden, so a label held on one line
+                pushes the table wider than the card and silently CLIPS the
+                Value Var column off the right edge — no scrollbar, no
+                ellipsis, just a money column that is no longer there. That is
+                what "Chromium Loss (AMIRA)" did the day it was added. Letting
+                the label take a second line costs a few pixels of height and
+                cannot hide a figure; the numeric columns keep nowrap so a
+                value never breaks mid-number. */}
+            <td className={`${pad} pr-1.5 leading-tight ${r.tone} ${
+                            r.sub ? "text-[9px] pl-1 opacity-80" : "text-[10px]"}`}>
               {r.label}
             </td>
-            <td className={`${pad} px-1.5 text-right tabular-nums ${r.tone}`}>
+            <td className={`${pad} px-1.5 text-right tabular-nums
+                            whitespace-nowrap ${r.tone}`}>
               {f1(r.mt)}
             </td>
-            <td className={`${pad} px-1.5 text-right tabular-nums ${r.tone}`}>
+            <td className={`${pad} px-1.5 text-right tabular-nums
+                            whitespace-nowrap ${r.tone}`}>
               {f2(r.rs)}
             </td>
           </tr>

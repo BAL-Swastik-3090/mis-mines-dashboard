@@ -91,3 +91,6 @@ mobile/.expo/
 
 # APKs built on this machine by mobile/scripts/build_local_apk.py.
 mobile/dist-apk/
+
+# local credential scratch, never commit
+Stitch_detail.txt

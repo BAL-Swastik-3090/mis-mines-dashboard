@@ -132,6 +132,28 @@ const said = (d: string) => SAYS[d] ?? { label: d, tone: "slate" as Tone };
 /* The six lists, paired owned-beside-hired, matching the six rings above.
    The membership rule lives in the filter module beside the server's mirror
    of it, not here, so there is one answer to "is this an excavator". */
+/* The three fleets, each with its own ground.
+ *
+ * THE HUES ARE PICKED FROM WHAT STATUS DOES NOT USE. Green, gold and red are
+ * spoken for by the rings -- a panel in any of them would read as a verdict on
+ * the fleet standing on it, so a struggling tipper pair on a green ground
+ * would be saying two opposite things at once. Indigo, violet and slate say
+ * nothing about how a fleet is doing, which is exactly what is wanted from a
+ * background: tell the reader which two cards belong together, and nothing
+ * else.
+ *
+ * Slate falls to Equipment on purpose. It is the band that means "everything
+ * that is not a tipper or an excavator", and a neutral grey is the honest
+ * colour for a remainder -- the two named fleets get the two named hues. */
+const FLEETS = [
+  { kind: "Tipper",    label: "Tippers",
+    wash: "bg-indigo-bg", border: "border-indigo-ring", text: "text-indigo" },
+  { kind: "Excavator", label: "Excavators",
+    wash: "bg-violet-bg", border: "border-violet-ring", text: "text-violet" },
+  { kind: "Equipment", label: "Equipment",
+    wash: "bg-slate-bg",  border: "border-slate-ring",  text: "text-slate" },
+] as const;
+
 const BLOCKS = BANDS.map((b) => ({
   ...b,
   icon: b.band === "Tipper" ? Truck : b.band === "Excavator" ? Tractor : Wrench,
@@ -352,7 +374,8 @@ export default function EquipmentAvailabilitySection() {
             <CardHeader
               title="How much of the fleet can work"
               subtitle="The headline counts every machine in service, hired ones included and counted honestly. Beside it, the fleet split three ways — tippers, excavators, everything else — with what the mine owns next to what it hires."
-              subtitleOnIcon icon={CheckCircle2} tone="gold" />
+              subtitleOnIcon icon={CheckCircle2} tone="gold"
+/>
 
             <div className="grid xl:grid-cols-[13.5rem_1fr] gap-3.5 p-4">
               <div className="flex flex-col justify-center rounded-xl border
@@ -378,15 +401,42 @@ export default function EquipmentAvailabilitySection() {
                 </span>
               </div>
 
-              {/* ONE ROW OF SIX, IN THE ORDER THE MINE READS THEM.
-                  Narrow screens still have to put them somewhere, so they
-                  fall to three and then two -- both even, which keeps each
-                  owned/hired pair on one line instead of splitting a pair
-                  across the break. */}
-              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
-                {board.groups.map((g) => (
-                  <Ring key={g.key} g={g} onClick={() => setOpenBand(g.key)} />
-                ))}
+              {/* THREE PANELS OF TWO, NOT SIX CARDS IN A ROW.
+                  The pair is the unit of meaning here -- owned against hired
+                  for ONE fleet -- and six identical cards in a line left the
+                  reader to work out which two belonged together by reading
+                  the labels. A shared panel does that before a word is read.
+                  The fleet is named once on the panel, so each card inside it
+                  needs only say Owned or Hired. */}
+              <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                {FLEETS.map((f) => {
+                  const pair = board.groups.filter((g) => g.kind === f.kind);
+                  if (pair.length === 0) return null;
+                  const run = pair.reduce((n, g) => n + g.running, 0);
+                  const tot = pair.reduce((n, g) => n + g.total, 0);
+                  return (
+                    <div key={f.kind}
+                      className={`rounded-xl border ${f.border} ${f.wash} p-2.5`}>
+                      <div className="flex items-baseline gap-2 px-1 pb-2">
+                        <span className={`text-[11px] font-bold uppercase
+                                          tracking-[.1em] ${f.text}`}>
+                          {f.label}
+                        </span>
+                        {/* The fleet's own total, so the panel is a figure in
+                            its own right and not only a container. */}
+                        <span className="ml-auto text-[11.5px] tabular-nums text-txt-muted">
+                          <span className="font-semibold text-txt-secondary">{run}</span>
+                          {" "}of {tot} working
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {pair.map((g) => (
+                          <Ring key={g.key} g={g} onClick={() => setOpenBand(g.key)} />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -865,6 +915,9 @@ function Ring({ g, onClick }: { g: Group; onClick: () => void }) {
            style={{ background: `conic-gradient(${col} ${pct}%, #e4e9f1 0)` }}
            role="img"
            aria-label={`${g.key}: ${Math.round(pct)} per cent available`}>
+        {/* ONE bg UTILITY, NOT TWO. A tint was added here beside bg-bg-base
+            and the transparent one won, so the hole went see-through and the
+            donut rendered as a pie. The hole must stay opaque. */}
         <div className="absolute inset-[7px] rounded-full bg-bg-base flex items-center
                         justify-center text-[13.5px] font-bold tabular-nums">
           {g.availability === null ? "—" : `${Math.round(pct)}%`}
@@ -874,9 +927,7 @@ function Ring({ g, onClick }: { g: Group; onClick: () => void }) {
           word alternates Owned, Hired turn the word into noise, while the
           fleet is what the eye is actually looking for. */}
       <div className="mt-2.5 leading-tight">
-        <div className="text-[10.5px] font-medium uppercase tracking-[.08em]
-                        text-txt-light">{g.owner}</div>
-        <div className="text-[13px] font-semibold text-txt-primary">{g.kind}</div>
+        <div className="text-[13px] font-semibold text-txt-primary">{g.owner}</div>
       </div>
       <div className="text-[12px] tabular-nums mt-1">
         <span className="font-semibold text-emerald">{g.running}</span>
