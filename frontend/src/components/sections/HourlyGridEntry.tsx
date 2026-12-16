@@ -279,12 +279,16 @@ export default function HourlyGridEntry({
         </div>
 
         {/* one tab per material, with its day total */}
-        <div role="tablist" aria-label="Material" className="flex items-end gap-0.5 border-b border-[#bfbfbf] pt-2">
+        {/* overflow-x-auto: the material tabs are as many as the mine files
+            and together they are wider than a phone, which pushed the whole
+            PAGE sideways rather than scrolling themselves. shrink-0 keeps
+            each tab its own width instead of squeezing the labels. */}
+        <div role="tablist" aria-label="Material" className="flex items-end gap-0.5 border-b border-[#bfbfbf] pt-2 overflow-x-auto">
           {mats.map((m) => {
             const on = m.code === mat;
             return (
               <button key={m.code} type="button" role="tab" aria-selected={on} onClick={() => setMat(m.code)}
-                      className={`px-4 py-1.5 rounded-t border border-b-0 text-[12px] font-bold tracking-wide inline-flex items-center gap-2
+                      className={`px-4 py-1.5 rounded-t border border-b-0 text-[12px] font-bold tracking-wide inline-flex items-center gap-2 shrink-0
                                   ${on ? "bg-[#9bc2e6] border-[#7f9db9] text-[#0b2545]" : "bg-[#f3f3f3] border-[#d4d4d4] text-[#595959] hover:bg-[#e6eef7]"}`}>
                 {m.label}
                 <span className="font-mono font-semibold text-[11px]">{matTotal(m.code).toLocaleString("en-IN")}</span>

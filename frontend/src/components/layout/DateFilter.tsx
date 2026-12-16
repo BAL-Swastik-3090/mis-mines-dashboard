@@ -183,13 +183,18 @@ export default function DateFilter() {
       <button
         onClick={handleOpen}
         className={cn(
+          // max-md: the whole date range is kept -- it is the one control here
+          // that says what you are looking at -- but set smaller and tighter so
+          // the six header controls fit one phone row instead of five plus a
+          // stranded avatar. At 15px this button alone was 196px of the 375.
           "flex items-center gap-2 px-3 py-1.5 rounded border font-medium transition-all",
+          "max-md:gap-1 max-md:px-2",
           "bg-white border-border text-txt-primary hover:border-accent hover:text-accent",
           open && "border-accent text-accent ring-1 ring-accent/20"
         )}
       >
         <CalendarDays size={14} className="text-accent shrink-0" />
-        <span className="font-condensed font-bold text-[15px] leading-none whitespace-nowrap">
+        <span className="font-condensed font-bold text-[15px] max-md:text-[12px] leading-none whitespace-nowrap">
           {label}
         </span>
         <ChevronDown size={13} className={cn("transition-transform shrink-0", open && "rotate-180")} />

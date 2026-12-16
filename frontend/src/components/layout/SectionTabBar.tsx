@@ -7,7 +7,6 @@ import {
 } from "lucide-react";
 import { useSectionObserver } from "@/hooks/useSectionObserver";
 import { useDateFilter }      from "@/contexts/useDateFilter";
-import { useSidebar }         from "@/contexts/useSidebar";
 import { downloadDashboard }  from "@/utils/downloadDashboard";
 import { withExportMode }     from "@/contexts/useExportMode";
 import { useQueryClient }     from "@tanstack/react-query";
@@ -34,7 +33,6 @@ const TOP_OFFSET = 115;
 export default function SectionTabBar() {
   const activeId                          = useSectionObserver(SECTION_IDS, TOP_OFFSET);
   const { label: dateRange, periodLabel } = useDateFilter();
-  const { collapsed }                     = useSidebar();
   const qc                            = useQueryClient();
   const [downloading, setDownloading] = useState(false);
   const [done, setDone]               = useState(false);
@@ -70,8 +68,8 @@ export default function SectionTabBar() {
 
   return (
     <div
-      style={{ left: collapsed ? "56px" : "200px" }}
-      className="fixed top-[71px] right-0 z-20 bg-white border-b border-[#d0d9e8] shadow-sm h-[44px] flex items-stretch transition-[left] duration-300 ease-in-out"
+      style={{ left: "var(--side-w)" }}
+      className="fixed top-[var(--header-h)] right-0 z-20 bg-white border-b border-[#d0d9e8] shadow-sm h-[44px] flex items-stretch transition-[left] duration-300 ease-in-out"
     >
 
       {/* ── Section tabs — scrollable ─────────────────────── */}

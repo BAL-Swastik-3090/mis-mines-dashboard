@@ -22,14 +22,12 @@
 
 import { DoorOpen } from "lucide-react";
 import { useAppPage } from "@/contexts/useAppPage";
-import { useSidebar } from "@/contexts/useSidebar";
 import { useAuth } from "@/contexts/useAuth";
 import { canOpen } from "@/contexts/pageAccess";
 import { HOTO_TABS } from "./hotoNav";
 
 export default function HotoTabBar() {
   const { page, setPage } = useAppPage();
-  const { collapsed }     = useSidebar();
   const user              = useAuth((s) => s.user);
 
   const tabs = HOTO_TABS.filter((t) => canOpen(user, t.id));
@@ -38,8 +36,8 @@ export default function HotoTabBar() {
 
   return (
     <div
-      style={{ left: collapsed ? "56px" : "200px" }}
-      className="fixed top-[71px] right-0 z-20 bg-white border-b border-[#d0d9e8]
+      style={{ left: "var(--side-w)" }}
+      className="fixed top-[var(--header-h)] right-0 z-20 bg-white border-b border-[#d0d9e8]
                  shadow-sm h-[44px] flex items-stretch
                  transition-[left] duration-300 ease-in-out"
     >

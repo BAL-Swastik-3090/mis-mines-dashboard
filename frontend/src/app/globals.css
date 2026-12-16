@@ -563,3 +563,45 @@ html, body {
 @media (prefers-reduced-motion: reduce) {
   .ev-tab-enter { animation: none; }
 }
+
+/* ── THE SIDEBAR'S WIDTH, IN ONE PLACE ─────────────────────────────────────
+ *
+ * Seven files used to carry `collapsed ? "56px" : "200px"` as an INLINE
+ * style -- the sidebar's own width, `marginLeft` on <main>, and `left` on the
+ * five tab bars. Inline styles beat every class, so no Tailwind breakpoint
+ * could reach them: on a 375px phone the rail kept its 200px and the page it
+ * sat beside got the remaining 175px. That is why the dashboard did not open
+ * properly on a phone, and no amount of responsive work inside the sections
+ * could have fixed it from where it was.
+ *
+ * Those call sites now read `var(--side-w)` and the decision lives here, as a
+ * media query, so it re-answers itself when the window changes without any
+ * JavaScript watching for it.
+ *
+ * `data-side` is an ATTRIBUTE rather than an inline style for the same reason
+ * the bug existed: an inline `--side-w` on <html> would outrank the media
+ * query below and the phone would be back to a 200px rail. Both selectors are
+ * repeated inside the query so neither outranks it.
+ *
+ * Below 768px the rail is a drawer that slides over the page, so the page
+ * itself gets the whole screen and the offset is zero. */
+:root                        { --side-w: 200px; }
+:root[data-side="collapsed"] { --side-w: 56px;  }
+
+@media (max-width: 767px) {
+  :root,
+  :root[data-side="collapsed"] { --side-w: 0px; }
+}
+
+/* ── THE HEADER'S HEIGHT, MEASURED RATHER THAN ASSUMED ─────────────────────
+ *
+ * The starting value only has to be right for the first paint; Header.tsx
+ * measures the real element and overwrites it, and keeps it current with a
+ * ResizeObserver. It is here so that nothing positioned below the header is
+ * laid out against an empty variable before React mounts.
+ *
+ * 71px was the hard-coded figure in twelve files. It was correct for exactly
+ * one case -- a one-row header on a desk -- and silently wrong on a phone,
+ * where the header is two rows and the top of every screen was hidden under
+ * it. Anything that sits below the header reads this now. */
+:root { --header-h: 71px; }

@@ -252,6 +252,12 @@ export default function MineFacesSection() {
           )}
         </div>
 
+        {/* The card around this is overflow-hidden, so a table wider than the
+            card was CLIPPED rather than scrolled -- on a phone the Faces table
+            is 542px in a 375px screen and its Status and Last-planned columns
+            could not be reached at all. The other three tables on this screen
+            were already wrapped this way; this one was missed. */}
+        <div className="overflow-x-auto">
         <table className="w-full text-[12px] border-collapse">
           {head}
           <tbody>
@@ -268,6 +274,7 @@ export default function MineFacesSection() {
             {retired.map(row)}
           </tbody>
         </table>
+        </div>
 
         <p className="px-4 py-2.5 text-[11.5px] text-txt-light border-t border-border-light
                       flex items-start gap-1.5">

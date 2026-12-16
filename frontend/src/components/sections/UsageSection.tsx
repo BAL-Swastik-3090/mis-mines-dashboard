@@ -658,7 +658,7 @@ export default function UsageSection() {
         // bg-bg-soft is the app's page ground, set on <body>. An invented
         // token resolves to nothing, and a sticky bar with no background lets
         // the content scroll straight through it.
-        <div className="sticky top-[71px] z-[15] -mx-1 px-1 py-2 bg-bg-soft
+        <div className="sticky top-[var(--header-h)] z-[15] -mx-1 px-1 py-2 bg-bg-soft
                         border-b border-border-light">
           <div className="flex flex-wrap gap-1.5 p-1 bg-bg-section rounded-xl w-fit">
             {SECTIONS.map((s) => {
