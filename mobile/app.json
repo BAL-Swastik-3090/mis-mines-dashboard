@@ -2,7 +2,7 @@
   "expo": {
     "name": "Kaliapani HOTO",
     "slug": "kaliapani-hoto",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "orientation": "default",
     "scheme": "kaliapanihoto",
     "userInterfaceStyle": "light",
@@ -12,7 +12,7 @@
     ],
     "android": {
       "package": "in.balasorealloys.kaliapani.hoto",
-      "versionCode": 4,
+      "versionCode": 5,
       "allowBackup": false,
       "permissions": [
         "android.permission.CAMERA",

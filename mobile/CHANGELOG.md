@@ -9,6 +9,13 @@ in `app.json` before building (`python scripts/build_local_apk.py` copies them
 into the Android build). That script builds the release. A test build for a
 laptop needs `--dev`, comes out as `hoto-local-dev.apk`, and is never published.
 
+## 0.4.1 (build 5) — 15 December 2026
+
+- Set-up no longer gets stuck after allowing location. When Android sends you to Settings for "Allow all the time", the app now picks up your choice as soon as you come back, instead of waiting for ever on a spinning Finish button
+- The device's position reaches the office straight away on set-up and each time the app opens, instead of five minutes later at the earliest
+- The position is now reported every 5 minutes even when the device is not moving. It used to need 25 metres of movement too, so a tablet parked in a cab or on a desk sent nothing
+- The set-up screen says to set the app's battery use to Unrestricted on Xiaomi, Redmi, realme and Oppo phones, which otherwise stop it in the background
+
 ## 0.4.0 (build 4) — 10 December 2026
 
 - Works from anywhere: the tablet sends on mine Wi-Fi, office Wi-Fi or mobile data, with the office server built in
