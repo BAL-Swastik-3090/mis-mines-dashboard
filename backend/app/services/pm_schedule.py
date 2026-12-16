@@ -150,10 +150,11 @@ def _resolve_names(pg, scope: str) -> tuple[dict, dict]:
     """
     fleet: dict[str, tuple[str, str]] = {}
     by_man: dict[str, tuple[str, str]] = {}
-    for r in pg.execute(text(
-        "SELECT equipment_name, name_shift_log, sap_equipment_no, equipment_class "
-        "FROM oee_equip_master WHERE status = 'ACTIVE'"
-    )).mappings():
+    # Active as of TODAY, from the dated decisions in oee_equip_status. The
+    # master lost its status column in migration 103; reading it there fails
+    # on any database 103 has run on, which includes production.
+    from app.services import equipment_settings as eqs
+    for r in eqs.resolve(pg, date.today(), active_only=True):
         cls = (r["equipment_class"] or "OTHER").upper()
         if cls not in CLASSES:
             cls = "OTHER"

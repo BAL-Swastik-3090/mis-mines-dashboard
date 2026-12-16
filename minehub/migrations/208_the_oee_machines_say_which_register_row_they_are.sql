@@ -113,10 +113,18 @@ DECLARE
     active   integer;
     orphan   integer;
 BEGIN
-    SELECT count(*) FILTER (WHERE asset_id IS NOT NULL),
-           count(*) FILTER (WHERE status = 'ACTIVE')
+    -- Active = the machine's latest status in oee_equip_status effective on
+    -- or before today. The master has no status column since migration 103;
+    -- the first draft of this guard read one, and failed on production.
+    SELECT count(*) FILTER (WHERE m.asset_id IS NOT NULL),
+           count(*) FILTER (WHERE s.status = 'ACTIVE')
       INTO linked, active
-      FROM oee_equip_master;
+      FROM oee_equip_master m
+      LEFT JOIN LATERAL (
+            SELECT st.status FROM oee_equip_status st
+             WHERE st.equipment_name = m.equipment_name
+               AND st.effective_from <= current_date
+             ORDER BY st.effective_from DESC LIMIT 1) s ON true;
 
     IF linked < 43 THEN
         RAISE EXCEPTION 'Only % of the % pairs linked. A fleet_code in the '
@@ -127,8 +135,14 @@ BEGIN
     -- The four that were left on purpose must still be unlinked: if one of
     -- them has acquired an asset_id, somebody guessed and this migration
     -- should not quietly bless it.
-    SELECT count(*) INTO orphan FROM oee_equip_master
-     WHERE status = 'ACTIVE' AND asset_id IS NULL;
+    SELECT count(*) INTO orphan
+      FROM oee_equip_master m
+      JOIN LATERAL (
+            SELECT st.status FROM oee_equip_status st
+             WHERE st.equipment_name = m.equipment_name
+               AND st.effective_from <= current_date
+             ORDER BY st.effective_from DESC LIMIT 1) s ON true
+     WHERE s.status = 'ACTIVE' AND m.asset_id IS NULL;
     RAISE NOTICE 'Migration 208: % of % active OEE rows linked, % awaiting a '
                  'person.', linked, active, orphan;
 END
