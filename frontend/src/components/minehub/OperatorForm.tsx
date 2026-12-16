@@ -720,7 +720,7 @@ export default function OperatorForm({ operatorId, openAt, prefill, onSaved, onD
       {dialogs}
 
       {/* Everything that must stay reachable however far the page has scrolled */}
-      <div className="sticky top-[71px] z-[15] pt-1 pb-2.5 bg-bg-base">
+      <div className="sticky top-[var(--header-h)] z-[15] pt-1 pb-2.5 bg-bg-base">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex items-center gap-3">
             <button onClick={leave}

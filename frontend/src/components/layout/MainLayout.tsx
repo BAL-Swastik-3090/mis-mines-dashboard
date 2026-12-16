@@ -1,4 +1,5 @@
 "use client";
+import { useEffect } from "react";
 import AppSidebar              from "./AppSidebar";
 import CommandPalette          from "./CommandPalette";
 import SectionTabBar           from "./SectionTabBar";
@@ -54,8 +55,24 @@ import EntryHubSection   from "@/components/sections/EntryHubSection";
 
 export default function MainLayout({ children }: { children: React.ReactNode }) {
   const { page }      = useAppPage();
-  const { collapsed } = useSidebar();
+  const { collapsed, mobileOpen, closeMobile } = useSidebar();
   const user          = useAuth((s) => s.user);
+
+  /* The rail's width is decided in CSS (--side-w in globals.css) so that the
+     phone breakpoint can override it; this only publishes which of the two
+     desk widths is current. An ATTRIBUTE, not an inline custom property --
+     an inline one on <html> would outrank the media query and put the 200px
+     rail back on the phone, which is the bug this replaced. */
+  useEffect(() => {
+    const el = document.documentElement;
+    if (collapsed) el.setAttribute("data-side", "collapsed");
+    else           el.removeAttribute("data-side");
+  }, [collapsed]);
+
+  /* A drawer that stays open over the page you just navigated to is a drawer
+     in the way. On a desk this does nothing: the rail is not a drawer there,
+     and mobileOpen is already false. */
+  useEffect(() => { closeMobile(); }, [page, closeMobile]);
 
   // The last line of the same rule the sidebar and the guard use. The guard
   // moves people off a page they cannot open, but it cannot move somebody who
@@ -77,7 +94,6 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
      several of them in a row. */
   const isEntry  = isEntryPage(page) && mayOpen;
 
-  const sideW = collapsed ? "56px" : "200px";
 
   return (
     <>
@@ -104,12 +120,12 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
 
       <main
         id="main" tabIndex={-1}
-        style={{ marginLeft: sideW }}
+        style={{ marginLeft: "var(--side-w)" }}
         className={`
           min-h-screen pb-8
           px-4 sm:px-6 xl:px-8
           transition-[margin-left,padding-top] duration-300 ease-in-out
-          ${isMis || isIntel || isHoto || isPlan || isEntry ? "pt-[115px]" : "pt-[76px]"}
+          ${isMis || isIntel || isHoto || isPlan || isEntry ? "pt-[calc(var(--header-h)+44px)]" : "pt-[calc(var(--header-h)+5px)]"}
         `}
       >
         <div className="max-w-[1920px] mx-auto">

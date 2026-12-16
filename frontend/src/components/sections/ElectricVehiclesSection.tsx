@@ -369,9 +369,11 @@ export default function ElectricVehiclesSection() {
           having to come all the way back up to switch view is the kind of
           friction that stops people using a tab at all.
 
-          top-[71px] clears the application header, which is what every other
-          sticky bar in this codebase sits under; z-[15] matches it too. */}
-      <div className="sticky top-[71px] z-[15] -mx-1 flex flex-wrap items-center justify-between gap-3
+          top is --header-h, the height the header reports for itself, which
+          is what every other sticky bar in this codebase sits under; z-[15]
+          matches it too. It was the literal 71px until that turned out to be
+          a desk-only figure -- the header is taller on a phone. */}
+      <div className="sticky top-[var(--header-h)] z-[15] -mx-1 flex flex-wrap items-center justify-between gap-3
                       border-b border-border bg-[#f5f7fb]/95 px-1 py-3 backdrop-blur-sm">
         <div>
           <div className="flex items-center gap-2">

@@ -22,14 +22,12 @@
 
 import { ClipboardPaste } from "lucide-react";
 import { useAppPage } from "@/contexts/useAppPage";
-import { useSidebar } from "@/contexts/useSidebar";
 import { useAuth } from "@/contexts/useAuth";
 import { canOpen } from "@/contexts/pageAccess";
 import { ENTRY_TABS } from "./entryNav";
 
 export default function EntryTabBar() {
   const { page, setPage } = useAppPage();
-  const { collapsed }     = useSidebar();
   const user              = useAuth((s) => s.user);
 
   const tabs = ENTRY_TABS.filter((t) => canOpen(user, t.id));
@@ -37,8 +35,8 @@ export default function EntryTabBar() {
 
   return (
     <div
-      style={{ left: collapsed ? "56px" : "200px" }}
-      className="fixed top-[71px] right-0 z-20 bg-white border-b border-[#d0d9e8]
+      style={{ left: "var(--side-w)" }}
+      className="fixed top-[var(--header-h)] right-0 z-20 bg-white border-b border-[#d0d9e8]
                  shadow-sm h-[44px] flex items-stretch
                  transition-[left] duration-300 ease-in-out"
     >

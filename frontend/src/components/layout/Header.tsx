@@ -1,8 +1,9 @@
 "use client";
 import { format } from "date-fns";
-import { RefreshCw } from "lucide-react";
+import { Menu, RefreshCw } from "lucide-react";
 import AlertsBell from "./AlertsBell";
-import { useState, useCallback, useEffect } from "react";
+import { useSidebar } from "@/contexts/useSidebar";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import DateFilter from "./DateFilter";
 import ProfileMenu from "./ProfileMenu";
@@ -63,6 +64,36 @@ function useNow(): string {
 }
 
 export default function Header() {
+  const openMobile = useSidebar((s) => s.openMobile);
+
+  /* THE HEADER'S HEIGHT WAS A MAGIC NUMBER IN TWELVE PLACES, AND IT WAS WRONG.
+   *
+   * `71px` was hard-coded as the top of the sidebar, of all five tab bars and
+   * of three sticky section strips, and <main> padded itself 76px to clear it.
+   * That held only while the header stayed one row. On a phone it does not:
+   * the controls on the right need about 419px and will not shrink, so the
+   * brand beside them was squeezed to 25px and wrapped down to 202px, taking
+   * the header to 205px -- and <main> went on clearing 76px of it. The top
+   * 129px of every screen was underneath the header, which is what the
+   * dashboard looked like on a phone.
+   *
+   * The header now measures itself and publishes the answer, so the things
+   * positioned below it follow whatever it actually does rather than what it
+   * did in 2026. The wrap itself is fixed below as well -- this is the belt
+   * to that pair of braces, and the reason a future change to the header
+   * cannot quietly bury the top of the page again. */
+  const headerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el) return;
+    const publish = () =>
+      document.documentElement.style.setProperty(
+        "--header-h", `${Math.round(el.getBoundingClientRect().height)}px`);
+    publish();
+    const ro = new ResizeObserver(publish);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const { periodLabel } = useDateFilter();
   const page = useAppPage((s) => s.page);
   const drivesDates = !DATELESS_PAGES.has(page);
@@ -79,22 +110,49 @@ export default function Header() {
   }, [qc]);
 
   return (
-    <header className="fixed top-0 left-0 right-0 z-30 bg-[#1a2744] shadow-lg">
+    <header ref={headerRef} className="fixed top-0 left-0 right-0 z-30 bg-[#1a2744] shadow-lg">
       {/* Gold accent line */}
       <div className="h-[3px] bg-gradient-to-r from-[#c8960c] via-[#f5a623] to-[#c8960c]" />
 
-      <div className="flex items-stretch min-h-[68px] min-w-0">
+      {/* max-md:flex-wrap — on a phone the controls on the right need about
+          419px and will not shrink. In one row that squeezed the brand to
+          25px and wrapped it down five lines. Given a second row they each
+          get the full width instead, and the header stays two tidy rows. */}
+      <div className="flex items-stretch min-h-[68px] min-w-0 max-md:flex-wrap">
+
+        {/* ── The way back to the nav on a phone ─────────────────
+            Below 768px the rail is a drawer sitting off the left edge, so
+            without this there is no way to reach another screen at all. The
+            rail's own collapse chevron is inside the rail, which is exactly
+            the part that is not on screen. Hidden from md up, where the rail
+            is a column again and this would be a button to nowhere. */}
+        <button
+          type="button"
+          onClick={openMobile}
+          aria-label="Open navigation"
+          className="md:hidden flex items-center justify-center px-3 shrink-0
+                     text-white/70 hover:text-white hover:bg-white/5
+                     border-r border-white/10 transition-colors"
+        >
+          <Menu className="w-5 h-5" />
+        </button>
 
         {/* ── Brand ──────────────────────────────────────────── */}
+        {/* max-md:flex-1 and the nowrap title: the brand takes what is left of
+            the first row and keeps the mine's name on ONE line. The company
+            line and the district line are dropped below md -- on a phone the
+            screen is worth more than an address that does not change. */}
         <div className="flex flex-col justify-center px-3 sm:px-5 pr-4 sm:pr-6 border-r border-white/10
-                        min-w-0 sm:min-w-[240px] xl:min-w-[300px]">
-          <div className="text-[11px] font-semibold tracking-[.18em] text-[#f5a623] uppercase font-condensed">
+                        min-w-0 sm:min-w-[240px] xl:min-w-[300px]
+                        max-md:flex-1 max-md:border-r-0 max-md:py-2">
+          <div className="max-md:hidden text-[11px] font-semibold tracking-[.18em] text-[#f5a623] uppercase font-condensed">
             Balasore Alloys Limited
           </div>
-          <div className="font-condensed font-extrabold text-white text-[17px] sm:text-[20px] xl:text-[26px] leading-tight tracking-[.01em]">
+          <div className="font-condensed font-extrabold text-white text-[17px] sm:text-[20px] xl:text-[26px] leading-tight tracking-[.01em]
+                          max-md:whitespace-nowrap max-md:overflow-hidden max-md:text-ellipsis">
             Kaliapani Chromite Mines
           </div>
-          <div className="text-[11px] text-white/40 tracking-[.04em] mt-0.5">
+          <div className="max-md:hidden text-[11px] text-white/40 tracking-[.04em] mt-0.5">
             Sukinda Valley · Jajpur, Odisha
           </div>
         </div>
@@ -112,7 +170,14 @@ export default function Header() {
         <div className="flex-1 md:hidden" />
 
         {/* ── Controls ───────────────────────────────────────── */}
-        <div className="flex items-center gap-2 xl:gap-3 px-4 xl:px-5 border-l border-white/10">
+        {/* max-md:w-full — the controls take the whole second row on a phone
+            rather than crushing the brand out of the first. flex-wrap on top
+            of that is the safety net: if six controls still will not fit one
+            phone row they drop to another instead of overflowing, and
+            --header-h means the page clears whatever that comes to. */}
+        <div className="flex items-center gap-2 xl:gap-3 px-4 xl:px-5 border-l border-white/10
+                        max-md:w-full max-md:flex-wrap max-md:justify-between
+                        max-md:border-l-0 max-md:border-t max-md:px-2 max-md:py-1.5">
 
           {/* Live / Historical badge — reflects actual selected date */}
           {isLive ? (

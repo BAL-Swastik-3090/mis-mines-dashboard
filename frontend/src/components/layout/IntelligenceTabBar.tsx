@@ -5,7 +5,6 @@ import {
 } from "lucide-react";
 import { useSectionObserver } from "@/hooks/useSectionObserver";
 import { useDateFilter }      from "@/contexts/useDateFilter";
-import { useSidebar }         from "@/contexts/useSidebar";
 import { downloadDashboard }  from "@/utils/downloadDashboard";
 import { withExportMode }     from "@/contexts/useExportMode";
 import { useQueryClient }     from "@tanstack/react-query";
@@ -42,7 +41,6 @@ export default function IntelligenceTabBar() {
   const activeId                          = useSectionObserver(SECTION_IDS, TOP_OFFSET);
   const { label: dateRange, periodLabel } = useDateFilter();
   const qc = useQueryClient();
-  const { collapsed }                     = useSidebar();
 
   const [open, setOpen]   = useState(false);
   const [busy, setBusy]   = useState<string | null>(null);
@@ -96,8 +94,8 @@ export default function IntelligenceTabBar() {
 
   return (
     <div
-      style={{ left: collapsed ? "56px" : "200px" }}
-      className="fixed top-[71px] right-0 z-30 bg-white border-b border-[#d0d9e8] shadow-sm h-[44px]
+      style={{ left: "var(--side-w)" }}
+      className="fixed top-[var(--header-h)] right-0 z-30 bg-white border-b border-[#d0d9e8] shadow-sm h-[44px]
                  flex items-stretch transition-[left] duration-300 ease-in-out"
     >
       {/* ── Section tabs ─────────────────────────────────── */}

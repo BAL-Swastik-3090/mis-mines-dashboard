@@ -268,7 +268,7 @@ function buildNav(user: ReturnType<typeof useAuth.getState>["user"]): NavItem[] 
 
 export default function AppSidebar() {
   const { page, setPage }      = useAppPage();
-  const { collapsed, toggle }  = useSidebar();
+  const { collapsed, toggle, mobileOpen, closeMobile } = useSidebar();
   const user                   = useAuth((s) => s.user);
   const items                  = buildNav(user);
   const { data: health }       = useDataHealth();
@@ -308,13 +308,35 @@ export default function AppSidebar() {
   };
 
   return (
+    <>
+      {/* ON A PHONE THE RAIL IS A DRAWER, NOT A COLUMN.
+          Below 768px the page is given the whole screen (--side-w is 0 there)
+          and the rail slides over it instead of beside it. The backdrop is
+          what makes it dismissable: twenty nav rows over the dashboard with
+          no way back except the hamburger is a trap, and tapping beside a
+          drawer to close it is what a drawer is expected to do.
+          aria-hidden because it is decoration -- the Escape key and the
+          hamburger are the real controls. */}
+      {mobileOpen && (
+        <div
+          onClick={closeMobile}
+          aria-hidden="true"
+          className="md:hidden fixed inset-0 top-[var(--header-h)] z-30 bg-black/50"
+        />
+      )}
+
+    {/* max-md:w-[200px] — the phone ignores the desk's collapse preference: a
+        56px strip of icons laid over the page helps nobody, so the drawer
+        always opens full width. Closed, it sits entirely off the left edge. */}
     <aside
       className={`
-        fixed top-[71px] left-0 bottom-0 z-20
+        fixed top-[var(--header-h)] left-0 bottom-0 z-40
         bg-[#1a2744] border-r border-white/10
         flex flex-col
-        transition-[width] duration-300 ease-in-out
+        transition-[width,transform] duration-300 ease-in-out
         ${collapsed ? "w-[56px]" : "w-[200px]"}
+        max-md:w-[200px]
+        ${mobileOpen ? "max-md:translate-x-0" : "max-md:-translate-x-full"}
       `}
     >
       {/* Gold accent line — mirrors header */}
@@ -550,5 +572,6 @@ export default function AppSidebar() {
         </button>
       </div>
     </aside>
+    </>
   );
 }
