@@ -2347,6 +2347,50 @@ def _link_candidates(db: Session) -> list[Candidate]:
     """)).mappings().all()]
 
 
+# What each telematics name has delivered, kept for a few minutes.
+#
+# Both endpoints below used to group the raw feed tables on every load --
+# 5.3 million rows between them, 2.1 s for feed health and 1.0 s for the
+# unmapped list (pg_stat_statements, 16 Dec 2026). One grouping now serves
+# both, per worker, for _SEEN_TTL seconds.
+#
+# The feed itself arrives every minute, so a cached answer can be up to ten
+# minutes behind it. Nothing on the screen is that fine: feed health warns
+# after two silent DAYS, and the unmapped list shows a date and a row count.
+# Checked against the uncached queries on 16 Dec 2026: identical apart from
+# the minute that had arrived in between.
+#
+# Only the feed-side figures are cached. Which names are LINKED is read live
+# on every request, so a name linked a moment ago leaves the queue at once.
+import threading as _threading
+import time as _time
+
+_SEEN_TTL = 600
+_seen_cache: dict = {"at": 0.0, "rows": None}
+_seen_lock = _threading.Lock()
+
+
+def _telematics_seen(db: Session) -> list[dict]:
+    """[{vehicle_desc, feed, rows_, last_seen}] per name per feed."""
+    now = _time.monotonic()
+    rows = _seen_cache["rows"]
+    if rows is not None and now - _seen_cache["at"] < _SEEN_TTL:
+        return rows
+    with _seen_lock:            # one recount at a time, not one per waiting request
+        if _seen_cache["rows"] is not None and _time.monotonic() - _seen_cache["at"] < _SEEN_TTL:
+            return _seen_cache["rows"]
+        rows = [dict(r) for r in db.execute(text("""
+            SELECT vehicle_desc, 'MAN' AS feed, count(*) AS rows_,
+                   max(trip_date) AS last_seen
+            FROM technoton_man_utilization GROUP BY vehicle_desc
+            UNION ALL
+            SELECT vehicle_desc, 'EQUIPMENT', count(*), max(trip_date)
+            FROM technoton_rest_equipment_utilization GROUP BY vehicle_desc
+        """)).mappings().all()]
+        _seen_cache.update(at=_time.monotonic(), rows=rows)
+        return rows
+
+
 @router.get("/unmapped-telematics")
 def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
     """Telematics names the platform cannot attribute to any machine.
@@ -2362,23 +2406,16 @@ def unmapped_telematics(db: Session = Depends(get_minehub_db)) -> list[dict]:
     is worse than none. Where the name could mean more than one machine there
     is no suggestion and a person decides.
     """
-    rows = db.execute(text("""
-        WITH seen AS (
-            SELECT vehicle_desc, 'MAN' AS feed, count(*) AS rows_,
-                   max(trip_date) AS last_seen
-            FROM technoton_man_utilization GROUP BY vehicle_desc
-            UNION ALL
-            SELECT vehicle_desc, 'EQUIPMENT', count(*), max(trip_date)
-            FROM technoton_rest_equipment_utilization GROUP BY vehicle_desc
-        )
-        SELECT s.vehicle_desc, s.feed, s.rows_, s.last_seen,
-               (CURRENT_DATE - s.last_seen::date) AS days_silent
-        FROM seen s
-        WHERE NOT EXISTS (
-            SELECT 1 FROM asset_identity i
-            WHERE i.system = 'TELEMATICS' AND i.external_code = s.vehicle_desc)
-        ORDER BY s.feed, s.vehicle_desc
-    """)).mappings().all()
+    linked = {r[0] for r in db.execute(text(
+        "SELECT external_code FROM asset_identity WHERE system = 'TELEMATICS'"))}
+    today = date.today()
+    rows = [dict(r, days_silent=(today - r["last_seen"].date()).days
+                 if r["last_seen"] is not None else None)
+            for r in _telematics_seen(db)
+            # NULL names never matched NOT EXISTS (= NULL is not true), so
+            # they were always listed; keep that.
+            if r["vehicle_desc"] is None or r["vehicle_desc"] not in linked]
+    rows.sort(key=lambda r: (r["feed"], r["vehicle_desc"] is None, r["vehicle_desc"] or ""))
 
     candidates = _link_candidates(db)
     out = []
@@ -2401,17 +2438,19 @@ def telematics_feed_health(db: Session = Depends(get_minehub_db)) -> dict:
     true when it was written. Whether it is still true is a question only the
     feed can answer, so it is asked rather than assumed.
     """
-    rows = db.execute(text("""
-        SELECT 'MAN' AS feed, count(*) AS rows_, count(DISTINCT vehicle_desc) AS names,
-               max(trip_date) AS last_seen,
-               (CURRENT_DATE - max(trip_date)::date) AS days_silent
-          FROM technoton_man_utilization
-        UNION ALL
-        SELECT 'EQUIPMENT', count(*), count(DISTINCT vehicle_desc), max(trip_date),
-               (CURRENT_DATE - max(trip_date)::date)
-          FROM technoton_rest_equipment_utilization
-    """)).mappings().all()
-    feeds = [dict(r) for r in rows]
+    today = date.today()
+    feeds = []
+    seen = _telematics_seen(db)
+    for name in ("MAN", "EQUIPMENT"):
+        mine = [r for r in seen if r["feed"] == name]
+        last = max((r["last_seen"] for r in mine if r["last_seen"] is not None), default=None)
+        feeds.append({
+            "feed": name,
+            "rows_": sum(r["rows_"] for r in mine),
+            "names": sum(1 for r in mine if r["vehicle_desc"] is not None),
+            "last_seen": last,
+            "days_silent": (today - last.date()).days if last is not None else None,
+        })
     silent = [f["days_silent"] for f in feeds if f["days_silent"] is not None]
     return {"feeds": feeds, "days_silent": min(silent) if silent else None}
 
