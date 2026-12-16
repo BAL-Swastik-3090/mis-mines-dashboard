@@ -346,7 +346,10 @@ def sap_session(db: Session) -> Iterator[Session]:
     try:
         if _ready(pg):
             pg.execute(_SAP_FIRST)
-            yield pg
+            # Repeated reads are answered from memory until SAP writes to the
+            # tables they read -- see sap_cache.py for what is never cached.
+            from app.services.sap_cache import CachingSession
+            yield CachingSession(pg)
         else:
             yield db
     finally:
