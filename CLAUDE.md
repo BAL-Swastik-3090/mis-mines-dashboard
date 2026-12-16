@@ -12,31 +12,55 @@ test passes, and nothing anywhere says the definition was never written down.
 There is no symptom until the schema has to exist somewhere else — and then it
 only exists in the one place nobody can copy it from.
 
-**They are two databases. This file said otherwise until 11 December 2026,
-and it cost a deploy.** The line here read "development and production share
-one database", so six migrations were applied to dev, `check_migrations.py`
-answered "All 217 declared" against dev, and DevOps was told in writing there
-was nothing to run. DevOps checked production, found none of the six, and held
-the deploy. They were right.
+**There are two databases, and BOTH ARE PRODUCTION. They are not a dev/prod
+pair.** This file has now been wrong about them twice, in opposite directions,
+and each error cost something:
 
-| | |
-|---|---|
-| Development | `192.168.10.30` / `devappdb` — what `.env` points at |
-| Production | `192.168.10.27` / `corpappdb` — what the live backend uses |
+- Until 11 December 2026 it said "development and production share one
+  database". Six migrations went in against one connection, the checker
+  answered "All 217 declared" against that connection, and DevOps was told in
+  writing there was nothing to run. DevOps looked, found none of the six, and
+  held the deploy. They were right to.
+- The correction then overshot, and said `.env` points at a development
+  database `192.168.10.30` / `devappdb`. **It does not, and it did not.**
+  Checked on 16 December 2026 by asking the engine itself.
 
-So: **`check_migrations.py` and `--status` answer for the database you are
-connected to, and say nothing about the other one.** Before telling anybody a
-migration is applied, print the host and database you asked:
+What is actually there:
+
+| | | |
+|---|---|---|
+| **Postgres** | `192.168.10.27` / `corpappdb`, schema `minehub` | **production.** Everything. This is the database. |
+| **MySQL** | `80.9.2.78` / `balcorpdb` | **production too**, and shared with other applications. One job left — below. |
+
+**MySQL's one remaining job is standing in for the SAP feed.** The mine's own
+plans left it in migration 127, and `plan_source.py` refuses to fall back to it
+on purpose — minehub holds the plans now and balcorpdb holds a frozen copy that
+stops being true the first time somebody files a day. What still reads MySQL is
+`sap_source.sap_rows` / `sap_one`: `sap_session(db)` picks the Postgres OData
+feed when it is ready and yields the MySQL session when it is not. 54 call
+sites across a dozen services hand it that session.
+
+So a router taking `Depends(get_db)` is NOT necessarily dead wiring, and this
+is the trap when auditing it: twenty-one modules take the MySQL session and
+not one of them calls `.execute()` on it. Measured that way it looks unused.
+It is passed straight into `sap_rows(db, ...)`, which is where it is used.
+Grep for the helpers, not for `db.execute`, before deleting anything.
+
+**Whatever you are told here, ask the engine before you claim a migration is
+applied.** The host is the one fact that decides whether a `--status` answer
+means anything:
 
 ```bash
-backend/.venv/Scripts/python.exe -I -c "
-import sys; sys.path.insert(0, r'D:/Projects/Mines/mines-deploy-1911/backend')
+backend/venv/Scripts/python.exe -I -c "
+import sys; sys.path.insert(0, r'D:\\Mines_Dashboard\\backend')
 from app.minehub_db import engine
 print(engine.url.host, engine.url.database)"
 ```
 
-Applying to production is the DBA's, not yours, and it is a separate step
-after the push — never assume the deploy carries the schema with it.
+And because the Postgres this points at is production: **applying is the
+DBA's, not yours.** Rehearse inside a transaction and roll back — a migration
+of inserts can be proved that way without writing anything. It is a separate
+step after the push; never assume the deploy carries the schema with it.
 
 **What it has already cost.** Four tables ran for months with no migration
 behind them — `desilting_plan` and the three `technoton_*` tables, 4.6
