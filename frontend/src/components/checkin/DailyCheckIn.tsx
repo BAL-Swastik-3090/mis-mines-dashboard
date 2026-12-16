@@ -144,6 +144,13 @@ export default function DailyCheckIn() {
 
   useEffect(() => {
     if (!user) return;
+    // NEVER IN THE REPORT RENDERER. The scheduled Executive Summary is taken by
+    // a headless browser signed in as a real employee; the prompt opened over
+    // the page, took the export button's click, and the report failed every
+    // retry on 13 and 16 Dec 2026. A browser driven by automation says so.
+    try {
+      if (navigator.webdriver || /HeadlessChrome/.test(navigator.userAgent)) return;
+    } catch { /* no navigator: nothing to ask anyway */ }
     let gone = false;
     api.get("/checkin/mine").then((r) => {
       if (gone) return;
