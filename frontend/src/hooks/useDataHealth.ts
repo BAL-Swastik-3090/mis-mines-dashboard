@@ -1,6 +1,8 @@
 "use client";
 import { useQuery } from "@tanstack/react-query";
 import api from "@/lib/api";
+import { useAuth } from "@/contexts/useAuth";
+import { canOpen } from "@/contexts/pageAccess";
 import type { DataHealthResponse, DataHealthFeed, DataHealthStatus } from "@/types";
 
 /** Worst first. Mirrors SEVERITY in backend/app/services/data_health.py. */
@@ -21,9 +23,19 @@ const SEVERITY: Record<DataHealthStatus, number> = {
  * so anything faster is load without information.
  */
 export function useDataHealth() {
+  // GATED HERE, NOT AT EACH CALLER, so "may I see this" keeps one answer.
+  // /api/data-health is permission-checked since migration 210; without this
+  // the sidebar and the header button would fire a request that comes back 403
+  // for everyone who is not Management, every five minutes, for a screen they
+  // cannot open. Disabled, the query simply returns undefined data -- which is
+  // the state both callers already handle, because the probe can also fail.
+  const user = useAuth((st) => st.user);
+  const maySee = canOpen(user, "data-health");
+
   return useQuery<DataHealthResponse>({
     queryKey: ["data-health"],
     queryFn: async () => (await api.get("/data-health")).data,
+    enabled: maySee,
     staleTime: 5 * 60_000,
     refetchInterval: 5 * 60_000,
     refetchOnWindowFocus: true,

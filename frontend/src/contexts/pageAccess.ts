@@ -39,12 +39,15 @@ import type { AppPage } from "./useAppPage";
  */
 const OPEN_PAGES: ReadonlySet<AppPage> = new Set<AppPage>([
   "weather",
-  // Data Health says how current each feed is. Open for the same reason the
-  // banners are: it exists to tell somebody the figure they are about to act
-  // on is three days old, and a warning withheld from the person acting on
-  // the figure is not a warning. It discloses table names and dates, nothing
-  // operational.
-  "data-health",
+  // DATA HEALTH USED TO BE HERE, and the note said it was open "for the same
+  // reason the banners are" -- a staleness warning withheld from the person
+  // acting on the figure is not a warning. The argument is sound; the banners
+  // it rests on were never built. useSectionHealth() below is exported and has
+  // no callers, so the openness bought an assurance nobody receives.
+  //
+  // It is now a permission, in PAGE_PERMISSION (migration 210). If the
+  // per-section banners are built later, they need the figure without needing
+  // the page -- a second, narrower endpoint, not this one reopened.
 ]);
 
 /** What each platform screen needs. The dashboards are not here — they come
@@ -204,6 +207,15 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   // superadmins and Management by default, anyone else through the "Six Sigma
   // Analysis" role. The enforcement is on /api/six-sigma in main.py.
   "six-sigma": ["dashboard.sixsigma"],
+  // Its own permission (migration 210). It was open to anyone signed in, which
+  // is how a person granted one entry form still found it in the rail. The
+  // superadmins hold it automatically; Management is granted it by the
+  // migration; anyone else by name through the "Data Health" role.
+  //
+  // The rail is the convenience. The enforcement is the /api/data-health rule
+  // in main.py -- the endpoint matched no rule at all, so hiding the entry on
+  // its own would have left the payload readable to anyone who knew the URL.
+  "data-health": ["platform.datahealth.view"],
   // Its own permission (migration 151): it rates each KAM by name, so it is
   // not opened to everyone who types the hourly sheet. Enforced on
   // /api/hourly-mis in main.py.
@@ -334,8 +346,10 @@ const LANDING_RANK: Record<AppPage, number> = {
   // Last, beside the screen it shares a permission with. Nobody should ever
   // land here: it reports on work rather than being any.
   "usage": 92,
-  // Dead last. It is open to everyone, and ranking it any higher would land a
-  // person with no dashboard on a table of table names.
+  // Dead last. It is no longer open to everyone (migration 210), but the rank
+  // stays where it is: whoever holds it holds it as well as a dashboard, and
+  // landing them on a table of table names instead of their figures would be
+  // the wrong greeting.
   "data-health": 94,
 
   /* THE ENTRY FORMS RANK BELOW EVERYTHING, which is the point of the numbers

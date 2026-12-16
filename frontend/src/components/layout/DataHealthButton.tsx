@@ -91,6 +91,12 @@ export default function DataHealthButton() {
   const user = useAuth((s) => s.user);
   const { page, setPage } = useAppPage();
   const { data } = useDataHealth();
+  // Stated, not left to follow from the disabled query below. useDataHealth is
+  // gated on the same permission, so `data` would be undefined here anyway and
+  // the !data guard would hide the button -- but that is a side effect of a
+  // fetch not happening, and the next person to give this component a fallback
+  // or a cached read would silently restore a control that is not theirs.
+  const maySee = canOpen(user, "data-health");
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
@@ -110,7 +116,7 @@ export default function DataHealthButton() {
     };
   }, [open]);
 
-  if (!user || !data) return null;
+  if (!user || !maySee || !data) return null;
 
   const byKey = new Map(data.feeds.map((f) => [f.key, f]));
   const pick = (keys: string[] | undefined) =>
