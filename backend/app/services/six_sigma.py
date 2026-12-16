@@ -909,11 +909,11 @@ def _targets(db: Session, fd: date, td: date, kpis: list[dict], msa: dict | None
         if g in gp and gp[g]["cr2o3_min"] is not None:
             add("Chemistry", f"{g} Cr₂O₃ (despatched)", f"≥ {gp[g]['cr2o3_min']}% (monthly plan)",
                 (grade_act.get(g) or {}).get("cr2o3"), "%", gp[g]["cr2o3_min"], None,
-                "mines_monthly_excavation_plan · quality end-to-end")
+                "Excavation Plan (minehub) · assay from monthly plan · quality end-to-end")
         if g in gp and gp[g]["crfe_plan"] is not None:
             add("Chemistry", f"{g} Cr:Fe (despatched)", f"≈ {gp[g]['crfe_plan']} (monthly plan)",
                 (grade_act.get(g) or {}).get("cr_fe"), "", None, None,
-                "mines_monthly_excavation_plan · quality end-to-end")
+                "Excavation Plan (minehub) · assay from monthly plan · quality end-to-end")
     bias_t = kpi_target("mines", "plant", "cr2o3")
     if pairs and pairs[0].get("bias") is not None:
         add("Measurement", "Mines − plant Cr₂O₃ bias", f"|bias| ≤ {bias_t}" if bias_t is not None else None,
