@@ -187,9 +187,11 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
     ]);
   }, [qc]);
 
-  // The hourly report is read by nothing else yet, so only its own queries.
+  // The hourly report is read by its own form and the Hourly Production MIS.
   const afterHourly = useCallback(async () => {
     await qc.invalidateQueries({ queryKey: ["hourly-production"] });
+    // The Hourly Production MIS is computed from this form.
+    void qc.invalidateQueries({ queryKey: ["hourly-mis"] });
   }, [qc]);
 
   // Nothing else reads the shift report yet, so only its own queries.
