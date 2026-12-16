@@ -590,13 +590,33 @@ export async function downloadDashboard(opts: DownloadDashboardOptions): Promise
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- THE VIEWPORT MUST DECLARE THE PAGE'S OWN WIDTH, NOT THE DEVICE'S.
+       This file is a photograph pinned to \${captureWidth}px (see the wrapper
+       below). \`width=device-width\` told a phone its layout viewport was
+       375px and then handed it a ~1700px page, so the report arrived at 1:1
+       scale with everything but the top-left corner off-screen, no hint that
+       it was scrollable, and the header's flex row crushed into a column.
+       That is what "it does not open properly on mobile" was.
+
+       Declaring the real width instead makes the browser pick the scale that
+       fits the whole page on screen -- the photograph viewed whole, then
+       pinched to read, which is how a photograph is meant to be looked at.
+       Reflowing it is NOT the alternative: the media queries were flattened
+       at capture time on purpose (see the note at the top of this file), so
+       there is no responsive CSS left in here to reflow with. A desktop
+       browser ignores this tag, so the file is unchanged on a laptop. -->
+  <meta name="viewport" content="width=${captureWidth + 48}" />
   <title>Kaliapani Chromite Mines — ${title} · ${dateStr}</title>
   <style>
 ${css}
   </style>
 </head>
-<body style="margin:0;background:#f5f7fb;font-family:'IBM Plex Sans',sans-serif;">
+<!-- min-width keeps the header banner on the same width as the content it
+     heads. The banner is a flex row at body width; the content below is
+     pinned to the capture width. Without this, any window narrower than the
+     capture leaves the banner short while the content runs on past it, and
+     the two disagree down the right-hand edge. -->
+<body style="margin:0;min-width:${captureWidth + 48}px;background:#f5f7fb;font-family:'IBM Plex Sans',sans-serif;">
 
   <!-- Export header banner -->
   <div style="background:#1a2744;padding:12px 24px;display:flex;align-items:center;justify-content:space-between;gap:24px;">
