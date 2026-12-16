@@ -190,6 +190,7 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
     rows = db.execute(text("""
         SELECT a.asset_id,
                a.fleet_code,
+               a.nickname,
                a.asset_ref,
                a.ownership,
                a.status           AS register_status,
@@ -288,6 +289,9 @@ def sheet(db: Session, *, day: date, shift_code: str | None = None) -> dict:
         machines.append({
             "asset_id": r["asset_id"],
             "fleet_code": r["fleet_code"],
+            # What the mine calls it day to day, e.g. EX-370-5 (EXCAVATOR)
+            # for EX-5. Shown beside the code; nothing is counted by it.
+            "nickname": r["nickname"],
             "asset_ref": r["asset_ref"],
             "type_name": r["type_name"],
             "category": r["category"],

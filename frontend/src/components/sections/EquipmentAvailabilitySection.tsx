@@ -51,6 +51,7 @@ interface Label { code: string; label: string; tone: Tone }
 interface Machine {
   asset_id: number;
   fleet_code: string;
+  nickname?: string | null;
   asset_ref: string | null;
   type_name: string | null;
   is_tipper: boolean;
@@ -304,6 +305,8 @@ export default function EquipmentAvailabilitySection() {
                       title={m.type_name ?? undefined}
                       className="px-2 py-0.5 rounded bg-bg-light text-txt-secondary text-[11.5px]">
                       {m.fleet_code}
+                      {m.nickname && m.nickname.trim() !== m.fleet_code
+                        && <span> ({m.nickname})</span>}
                       {m.type_name && <span className="text-txt-muted"> &middot; {m.type_name}</span>}
                     </span>
                   ))}
@@ -740,6 +743,9 @@ function MachineTable({ rows, empty, cap = "max-h-[26rem]" }: {
                     </Chip>
                   )}
                 </div>
+                {m.nickname && m.nickname.trim() !== m.fleet_code && (
+                  <div className="text-[11.5px] text-txt-secondary">{m.nickname}</div>
+                )}
                 <div className="text-[11px] text-txt-light">{m.type_name}</div>
                 {m.labels.length > 0 && (
                   <div className="flex flex-wrap gap-1 mt-1">
