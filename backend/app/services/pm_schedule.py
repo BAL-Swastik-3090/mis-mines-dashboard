@@ -275,40 +275,65 @@ def import_plans(pg, scope: str, actor: str) -> dict:
     found = learn_from_sap(pg, scope)
     added = updated = skipped = 0
 
-    for p in found:
-        row = pg.execute(text(
-            "SELECT pm_plan_id, source FROM pm_plan "
-            " WHERE scope = :s AND lower(btrim(equipment_name)) = lower(btrim(:e)) "
-            "   AND lower(btrim(plan_text)) = lower(btrim(:t))"
-        ), {"s": scope, "e": p["equipment_name"], "t": p["plan_text"]}).mappings().first()
+    # What is already here, read once. A SELECT per plan meant 165 queries
+    # before a single row was written, and with the writes that was 330 round
+    # trips to a database on another machine — over half a minute, which no
+    # browser waits for. A plan is identified by its equipment and its text,
+    # so that pair is the key on both sides.
+    existing = {
+        (r["k_equip"], r["k_text"]): (r["pm_plan_id"], r["source"])
+        for r in pg.execute(text(
+            "SELECT pm_plan_id, source, "
+            "       lower(btrim(equipment_name)) AS k_equip, "
+            "       lower(btrim(plan_text))      AS k_text "
+            "  FROM pm_plan WHERE scope = :s"
+        ), {"s": scope}).mappings()
+    }
 
-        if row and row["source"] == "LOCAL":
+    to_update: list[dict] = []
+    to_insert: list[dict] = []
+    for p in found:
+        row = existing.get(((p["equipment_name"] or "").strip().lower(),
+                            (p["plan_text"] or "").strip().lower()))
+
+        # A plan somebody wrote here outranks the feed. SAP does not know
+        # about it and would otherwise overwrite it on every import.
+        if row and row[1] == "LOCAL":
             skipped += 1
             continue
 
         if row:
-            pg.execute(text(
-                "UPDATE pm_plan SET cycle_days = :c, last_done_on = :d, "
-                "       work_centre = :w, sap_maintenance_plan = :mp, "
-                "       sap_equipment_no = :eq, equipment_class = :cl, "
-                "       source = 'SAP', updated_by = :by "
-                " WHERE pm_plan_id = :id"
-            ), {"c": p["cycle_days"], "d": p["last_done_on"], "w": p["work_centre"],
-                "mp": p["sap_maintenance_plan"], "eq": p["sap_equipment_no"],
-                "cl": p["equipment_class"], "by": actor, "id": row["pm_plan_id"]})
+            to_update.append({
+                "c": p["cycle_days"], "d": p["last_done_on"],
+                "w": p["work_centre"], "mp": p["sap_maintenance_plan"],
+                "eq": p["sap_equipment_no"], "cl": p["equipment_class"],
+                "by": actor, "id": row[0]})
             updated += 1
         else:
-            pg.execute(text(
-                "INSERT INTO pm_plan (scope, equipment_name, equipment_class, "
-                "  sap_equipment_no, sap_maintenance_plan, plan_text, work_centre, "
-                "  cycle_days, last_done_on, source, place_order, created_by, updated_by) "
-                "VALUES (:s, :e, :cl, :eq, :mp, :t, :w, :c, :d, 'SAP', :po, :by, :by)"
-            ), {"s": scope, "e": p["equipment_name"], "cl": p["equipment_class"],
+            to_insert.append({
+                "s": scope, "e": p["equipment_name"], "cl": p["equipment_class"],
                 "eq": p["sap_equipment_no"], "mp": p["sap_maintenance_plan"],
                 "t": p["plan_text"], "w": p["work_centre"], "c": p["cycle_days"],
                 "d": p["last_done_on"], "po": _default_order(p["equipment_class"]),
                 "by": actor})
             added += 1
+
+    if to_update:
+        pg.execute(text(
+            "UPDATE pm_plan SET cycle_days = :c, last_done_on = :d, "
+            "       work_centre = :w, sap_maintenance_plan = :mp, "
+            "       sap_equipment_no = :eq, equipment_class = :cl, "
+            "       source = 'SAP', updated_by = :by "
+            " WHERE pm_plan_id = :id"
+        ), to_update)
+
+    if to_insert:
+        pg.execute(text(
+            "INSERT INTO pm_plan (scope, equipment_name, equipment_class, "
+            "  sap_equipment_no, sap_maintenance_plan, plan_text, work_centre, "
+            "  cycle_days, last_done_on, source, place_order, created_by, updated_by) "
+            "VALUES (:s, :e, :cl, :eq, :mp, :t, :w, :c, :d, 'SAP', :po, :by, :by)"
+        ), to_insert)
 
     pg.commit()
     return {"scope": scope, "found": len(found), "added": added,
@@ -462,6 +487,10 @@ def generate(pg, month: date, scope: str, actor: str) -> dict:
 
     load: dict[tuple[date, str], int] = {}
     taken: set[tuple[int, date]] = set()
+    # Placement is all in memory; only the writing touches the database, and
+    # it is held back to a single statement at the end. See the note by the
+    # INSERT below for what writing row by row cost.
+    new_slots: list[dict] = []
     for k in kept:
         load[(k["on_date"], k["equipment_class"])] = \
             load.get((k["on_date"], k["equipment_class"]), 0) + 1
@@ -535,17 +564,26 @@ def generate(pg, month: date, scope: str, actor: str) -> dict:
         if catch_up:
             caught_up += 1
 
+        new_slots.append({"p": p["pm_plan_id"], "m": first, "d": chosen,
+                          "i": ideal, "r": why, "c": is_clash, "by": actor})
+        taken.add((p["pm_plan_id"], chosen))
+        load[(chosen, cls)] = load.get((chosen, cls), 0) + 1
+        placed += 1
+
+    # ONE statement, not one per service. Written row by row this loop made
+    # 352 round trips to a database on another machine and took 35 seconds to
+    # place December — long enough that the dev server's proxy hung up and the
+    # screen reported a failure while the backend was still working away at a
+    # request nobody was listening for any more. Nothing had crashed; the log
+    # showed no request at all, because uvicorn logs a request when it answers
+    # and this one was never answered.
+    if new_slots:
         pg.execute(text(
             "INSERT INTO pm_slot (pm_plan_id, plan_month, on_date, ideal_on, "
             "  status, placed_by, reason, is_clash, created_by, updated_by) "
             "VALUES (:p, :m, :d, :i, 'PLANNED', 'ENGINE', :r, :c, :by, :by) "
             "ON CONFLICT (pm_plan_id, on_date) DO NOTHING"
-        ), {"p": p["pm_plan_id"], "m": first, "d": chosen, "i": ideal,
-            "r": why, "c": is_clash, "by": actor})
-        taken.add((p["pm_plan_id"], chosen))
-        load[(chosen, cls)] = load.get((chosen, cls), 0) + 1
-        placed += 1
-
+        ), new_slots)
     pg.commit()
     return {"scope": scope, "month": first.isoformat(), "placed": placed,
             "kept_by_hand": len(kept), "clashes": clashes,
