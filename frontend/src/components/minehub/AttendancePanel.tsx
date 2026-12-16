@@ -119,6 +119,9 @@ export default function AttendancePanel({ filter }: {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [trimmed, setTrimmed] = useState<string | null>(null);
+  // When the copied gate punches last caught up (migration 215). Said beside
+  // the range so a copy that has stopped shows its age.
+  const [asOf, setAsOf] = useState<string | null>(null);
 
   const [query, setQuery] = useState("");
   // One set of filters for the screen, not one per view. Plant, contractor,
@@ -153,6 +156,7 @@ export default function AttendancePanel({ filter }: {
       setAllRows(r.data?.rows ?? []);
       setDays(r.data?.days ?? []);
       setTrimmed(r.data?.trimmed ?? null);
+      setAsOf(r.data?.punches_as_of ?? null);
       if (r.data?.note) setNote(r.data.note);
     } catch (e: unknown) {
       const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
@@ -296,6 +300,18 @@ export default function AttendancePanel({ filter }: {
           <span className="text-txt-light">
             {spanDays} day{spanDays === 1 ? "" : "s"}
           </span>
+          {asOf && (() => {
+            const at = new Date(asOf);
+            const mins = Math.round((Date.now() - at.getTime()) / 60000);
+            const stale = mins > 15;
+            return (
+              <span title={`Gate punches copied at ${at.toLocaleString("en-IN")}`}
+                className={stale ? "text-amber-600 font-medium" : "text-txt-light"}>
+                · punches as of {at.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}
+                {stale ? ` (${mins >= 120 ? `${Math.round(mins / 60)} h` : `${mins} min`} ago)` : ""}
+              </span>
+            );
+          })()}
         </span>
         <span className="w-px self-stretch bg-border-light mx-1" />
 

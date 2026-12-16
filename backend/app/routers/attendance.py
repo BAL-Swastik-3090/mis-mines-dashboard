@@ -167,8 +167,13 @@ def register(
                 "corrections": applied,
             })
 
+    # How fresh the copied punches are (migration 215). The screen says it,
+    # so a copy that has stopped shows its age instead of passing for live.
+    st = frs.copy_status() or {}
+    as_of = st.get("last_ok_at")
     return {"configured": True, "days": days, "people": len(people),
-            "rows": rows, "trimmed": trimmed}
+            "rows": rows, "trimmed": trimmed,
+            "punches_as_of": as_of.isoformat() if as_of else None}
 
 
 @router.get("/punches")
