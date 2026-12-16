@@ -25,10 +25,11 @@ from fastapi import (APIRouter, Body, Depends, File, HTTPException, Query,
                      Request, UploadFile)
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import bindparam, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db, test_connection
-from app.services import people, predeployment
+from app.services import people, predeployment, stages
 from app.services import equipment_availability as equipment_availability_svc
 from app.services import compliance_digest as compliance_digest_svc
 from app.services.telematics_match import Candidate, suggest
@@ -88,6 +89,127 @@ def _require_manage(request: Request, what: str) -> None:
     if MANAGE_PERMISSION not in (getattr(request.state, "permissions", None) or set()):
         raise HTTPException(403, f"You do not have permission to {what}. "
                                  "An Access Manager can add it to your role.")
+
+
+# Migration 036 created this because scrapping is the one stage that cannot be
+# undone by putting the machine back to work. Nothing ever checked it, so until
+# now anybody who could mark a machine Standby could write it off.
+DISPOSE_PERMISSION = "platform.asset.dispose"
+
+
+def _require_dispose(request: Request, stage: str) -> None:
+    if DISPOSE_PERMISSION not in (getattr(request.state, "permissions", None) or set()):
+        raise HTTPException(
+            403, f"Writing a machine off as {stage.lower()} is a separate "
+                 "right from moving it between stages, because it is the one "
+                 "stage it cannot come back from. An Access Manager can add it "
+                 "to your role.")
+
+
+TERMINAL_STAGES = ("SCRAPPED", "DISPOSED")
+
+STAGE_REASON_PERMISSION = "platform.asset.stage_reason"
+
+
+def _require_stage_reason(request: Request) -> None:
+    if STAGE_REASON_PERMISSION not in (getattr(request.state, "permissions", None) or set()):
+        raise HTTPException(403, "You do not have permission to edit the stage "
+                                 "reasons. An Access Manager can add it to "
+                                 "your role.")
+
+
+def _stage_move(db: Session, request: Request, asset_id: int,
+                before, body: dict) -> dict:
+    """Check a stage change before anything is written, and return what to write.
+
+    Everything here refuses rather than corrects. A stage change is the record
+    of a decision, and a date quietly moved to today is the failure this whole
+    change exists to end.
+    """
+    stage = body.get("status")
+    reason = (body.get("stage_reason") or "").strip() or None
+    code = (body.get("stage_reason_code") or "").strip() or None
+
+    # Read from the stage list, not from a tuple in this file. TERMINAL_STAGES
+    # named SCRAPPED and DISPOSED, so the "Needs the write-off right" switch
+    # was decorative on every stage the mine adds itself: De-hired carries it
+    # and would have let anybody write a hired machine off the books.
+    here = db.execute(text(
+        "SELECT label, needs_dispose_right, expects_return FROM asset_stage "
+        "WHERE code = :c"), {"c": stage}).mappings().first()
+    if here["needs_dispose_right"] if here else (stage in TERMINAL_STAGES):
+        _require_dispose(request, stage)
+
+    # The date it actually happened, which is usually not today. Left out, it
+    # still means today -- an older client keeps working and says the same
+    # thing it always said.
+    raw = (body.get("stage_started_on") or "").strip() or None
+    started = _as_date(raw, "the date the stage changed") if raw else date.today()
+    if started > date.today():
+        raise HTTPException(400, "A machine cannot have changed stage in the "
+                                 "future. Give the date it actually happened.")
+
+    # The stage it is leaving sets the floor: a new stage cannot begin before
+    # the one it replaces did, or the register would hold a stage of negative
+    # length and every day-count over it would be wrong.
+    prev = db.execute(text(
+        "SELECT stage, started_on FROM asset_lifecycle "
+        "WHERE asset_id = :a AND ended_on IS NULL"), {"a": asset_id}).mappings().first()
+    if prev and started < prev["started_on"]:
+        raise HTTPException(400, (
+            f"This machine has been {str(prev['stage']).lower().replace('_', ' ')} "
+            f"since {prev['started_on'].strftime('%d %b %Y')}, so it cannot have "
+            f"changed stage on {started.strftime('%d %b %Y')}. Correct that "
+            "stage first if the earlier date is the wrong one."))
+
+    expected = None
+    raw_exp = (body.get("stage_expected_back_on") or "").strip() or None
+    if raw_exp:
+        expected = _as_date(raw_exp, "the date it is expected back")
+        if expected < started:
+            raise HTTPException(400, "A machine cannot be expected back before "
+                                     "it left.")
+        # Likewise: whether a stage expects the machine back is a switch on
+        # the stage, not a list of three codes written here.
+        comes_back = (here["expects_return"] if here
+                      else stage not in TERMINAL_STAGES and stage != "CANNIBALISED")
+        if not comes_back:
+            raise HTTPException(400, (
+                f"{here['label'] if here else stage.title()} means the machine "
+                "is not coming back, so it cannot carry a return date."))
+
+    if code:
+        ok = db.execute(text(
+            "SELECT 1 FROM asset_stage_reason "
+            "WHERE stage = :s AND lower(btrim(code)) = lower(btrim(:c)) "
+            "  AND is_active"), {"s": stage, "c": code}).first()
+        if not ok:
+            raise HTTPException(400, f"\"{code}\" is not a reason this stage "
+                                     "offers. Pick one from the list, or add it "
+                                     "to the reason list first.")
+
+    return {"stage": stage, "started_on": started, "reason": reason,
+            "reason_code": code, "expected_back_on": expected,
+            "meter_reading": _as_num(body.get("stage_meter_reading")),
+            "amount": _as_num(body.get("stage_amount")),
+            "reference": (body.get("stage_reference") or "").strip() or None}
+
+
+def _as_date(value, what: str) -> date:
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        raise HTTPException(400, f"{what} is not a date I can read. "
+                                 "Use the date picker.")
+
+
+def _as_num(value):
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _may_approve(request: Request) -> bool:
@@ -996,10 +1118,21 @@ def update_asset(asset_id: int, request: Request, body: dict = Body(...),
 
     data = _clean(body)
     data.pop("fleet_code", None) if body.get("keep_code") else None
-    # Why the stage moved travels with the save but is not a field on the
-    # machine — it belongs to the stage it explains, on asset_lifecycle.
+    # Why the stage moved, when it moved, and what it read as it went. None of
+    # it is a field on the machine — it belongs to the stage it explains, on
+    # asset_lifecycle.
     stage_reason = (body.get("stage_reason") or "").strip() or None
-    data.pop("stage_reason", None)
+    for key in ("stage_reason", "stage_reason_code", "stage_started_on",
+                "stage_expected_back_on", "stage_meter_reading",
+                "stage_amount", "stage_reference"):
+        data.pop(key, None)
+
+    # Checked before a single write, including the documents: a stage change
+    # refused halfway would leave the papers saved against a stage that never
+    # happened.
+    move = None
+    if data.get("status") and data["status"] != before["status"]:
+        move = _stage_move(db, request, asset_id, before, body)
 
     changes: dict = {}
     for key, new_value in data.items():
@@ -1050,20 +1183,46 @@ def update_asset(asset_id: int, request: Request, body: dict = Body(...),
     # A stage change is a decision with a date and a reason, not an edit to a
     # column. The previous stage is closed and the new one opened, so the
     # register can always say how a machine got where it is.
-    if "status" in changes:
+    if "status" in changes and move:
+        # The stage being left ends the day before the new one begins, not
+        # today. Dated today while the new stage starts in November, the two
+        # overlap and every day-count across them is wrong -- the machine reads
+        # as having worked weeks it spent parked. GREATEST keeps a same-day
+        # correction legal, where ending it "the day before" would land before
+        # that stage began.
         db.execute(text("""
-            UPDATE asset_lifecycle SET ended_on = CURRENT_DATE
-            WHERE asset_id = :a AND ended_on IS NULL
-        """), {"a": asset_id})
+            UPDATE asset_lifecycle
+               SET ended_on = GREATEST(CAST(:started AS date) - 1, started_on)
+             WHERE asset_id = :a AND ended_on IS NULL
+        """), {"a": asset_id, "started": move["started_on"]})
+
+        # The reading as it went. Taken from the machine when the form does not
+        # send one, because the register already knows it and a hole here is
+        # what makes hours-at-scrap unanswerable later.
+        reading = move["meter_reading"]
+        if reading is None:
+            reading = before["current_reading"]
+
         db.execute(text("""
             INSERT INTO asset_lifecycle (asset_id, stage, started_on, reason,
+                                         reason_code, expected_back_on,
+                                         meter_reading, amount, reference,
                                          decided_by, recorded_by)
-            VALUES (:a, :s, CURRENT_DATE, :why, :by, :by)
-        """), {"a": asset_id, "s": changes["status"]["to"],
-               "why": stage_reason, "by": _actor(request)})
+            VALUES (:a, :s, :started, :why, :code, :back, :read, :amt, :ref,
+                    :by, :by)
+        """), {"a": asset_id, "s": move["stage"], "started": move["started_on"],
+               "why": move["reason"], "code": move["reason_code"],
+               "back": move["expected_back_on"], "read": reading,
+               "amt": move["amount"], "ref": move["reference"],
+               "by": _actor(request)})
         _activity(db, request, "ASSET_STAGE_CHANGED", asset_id=asset_id,
                   payload={"from": changes["status"]["from"],
-                           "to": changes["status"]["to"], "reason": stage_reason})
+                           "to": changes["status"]["to"],
+                           "reason": move["reason"],
+                           "reason_code": move["reason_code"],
+                           "started_on": str(move["started_on"]),
+                           "expected_back_on": (str(move["expected_back_on"])
+                                                if move["expected_back_on"] else None)})
 
     _revise(db, request, asset_id, version, "UPDATED", changes,
             remarks=body.get("remarks_for_change") or stage_reason)
@@ -1096,6 +1255,115 @@ ASSET_FILE_TYPES = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
 }
 ASSET_MAX_UPLOAD = 15 * 1024 * 1024
+
+
+@router.get("/stage-reasons")
+def stage_reasons(stage: str | None = Query(None), include_retired: bool = False,
+                  db: Session = Depends(get_minehub_db)) -> dict:
+    """The reasons a machine can enter a stage for.
+
+    A list the mine keeps rather than a list in the code: the stages
+    themselves cannot grow without auditing the fourteen places that hardcode
+    which of them mean "not working", but a reason costs nothing to add.
+    """
+    rows = db.execute(text("""
+        SELECT stage_reason_id, stage, code, label, expects_return,
+               is_system, is_active, sort_order
+          FROM asset_stage_reason
+         WHERE (CAST(:stage AS text) IS NULL OR stage = CAST(:stage AS text))
+           AND (is_active OR CAST(:all AS boolean))
+         ORDER BY stage, sort_order, label
+    """), {"stage": stage, "all": include_retired}).mappings().all()
+    by_stage: dict[str, list] = {}
+    for r in rows:
+        by_stage.setdefault(r["stage"], []).append(dict(r))
+    return {"reasons": [dict(r) for r in rows], "by_stage": by_stage}
+
+
+@router.post("/stage-reasons")
+def add_stage_reason(request: Request, body: dict = Body(...),
+                     db: Session = Depends(get_minehub_db)) -> dict:
+    """Add a reason the mine finds it needs."""
+    _require_stage_reason(request)
+    stage = (body.get("stage") or "").strip().upper()
+    label = (body.get("label") or "").strip()
+    if not stage or not label:
+        raise HTTPException(400, "A reason needs a stage and a label.")
+    code = (body.get("code") or "").strip().upper().replace(" ", "_") or \
+        re.sub(r"[^A-Z0-9]+", "_", label.upper()).strip("_")[:40]
+    try:
+        row = db.execute(text("""
+            INSERT INTO asset_stage_reason (stage, code, label, expects_return,
+                                            sort_order, created_by, updated_by)
+            VALUES (:s, :c, :l, :ret, :sort, :by, :by)
+            RETURNING stage_reason_id
+        """), {"s": stage, "c": code, "l": label,
+               "ret": bool(body.get("expects_return")),
+               "sort": int(body.get("sort_order") or 100),
+               "by": _actor(request)}).scalar()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, f"{stage.title()} already offers a reason "
+                                 f"coded {code}.")
+    db.commit()
+    return {"ok": True, "stage_reason_id": row, "code": code,
+            "message": f"Added to {stage.lower().replace('_', ' ')}."}
+
+
+@router.put("/stage-reasons/{stage_reason_id}")
+def edit_stage_reason(stage_reason_id: int, request: Request,
+                      body: dict = Body(...),
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """Rename a reason, reorder it, or retire it.
+
+    Retire, never delete: a stage change from two years ago still points at
+    one of these, and a dangling reason is worse than a retired one.
+    """
+    _require_stage_reason(request)
+    row = db.execute(text("SELECT * FROM asset_stage_reason "
+                          "WHERE stage_reason_id = :i"),
+                     {"i": stage_reason_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "No such reason.")
+
+    sets, args = [], {"i": stage_reason_id, "by": _actor(request)}
+    if "label" in body and (body.get("label") or "").strip():
+        sets.append("label = :l"); args["l"] = body["label"].strip()
+    if "is_active" in body:
+        sets.append("is_active = :a"); args["a"] = bool(body["is_active"])
+    if "expects_return" in body:
+        sets.append("expects_return = :r"); args["r"] = bool(body["expects_return"])
+    if "sort_order" in body:
+        sets.append("sort_order = :o"); args["o"] = int(body["sort_order"] or 100)
+    if not sets:
+        return {"ok": True, "changed": 0, "message": "Nothing changed."}
+
+    db.execute(text(f"UPDATE asset_stage_reason SET {', '.join(sets)}, "
+                    "updated_by = :by, updated_at = now() "
+                    "WHERE stage_reason_id = :i"), args)
+    db.commit()
+    return {"ok": True, "changed": len(sets), "message": "Saved."}
+
+
+@router.get("/assets/{asset_id}/lifecycle")
+def asset_lifecycle(asset_id: int, db: Session = Depends(get_minehub_db)) -> dict:
+    """How this machine got where it is, newest first."""
+    rows = db.execute(text("""
+        SELECT l.asset_lifecycle_id, l.stage, l.started_on, l.ended_on,
+               l.reason, l.reason_code, r.label AS reason_label,
+               l.expected_back_on, l.meter_reading, l.amount, l.reference,
+               l.decided_by, l.recorded_by, l.recorded_at,
+               CASE WHEN l.ended_on IS NULL
+                    THEN CURRENT_DATE - l.started_on
+                    ELSE l.ended_on - l.started_on END AS days
+          FROM asset_lifecycle l
+          LEFT JOIN asset_stage_reason r
+                 ON r.stage = l.stage
+                AND lower(btrim(r.code)) = lower(btrim(coalesce(l.reason_code, '')))
+         WHERE l.asset_id = :a
+         ORDER BY l.started_on DESC, l.asset_lifecycle_id DESC
+    """), {"a": asset_id}).mappings().all()
+    return {"asset_id": asset_id, "stages": [dict(r) for r in rows]}
 
 
 @router.get("/assets/{asset_id}/documents")
@@ -2893,6 +3161,281 @@ def set_asset_tags(asset_id: int, request: Request, body: dict = Body(...),
 #
 # What the mine fills in before every shift. It writes through to
 # availability_event, so the fleet board and the handover see the same facts —
+@router.get("/predeployment/stages")
+def predeployment_stages(db: Session = Depends(get_minehub_db)) -> dict:
+    """Which stages the sheet carries, and what each one would bring with it.
+
+    The counts travel with the list because the question anybody actually has
+    when changing this is "how many machines does that add", and nobody should
+    have to save it to find out.
+    """
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    rows = stages.all_stages(db)
+    return {
+        # Read from the master rather than a written-down list: a stage the
+        # mine adds tomorrow appears here without anybody editing this file,
+        # which is the entire point of migration 206.
+        "stages": [{"code": r["code"], "label": r["label"],
+                    "machines": int(counts.get(r["code"], 0) or 0),
+                    "on_sheet": r["on_sheet"],
+                    "retired": not r["can_deploy"]}
+                   for r in rows if r["is_active"]],
+        "on_sheet_now": sum(int(counts.get(r["code"], 0) or 0)
+                            for r in rows if r["on_sheet"]),
+        "in_register": sum(int(v or 0) for v in counts.values()),
+    }
+
+
+@router.put("/predeployment/stages")
+def set_predeployment_stages(request: Request, body: dict = Body(...),
+                             db: Session = Depends(get_minehub_db)) -> dict:
+    """Change which stages the sheet carries."""
+    _require_manage(request, "change which stages the pre-deployment sheet carries")
+
+    known = {r["code"]: r for r in stages.all_stages(db)}
+    picked = [str(x).strip().upper() for x in (body.get("stages") or [])]
+    unknown = [x for x in picked if x not in known]
+    if unknown:
+        raise HTTPException(400, f"Not a stage a machine can be in: "
+                                 f"{', '.join(unknown)}.")
+    if not picked:
+        raise HTTPException(400, "The sheet has to carry at least one stage. "
+                                 "With none it would show nothing, which reads "
+                                 "as a quiet day rather than a broken setting.")
+    gone = [x for x in picked if not known[x]["can_deploy"]]
+    if gone:
+        raise HTTPException(400, (
+            f"{known[gone[0]]['label']} means the machine is not coming to "
+            "work, so the sheet would be asking the mine to declare a status "
+            "for it. Change that on the stage itself if the mine disagrees."))
+
+    was = ",".join(c for c, r in known.items() if r["on_sheet"])
+    db.execute(text("UPDATE asset_stage SET on_sheet = (code = ANY(:picked)), "
+                    "updated_by = :by, updated_at = now() "
+                    "WHERE on_sheet IS DISTINCT FROM (code = ANY(:picked))"),
+               {"picked": picked, "by": _actor(request)})
+    now = ",".join(sorted(set(picked), key=lambda c: known[c]["sort_order"]))
+    _activity(db, request, "PREDEPLOYMENT_STAGES_CHANGED",
+              payload={"from": was, "to": now})
+    db.commit()
+
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    total = sum(int(counts.get(c, 0) or 0) for c in picked)
+    return {"ok": True, "stages": now, "machines": total,
+            "message": f"The sheet now carries {total} machines."}
+
+
+# ── the stage list itself ──────────────────────────────────────────────────
+STAGE_PERMISSION = "platform.asset.stage"
+
+
+def _require_stage_admin(request: Request, what: str) -> None:
+    """Editing the list of stages is a heavier right than moving a machine
+    between them: a switch set wrong here quietly changes what every
+    production figure on the dashboard counts."""
+    if STAGE_PERMISSION not in (getattr(request.state, "permissions", None) or set()):
+        raise HTTPException(403, (
+            f"You do not have the right to {what}. Changing what a stage means "
+            "affects every screen that counts machines, so it sits with the "
+            "Equipment Approver role. An Access Manager can add it."))
+
+
+# The switches a stage carries, and the question each one answers. Named here
+# so the screen can label them without the words being written twice.
+STAGE_FLAGS = {
+    "in_fleet": "Counts in the fleet",
+    "in_service": "Counts as in service",
+    "on_sheet": "On the pre-deployment sheet",
+    "can_deploy": "Can be sent to work",
+    "expects_return": "Expects to come back",
+    "needs_dispose_right": "Needs the write-off right",
+}
+
+
+@router.get("/stages")
+def list_stages(db: Session = Depends(get_minehub_db)) -> dict:
+    """The stage list with its switches, and how many machines are in each."""
+    counts = dict(db.execute(text(
+        "SELECT status, count(*) FROM asset GROUP BY status")).all())
+    rows = stages.all_stages(db)
+    for r in rows:
+        r["machines"] = int(counts.get(r["code"], 0) or 0)
+    return {"stages": rows, "flags": STAGE_FLAGS,
+            "in_register": sum(int(v or 0) for v in counts.values())}
+
+
+@router.post("/stages")
+def add_stage(request: Request, body: dict = Body(...),
+              db: Session = Depends(get_minehub_db)) -> dict:
+    """Add a stage the mine needs and the eight seeded ones do not cover."""
+    _require_stage_admin(request, "add a stage")
+
+    # Any run of characters that cannot be in a code becomes one underscore.
+    # It replaced spaces only, so "De-hired" typed on the register form arrived
+    # as DE-HIRED and was refused for a hyphen the person never thought about.
+    code = re.sub(r"[^A-Z0-9]+", "_",
+                  str(body.get("code") or "").strip().upper()).strip("_")
+    label = str(body.get("label") or "").strip()
+    if not code or not label:
+        raise HTTPException(400, "A stage needs a code and a name.")
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,29}", code):
+        raise HTTPException(400, (
+            "The code is what every machine and every history row will store, "
+            "so it has to be letters, digits and underscores — like DE_HIRED."))
+
+    flags = {k: bool(body.get(k, False)) for k in STAGE_FLAGS}
+    # The same two rules the table enforces, said in words here so the screen
+    # gets a sentence rather than a constraint name.
+    if flags["on_sheet"] and not flags["can_deploy"]:
+        raise HTTPException(400, (
+            "A stage cannot be on the sheet unless a machine in it can be sent "
+            "to work — the sheet would be asking about a machine that is not "
+            "coming in."))
+    if flags["in_service"] and not flags["in_fleet"]:
+        raise HTTPException(400, (
+            "A stage cannot count as in service unless it counts in the fleet."))
+
+    try:
+        row = db.execute(text("""
+            INSERT INTO asset_stage (code, label, sort_order, in_fleet,
+                                     in_service, on_sheet, can_deploy,
+                                     expects_return, needs_dispose_right,
+                                     is_system, created_by, updated_by)
+            VALUES (:code, :label, :sort, :in_fleet, :in_service, :on_sheet,
+                    :can_deploy, :expects_return, :needs_dispose_right,
+                    FALSE, :by, :by)
+            RETURNING stage_id
+        """), {"code": code, "label": label,
+               "sort": int(body.get("sort_order") or 100),
+               "by": _actor(request), **flags}).scalar()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, f"There is already a stage with the code {code}.")
+
+    _activity(db, request, "ASSET_STAGE_ADDED",
+              payload={"code": code, "label": label, **flags})
+    db.commit()
+    return {"ok": True, "stage_id": row, "code": code,
+            "message": f"{label} is now a stage a machine can be in."}
+
+
+@router.put("/stages/{stage_id}")
+def update_stage(stage_id: int, request: Request, body: dict = Body(...),
+                 db: Session = Depends(get_minehub_db)) -> dict:
+    """Rename a stage, reorder it, or change what it means."""
+    _require_stage_admin(request, "change a stage")
+
+    was = db.execute(text("SELECT * FROM asset_stage WHERE stage_id = :id"),
+                     {"id": stage_id}).mappings().first()
+    if not was:
+        raise HTTPException(404, "No such stage.")
+
+    fields, params = [], {"id": stage_id, "by": _actor(request)}
+    if "label" in body:
+        label = str(body["label"] or "").strip()
+        if not label:
+            raise HTTPException(400, "A stage needs a name.")
+        fields.append("label = :label"); params["label"] = label
+    if "sort_order" in body:
+        fields.append("sort_order = :sort")
+        params["sort"] = int(body.get("sort_order") or 100)
+    for k in STAGE_FLAGS:
+        if k in body:
+            fields.append(f"{k} = :{k}"); params[k] = bool(body[k])
+    if "is_active" in body:
+        active = bool(body["is_active"])
+        if not active:
+            # A seeded stage is never deleted and should not be switchable off
+            # while machines are standing in it: the register would be holding
+            # a stage its own list says is not a stage.
+            held = db.execute(text("SELECT count(*) FROM asset WHERE status = :c"),
+                              {"c": was["code"]}).scalar()
+            if held:
+                raise HTTPException(400, (
+                    f"{held} machine(s) are in {was['label']} right now. Move "
+                    "them to another stage first, then retire this one."))
+        fields.append("is_active = :is_active"); params["is_active"] = active
+
+    if not fields:
+        return {"ok": True, "message": "Nothing to change."}
+
+    after = {**{k: params.get(k, was[k]) for k in STAGE_FLAGS}}
+    if after["on_sheet"] and not after["can_deploy"]:
+        raise HTTPException(400, (
+            "A stage cannot be on the sheet unless a machine in it can be sent "
+            "to work."))
+    if after["in_service"] and not after["in_fleet"]:
+        raise HTTPException(400, (
+            "A stage cannot count as in service unless it counts in the fleet."))
+
+    db.execute(text(f"UPDATE asset_stage SET {', '.join(fields)}, "
+                    "updated_by = :by, updated_at = now() WHERE stage_id = :id"),
+               params)
+    _activity(db, request, "ASSET_STAGE_CHANGED",
+              payload={"code": was["code"],
+                       "changed": {k: v for k, v in params.items()
+                                   if k not in ("id", "by")}})
+    db.commit()
+    return {"ok": True, "message": f"{params.get('label', was['label'])} saved."}
+
+
+@router.get("/stages/summary")
+def stage_summary(db: Session = Depends(get_minehub_db)) -> dict:
+    """Every machine counted by the stage it is in, and by class within it.
+
+    One compact answer to "what has the mine got, and what is it doing" —
+    which until now took the Equipment register, the pre-deployment sheet and
+    a filter to work out.
+    """
+    rows = db.execute(text("""
+        SELECT s.code, s.label, s.sort_order, s.in_fleet, s.in_service,
+               s.on_sheet, s.can_deploy,
+               count(a.asset_id)                              AS machines,
+               -- The register says OWN, not OWNED. Hired is counted by name
+               -- and owned is everything else, so a machine with no ownership
+               -- recorded is counted as the mine's rather than vanishing from
+               -- both columns and making the row not add up.
+               count(a.asset_id) FILTER (WHERE a.ownership IS DISTINCT FROM 'HIRED')
+                                                              AS owned,
+               count(a.asset_id) FILTER (WHERE a.ownership = 'HIRED')  AS hired
+          FROM asset_stage s
+          LEFT JOIN asset a ON a.status = s.code
+         WHERE s.is_active
+         GROUP BY s.code, s.label, s.sort_order, s.in_fleet, s.in_service,
+                  s.on_sheet, s.can_deploy
+         ORDER BY s.sort_order
+    """)).mappings().all()
+
+    by_class = db.execute(text("""
+        SELECT COALESCE(t.name, 'Unclassified') AS type_name, a.status,
+               count(*) AS machines
+          FROM asset a
+          LEFT JOIN asset_type t ON t.asset_type_id = a.asset_type_id
+         GROUP BY 1, 2
+         ORDER BY 1
+    """)).mappings().all()
+
+    classes: dict[str, dict] = {}
+    for r in by_class:
+        c = classes.setdefault(r["type_name"], {"type_name": r["type_name"],
+                                                "total": 0, "by_stage": {}})
+        c["total"] += int(r["machines"])
+        c["by_stage"][r["status"]] = int(r["machines"])
+
+    out = [dict(r) for r in rows]
+    return {
+        "stages": out,
+        "classes": sorted(classes.values(), key=lambda c: -c["total"]),
+        "total": sum(r["machines"] for r in out),
+        # The three numbers worth reading first.
+        "in_fleet": sum(r["machines"] for r in out if r["in_fleet"]),
+        "in_service": sum(r["machines"] for r in out if r["in_service"]),
+        "on_sheet": sum(r["machines"] for r in out if r["on_sheet"]),
+    }
+
+
 # see app/services/predeployment.py for why it does not get a table of its own.
 
 @router.get("/predeployment")
@@ -2922,6 +3465,34 @@ def equipment_availability(day: str = Query(""),
     except ValueError:
         raise HTTPException(400, f"{day!r} is not a date I can read.")
     return equipment_availability_svc.board(db, day=on, shift_code=(shift or None))
+
+
+def _declared_at(body: dict) -> datetime | None:
+    """When the machine actually went down, if the sheet says.
+
+    Refused rather than nudged: a time in the future is a typo, and one more
+    than a week back on a sheet that is filled in daily is far more likely to
+    be a mistyped date than a machine nobody mentioned for eight days.
+    """
+    raw = (body.get("started_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(400, "That is not a date and time I can read.")
+    if when.tzinfo is None:
+        when = when.astimezone()
+    now = datetime.now(when.tzinfo)
+    if when > now:
+        raise HTTPException(400, "A machine cannot have broken down in the "
+                                 "future. Give the time it actually stopped.")
+    if (now - when).days > 7:
+        raise HTTPException(400, (
+            f"{when.strftime('%d %b %Y %H:%M')} is more than a week ago. If "
+            "that is right, record it against the day it happened; if it is a "
+            "mistyped date, this is the message that catches it."))
+    return when
 
 
 @router.post("/predeployment/declare")
@@ -2955,6 +3526,7 @@ def predeployment_declare(request: Request,
 
     try:
         out = predeployment.declare(db, asset_id=asset_id, declaration=said,
+                                    started_at=_declared_at(body),
                                     reason=reason, day=on, who=_actor(request))
     except predeployment.NotInService as why:
         raise HTTPException(409, str(why))
@@ -3024,6 +3596,7 @@ def predeployment_declare_many(request: Request,
                                  "reads.")
 
     out = predeployment.declare_many(db, asset_ids=ids, declaration=said,
+                                     started_at=_declared_at(body),
                                      reason=reason, day=on,
                                      who=_actor(request))
     for asset_id in out["done"]:

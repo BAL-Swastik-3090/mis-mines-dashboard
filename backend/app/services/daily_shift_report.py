@@ -35,6 +35,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from . import stages
+
 IST = timezone(timedelta(hours=5, minutes=30))
 LOOKBACK_DAYS = 120        # how far back suggestions (incharge, location, work) look
 PREV_LOOKBACK_DAYS = 31    # how far back the previous shift's CMR is looked for
@@ -573,7 +575,7 @@ def _unit_problems(pg: Session, body: dict, unit: int | None) -> tuple[dict, lis
         if a is None:
             problems.append("Pick the machine from the Equipment master.")
         else:
-            if a["status"] in RETIRED_ASSET_STATUS:
+            if a["status"] in stages.retired(pg):
                 problems.append(f"{a['label']} is {a['status'].lower()} in the Equipment master and cannot go on the sheet.")
             other = _rows(pg, """SELECT name, section FROM minehub.dsr_unit
                                   WHERE asset_id = :a AND is_active AND unit_id IS DISTINCT FROM :u""",
@@ -790,6 +792,8 @@ def set_fixed_remark(pg: Session, body: dict, actor: str) -> dict:
 # ── the Equipment master (Equipment 360) ────────────────────────────────────
 # The portal's own rule for a machine that has left the fleet for good
 # (productivity.py, workforce.py): it cannot be put on the sheet.
+# The fallback since migration 206. The live answer is whichever stages the
+# mine has left out of the fleet -- stages.retired(pg).
 RETIRED_ASSET_STATUS = ("DISPOSED", "SCRAPPED", "CANNIBALISED")
 
 _ASSET_SQL = """
@@ -819,11 +823,12 @@ def _master_machine(pg: Session, asset_id: Any) -> dict | None:
 def master_machines(pg: Session) -> list[dict]:
     """Every machine in the Equipment master, with the sheet row it is on (if
     any). The picker offers the ones still in the fleet and not yet on the sheet."""
+    retired = stages.retired(pg)   # once, not once per machine
     rows = _rows(pg, _ASSET_SQL + " ORDER BY t.name NULLS LAST, label")
     on = {r["asset_id"]: r for r in _rows(pg, """SELECT asset_id, unit_id, name, section FROM minehub.dsr_unit
                                                   WHERE asset_id IS NOT NULL AND is_active""")}
     for r in rows:
         u = on.get(r["asset_id"])
-        r["in_fleet"] = r["status"] not in RETIRED_ASSET_STATUS
+        r["in_fleet"] = r["status"] not in retired
         r["on_sheet"] = {"unit_id": u["unit_id"], "name": u["name"], "section": u["section"]} if u else None
     return rows

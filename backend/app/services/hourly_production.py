@@ -207,7 +207,10 @@ def day_form(pg: Session, d: date) -> dict:
          WHERE kam IS NOT NULL AND report_date >= :since
          GROUP BY kam ORDER BY last_used DESC, kam""", {"since": d - timedelta(days=KAM_LOOKBACK_DAYS)})]
     closed = closed_points(pg, d)
+    grid = _grid_day(pg, d)
     return {
+        **(grid or {}),
+        "layout": "grid" if grid is not None else "sheet",
         "date": d.isoformat(),
         "entered": bool(trips or notes),
         "last_edited_by": last[0]["entry_id"] if last else None,
@@ -245,7 +248,10 @@ def _clean(v: Any) -> str | None:
 
 def save_day(pg: Session, d: date, body: dict, actor: str) -> dict:
     """Apply the edits in `body` = {"cells": [{slot_code, point_id, trips}],
-    "notes": [{slot_code, remarks, kam}]} to day `d`, logging each change."""
+    "notes": [{slot_code, remarks, kam}]} to day `d`, logging each change.
+    A body with "layout": "grid" comes from the fixed-location form: see save_grid."""
+    if body.get("layout") == "grid":
+        return save_grid(pg, d, body, actor)
     problems: list[str] = []
     if not actor:
         problems.append("The save has no signed-in author.")
@@ -789,3 +795,220 @@ def history(pg: Session, d: date, limit: int = 300) -> list[dict]:
     for r in rows:
         r["entry_date"] = r["entry_date"].isoformat() if r["entry_date"] else None
     return rows
+
+
+# ── the fixed grid: locations x four materials (migration 205) ───────────────
+#
+# The mine fixed where trips are reported from, and any of four materials can
+# come from any of those places at any hour. So a day is entered as one grid
+# per material -- hours down, the fixed locations across, an optional mRL
+# under each location. Both lists are data (mines_hourly_grid_location,
+# mines_hourly_grid_material); nothing here names a place or a material.
+#
+# Storage is unchanged: a cell is still a mines_hourly_trip against a
+# mines_hourly_point, and the point is location x material x mRL, found or
+# made the first time the grid needs it. Everything that reads trips -- the
+# Hourly Production MIS above all -- reads them exactly as before.
+#
+# A day filed before the grid, whose trips sit on columns the grid has no
+# place for, keeps opening in the sheet layout it was filed in.
+
+def _grid_ready(pg: Session) -> bool:
+    return pg.execute(text(
+        "SELECT to_regclass('minehub.mines_hourly_grid_location') IS NOT NULL "
+        "   AND to_regclass('minehub.mines_hourly_grid_material') IS NOT NULL")).scalar_one()
+
+
+def grid_locations(pg: Session) -> list[dict]:
+    return _rows(pg, """
+        SELECT g.location_id, g.label, g.is_additional, l.name AS location_name
+          FROM minehub.mines_hourly_grid_location g
+          JOIN minehub.location l ON l.location_id = g.location_id
+         WHERE g.is_active AND l.status = 'ACTIVE'
+         ORDER BY g.is_additional, g.sort_order, g.label""")
+
+
+def grid_materials(pg: Session) -> list[dict]:
+    return _rows(pg, """
+        SELECT code, label, material_category_id, material_id
+          FROM minehub.mines_hourly_grid_material
+         WHERE is_active ORDER BY sort_order, code""")
+
+
+def _material_of(point: dict, mats: list[dict]) -> str | None:
+    """The grid material a point counts as: the one naming its material; else
+    the one of its category that names none; else its category's only one."""
+    same_cat = [m for m in mats if m["material_category_id"] == point["material_category_id"]]
+    for m in same_cat:
+        if m["material_id"] is not None and m["material_id"] == point["material_id"]:
+            return m["code"]
+    if point["material_id"] is not None and any(m["material_id"] == point["material_id"] for m in mats):
+        return None
+    loose = [m for m in same_cat if m["material_id"] is None]
+    if loose:
+        return loose[0]["code"]
+    return same_cat[0]["code"] if len(same_cat) == 1 else None
+
+
+def _norm_mrl(v: Any) -> str | None:
+    s = _clean(v)
+    return s.upper() if s else None
+
+
+def _grid_points(pg: Session, locs: list[dict], mats: list[dict]) -> dict[int, dict]:
+    """Every live point the grid has a place for: {point_id: {location_id, material, mrl}}."""
+    loc_ids = [x["location_id"] for x in locs]
+    if not loc_ids:
+        return {}
+    out: dict[int, dict] = {}
+    for p in _rows(pg, """
+            SELECT point_id, location_id, mrl, material_category_id, material_id, is_active
+              FROM minehub.mines_hourly_point
+             WHERE merged_into IS NULL AND location_id = ANY(:locs)
+             ORDER BY is_active DESC, point_id""", {"locs": loc_ids}):
+        code = _material_of(p, mats)
+        if code:
+            out[p["point_id"]] = {"location_id": p["location_id"], "material": code,
+                                  "mrl": _norm_mrl(p["mrl"]), "is_active": p["is_active"]}
+    return out
+
+
+def _grid_day(pg: Session, d: date) -> dict | None:
+    """Day `d` as the grid, or None when it cannot be shown as one: the grid is
+    not set up, a trip sits on a column the grid has no place for, or one
+    location carries one material under two mRLs on the day."""
+    if not _grid_ready(pg):
+        return None
+    locs, mats = grid_locations(pg), grid_materials(pg)
+    gp = _grid_points(pg, locs, mats)
+    cells, mrl, used = [], {}, {}
+    for t in _rows(pg, "SELECT slot_code, point_id, trips FROM minehub.mines_hourly_trip WHERE report_date = :d", {"d": d}):
+        g = gp.get(t["point_id"])
+        if g is None:
+            return None
+        key = (g["location_id"], g["material"])
+        if used.setdefault(key, t["point_id"]) != t["point_id"]:
+            return None
+        mrl[key] = g["mrl"]
+        cells.append({"slot_code": t["slot_code"], "location_id": g["location_id"],
+                      "material": g["material"], "trips": t["trips"]})
+    return {
+        "grid_locations": [{"location_id": x["location_id"], "label": x["label"],
+                            "is_additional": x["is_additional"], "location_name": x["location_name"]} for x in locs],
+        "grid_materials": [{"code": m["code"], "label": m["label"]} for m in mats],
+        "grid_cells": cells,
+        "grid_mrl": [{"location_id": k[0], "material": k[1], "mrl": v} for k, v in mrl.items() if v],
+    }
+
+
+def _grid_point(pg: Session, d: date, loc: dict, mat: dict, mrl: str | None,
+                gp: dict[int, dict], actor: str) -> int:
+    """The point for location x material x mRL: the existing one, else a new
+    one named the way the sheet named its columns."""
+    for pid, g in gp.items():
+        if g["location_id"] == loc["location_id"] and g["material"] == mat["code"] and g["mrl"] == mrl:
+            if not g["is_active"]:
+                pg.execute(text("UPDATE minehub.mines_hourly_point SET is_active = TRUE, updated_at = now(), updated_by = :e "
+                                "WHERE point_id = :p"), {"p": pid, "e": actor})
+                _log(pg, d, None, pid, "POINT", "UPDATE", "retired", "active", actor)
+                g["is_active"] = True
+            return pid
+    base = " ".join(x for x in (loc["label"], f"{mrl}MRL" if mrl else None, mat["label"]) if x).upper()
+    label, n = base, 2
+    while _label_taken(pg, label):
+        label, n = f"{base} ({n})", n + 1
+    pid = pg.execute(text("""
+        INSERT INTO minehub.mines_hourly_point
+               (label, location_id, mrl, material_category_id, material_id, sort_order, entry_id, updated_by)
+        VALUES (:l, :loc, :m, :c, :mat, (SELECT COALESCE(max(sort_order), 0) + 10 FROM minehub.mines_hourly_point),
+                :e, :e) RETURNING point_id"""),
+        {"l": label, "loc": loc["location_id"], "m": mrl, "c": mat["material_category_id"],
+         "mat": mat["material_id"], "e": actor}).scalar_one()
+    if _has143(pg):
+        pg.execute(text("""INSERT INTO minehub.mines_hourly_point_label (point_id, valid_from, label, entry_id)
+                           VALUES (:p, :d, :l, :e)"""), {"p": pid, "d": d, "l": label, "e": actor})
+    _log(pg, d, None, pid, "POINT", "INSERT", None, label, actor)
+    gp[pid] = {"location_id": loc["location_id"], "material": mat["code"], "mrl": mrl, "is_active": True}
+    return pid
+
+
+def save_grid(pg: Session, d: date, body: dict, actor: str) -> dict:
+    """Day `d` from the grid: body = {"layout": "grid",
+    "cells": [{slot_code, location_id, material, trips}],
+    "mrl": [{location_id, material, mrl}], "notes": [{slot_code, remarks, kam}]}.
+    Turned into point cells and saved by save_day, which checks and logs."""
+    if not _grid_ready(pg):
+        raise HourlyError(["The fixed-location form is not set up yet (migration 205)."])
+    if _grid_day(pg, d) is None:
+        raise HourlyError(["This day was filed in the earlier sheet layout. Open it again to edit it there."])
+    cells, mrls = body.get("cells") or [], body.get("mrl") or []
+    if not isinstance(cells, list) or not isinstance(mrls, list):
+        raise HourlyError(["The edits are not in the expected shape."])
+
+    locs = {x["location_id"]: x for x in grid_locations(pg)}
+    mats = {m["code"]: m for m in grid_materials(pg)}
+    gp = _grid_points(pg, list(locs.values()), list(mats.values()))
+    problems: list[str] = []
+
+    def key_of(c: dict) -> tuple[int, str] | None:
+        try:
+            loc = int(c.get("location_id"))
+        except (TypeError, ValueError):
+            loc = None
+        mat = c.get("material")
+        if loc not in locs:
+            problems.append(f"Unknown location {c.get('location_id')!r}.")
+            return None
+        if mat not in mats:
+            problems.append(f"Unknown material {mat!r}.")
+            return None
+        return loc, mat
+
+    # what the day holds now: one point per location x material
+    now_point: dict[tuple[int, str], int] = {}
+    now_trips: dict[tuple[int, str], dict[str, int]] = {}
+    for t in _rows(pg, "SELECT slot_code, point_id, trips FROM minehub.mines_hourly_trip WHERE report_date = :d", {"d": d}):
+        g = gp[t["point_id"]]
+        k = (g["location_id"], g["material"])
+        now_point[k] = t["point_id"]
+        now_trips.setdefault(k, {})[t["slot_code"]] = t["trips"]
+
+    want_mrl: dict[tuple[int, str], str | None] = {}
+    for m in mrls:
+        k = key_of(m)
+        if k is None:
+            continue
+        v = _norm_mrl(m.get("mrl"))
+        if v and len(v) > 40:
+            problems.append(f"{locs[k[0]]['label']} {k[1]}: the mRL is longer than 40 characters.")
+            continue
+        want_mrl[k] = v
+    typed: dict[tuple[int, str], dict[str, Any]] = {}
+    for c in cells:
+        k = key_of(c)
+        if k is not None:
+            typed.setdefault(k, {})[c.get("slot_code")] = c.get("trips")
+    if problems:
+        raise HourlyError(problems)
+
+    out_cells: list[dict] = []
+    for k in set(want_mrl) | set(typed):
+        loc, mat = locs[k[0]], mats[k[1]]
+        cur = now_point.get(k)
+        mrl = want_mrl[k] if k in want_mrl else (gp[cur]["mrl"] if cur else None)
+        edits = typed.get(k, {})
+        moving = cur is not None and gp[cur]["mrl"] != mrl
+        # the day's figures for this column after the edits
+        final = {**now_trips.get(k, {}), **edits} if moving else edits
+        if not any(v not in (None, "") for v in final.values()) and not moving:
+            # only clears (or an mRL with no figures): nothing new to place
+            if cur is not None:
+                out_cells += [{"slot_code": s, "point_id": cur, "trips": v} for s, v in edits.items()]
+            continue
+        target = _grid_point(pg, d, loc, mat, mrl, gp, actor) if any(
+            v not in (None, "") for v in final.values()) else cur
+        if moving and target != cur:
+            out_cells += [{"slot_code": s, "point_id": cur, "trips": None} for s in now_trips.get(k, {})]
+        out_cells += [{"slot_code": s, "point_id": target, "trips": None if v in (None, "") else v}
+                      for s, v in final.items()]
+    return save_day(pg, d, {"cells": out_cells, "notes": body.get("notes") or []}, actor)

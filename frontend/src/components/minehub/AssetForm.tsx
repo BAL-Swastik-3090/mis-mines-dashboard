@@ -35,6 +35,17 @@ interface Party {
 interface Plant { plant_id: number; code: string; name: string; is_default: boolean }
 interface OrgUnit { org_unit_id: number; code: string; name: string }
 interface Location { location_id: number; name: string; location_type: string }
+interface StageRow {
+  asset_lifecycle_id: number; stage: string; started_on: string;
+  ended_on: string | null; reason: string | null; reason_label: string | null;
+  expected_back_on: string | null; meter_reading: string | null;
+  amount: string | null; reference: string | null;
+  decided_by: string | null; recorded_by: string | null; days: number;
+}
+interface StageReason {
+  stage_reason_id: number; stage: string; code: string; label: string;
+  expects_return: boolean; is_system: boolean; is_active: boolean;
+}
 
 interface DocRow {
   document_type: string; document_no: string; provider: string;
@@ -77,7 +88,13 @@ const docCode = (label: string): string =>
   DOC_TYPES.find(([, l]) => l.toLowerCase() === label.trim().toLowerCase())?.[0]
   ?? label.trim().toUpperCase().replace(/\s+/g, "_");
 /** Where a machine is in its life, in the mine's own words. Changing this is
- *  a decision, not an edit — see migration 036. */
+ *  a decision, not an edit — see migration 036.
+ *
+ *  Since migration 206 the real list lives in asset_stage and the mine adds to
+ *  it. This stays as the fallback for the moment before the fetch lands, and
+ *  for a database that has not taken 206 — an empty stage list would make the
+ *  one required field on this form unfillable. It is why De-hired was missing
+ *  from this dropdown after the mine had already added it. */
 const STAGES: [string, string][] = [
   ["ACTIVE", "Working"],
   ["MAINTENANCE", "In workshop"],
@@ -224,6 +241,14 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   const [locations, setLocations] = useState<Location[]>([]);
   const [plants, setPlants] = useState<Plant[]>([]);
   const [orgUnits, setOrgUnits] = useState<OrgUnit[]>([]);
+  const [stageReasons, setStageReasons] =
+    useState<Record<string, StageReason[]>>({});
+  // The stage list as the mine maintains it (migration 206). Empty until the
+  // fetch lands, so the field falls back to STAGES rather than showing nothing
+  // in the one required dropdown on the form.
+  const [stageOptions, setStageOptions] = useState<[string, string][]>([]);
+  const stageList = stageOptions.length ? stageOptions : STAGES;
+  const mayAddStage = useAuth((state) => state.can)("platform.asset.stage");
 
   const [f, setF] = useState<Record<string, string>>({
     fleet_code: prefill?.fleet_code ?? "",
@@ -252,6 +277,7 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   // so it starts ready.
   const [fetching, setFetching] = useState(Boolean(assetId));
   const [revisions, setRevisions] = useState<Revision[]>([]);
+  const [stages, setStages] = useState<StageRow[]>([]);
   const [loadingRev, setLoadingRev] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [showMissing, setShowMissing] = useState(false);
@@ -292,15 +318,26 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   useEffect(() => {
     void (async () => {
       try {
-        const [t, p, l, pl, ou] = await Promise.all([
+        const [t, p, l, pl, ou, sr, st] = await Promise.all([
           api.get("/minehub/asset-types"),
           api.get("/minehub/parties", { params: { party_type: "ORGANISATION" } }),
           api.get("/minehub/locations"),
           api.get("/minehub/plants"),
           api.get("/minehub/org-units"),
+          api.get("/minehub/stage-reasons"),
+          api.get("/minehub/stages"),
         ]);
         setTypes(t.data ?? []); setParties(p.data ?? []); setLocations(l.data ?? []);
         setPlants(pl.data ?? []); setOrgUnits(ou.data ?? []);
+        setStageReasons(sr.data?.by_stage ?? {});
+        // Only the stages a machine can currently be put into. A retired one
+        // still has machines standing in it and history pointing at it, but
+        // offering it here would be inviting somebody to move a machine into
+        // a stage the mine has withdrawn.
+        setStageOptions((st.data?.stages ?? [])
+          .filter((r: { is_active: boolean }) => r.is_active)
+          .map((r: { code: string; label: string }) =>
+            [r.code, r.label] as [string, string]));
 
         // A new machine starts at the default plant — almost every machine
         // registered here is Kaliapani's. It goes into the baseline too, so a
@@ -331,9 +368,13 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
     if (!id) return;
     setLoadingRev(true);
     try {
-      const r = await api.get(`/minehub/assets/${id}/revisions`);
+      const [r, l] = await Promise.all([
+        api.get(`/minehub/assets/${id}/revisions`),
+        api.get(`/minehub/assets/${id}/lifecycle`),
+      ]);
       setRevisions(r.data ?? []);
-    } catch { setRevisions([]); } finally { setLoadingRev(false); }
+      setStages(l.data?.stages ?? []);
+    } catch { setRevisions([]); setStages([]); } finally { setLoadingRev(false); }
   }, [id]);
 
   const loadAsset = useCallback(async () => {
@@ -452,6 +493,14 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   const stageMoved = editing
     && Boolean(loaded?.status)
     && (f.status ?? "") !== String(loaded?.status ?? "");
+
+  const reasonsHere = stageReasons[f.status ?? "ACTIVE"] ?? [];
+  const chosenReason = reasonsHere.find((r) => r.code === f.stage_reason_code);
+  // Only a reason that ends with the machine coming back asks when. Asking a
+  // scrapped machine for its return date is the kind of question that makes
+  // people stop trusting a form.
+  const wantsReturn = Boolean(chosenReason?.expects_return);
+  const isWriteOff = ["SCRAPPED", "DISPOSED"].includes(f.status ?? "");
 
   // The combobox speaks in names and the record stores an id, so the two are
   // kept in step here rather than by making either of them pretend.
@@ -604,6 +653,13 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
   const raise = (msg: string) => { setNotice(null); setError(msg); };
 
   const submit = async (then: "stay" | "submit" = "stay"): Promise<boolean> => {
+    if (stageMoved && !(f.stage_started_on ?? "").trim()) {
+      setInvalid(new Set(["stage_started_on"]));
+      raise("Give the date the stage changed. Left out it would be recorded as "
+        + "today, and a machine that stopped three weeks ago would read as "
+        + "having worked since.");
+      return false;
+    }
     if (stageMoved && !(f.stage_reason ?? "").trim()) {
       setInvalid(new Set(["stage_reason"]));
       raise("Say why the stage changed. It is kept against the machine for as "
@@ -1348,22 +1404,119 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
           </Row>
           <Row label="Stage" required
                hint="Where this machine is in its life. Moving it is recorded with a reason — the register has to be able to explain why a tipper stopped working">
-            <select id="af-status" className={cellInput} value={f.status ?? "ACTIVE"}
-              onChange={(e) => set("status", e.target.value)}>
-              {STAGES.map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
+            {/* A combobox, like Department above it, because the stage list
+                is the mine's now and the place somebody discovers they need a
+                new one is here — halfway through registering the machine that
+                needs it. A dropdown sends them to another screen and back. */}
+            <div className="px-1.5 py-1">
+              <Combobox
+                id="af-status"
+                options={stageList.map(([, label]) => ({ value: label }))}
+                value={stageList.find(([v]) => v === (f.status ?? "ACTIVE"))?.[1] ?? ""}
+                placeholder="Type the stage — it joins the list"
+                allowAdd={mayAddStage}
+                onChange={(label) => {
+                  const hit = stageList.find(([, l]) => l === label);
+                  if (!hit) return;
+                  set("status", hit[0]);
+                  // The reasons belong to the stage. Keeping the old one
+                  // selected would post a code this stage does not offer, and
+                  // the save would be refused for something the user cannot see.
+                  set("stage_reason_code", "");
+                  set("stage_expected_back_on", "");
+                }}
+                onAddNew={async (label) => {
+                  // The code is what every machine and every history row will
+                  // store for ever, so it is derived here rather than left to
+                  // the server to guess: "De-hired" has to become DE_HIRED, not
+                  // DE-HIRED, which the server would refuse.
+                  const code = label.trim().toUpperCase()
+                    .replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+                  const r = await api.post("/minehub/stages", {
+                    code, label: label.trim(),
+                    // It arrives in the fleet and able to work with everything
+                    // else off, so adding one changes no figure until somebody
+                    // maps it in Equipment Registry → Stages.
+                    in_fleet: true, can_deploy: true, in_service: false,
+                    on_sheet: false, expects_return: false,
+                    needs_dispose_right: false, sort_order: 90,
+                  });
+                  const made: [string, string] = [r.data.code, label.trim()];
+                  setStageOptions((prev) => prev.some(([v]) => v === made[0])
+                    ? prev : [...prev, made]);
+                  set("status", made[0]);
+                  set("stage_reason_code", "");
+                  set("stage_expected_back_on", "");
+                  return made[1];
+                }}
+              />
+            </div>
           </Row>
           {stageMoved && (
-            <Row label="Why the stage changed" required
-                 invalid={invalid.has("stage_reason")}
-                 hint="Kept against the machine for as long as it exists. An auditor asking why it was scrapped is asking for this sentence">
-              <input id="af-stagewhy" className={cellInput}
-                value={f.stage_reason ?? ""}
-                placeholder="Engine seized; quote exceeds residual value"
-                onChange={(e) => set("stage_reason", e.target.value)} />
-            </Row>
+            <>
+              <Row label="Since when" required
+                   invalid={invalid.has("stage_started_on")}
+                   hint="The day it actually happened, which is usually not today. The stage before it is closed the day before this one, so the machine is not counted as working while it stood idle">
+                <input id="af-stagefrom" type="date" className={cellInput}
+                  max={new Date().toISOString().slice(0, 10)}
+                  value={f.stage_started_on ?? ""}
+                  onChange={(e) => set("stage_started_on", e.target.value)} />
+              </Row>
+              {reasonsHere.length > 0 && (
+                <Row label="Reason"
+                     hint="The list the mine keeps. Somebody with the right can add to it, so a reason that keeps coming up need not stay buried in a sentence">
+                  <select id="af-stagecode" className={cellInput}
+                    value={f.stage_reason_code ?? ""}
+                    onChange={(e) => set("stage_reason_code", e.target.value)}>
+                    <option value="">— not given —</option>
+                    {reasonsHere.map((r) => (
+                      <option key={r.code} value={r.code}>{r.label}</option>
+                    ))}
+                  </select>
+                </Row>
+              )}
+              <Row label="Why the stage changed" required
+                   invalid={invalid.has("stage_reason")}
+                   hint="In your own words. Kept against the machine for as long as it exists — an auditor asking why it was scrapped is asking for this sentence">
+                <input id="af-stagewhy" className={cellInput}
+                  value={f.stage_reason ?? ""}
+                  placeholder="Engine seized; quote exceeds residual value"
+                  onChange={(e) => set("stage_reason", e.target.value)} />
+              </Row>
+              {wantsReturn && (
+                <Row label="Expected back"
+                     hint="What the planner needs. A machine out for three weeks should stop counting towards next month before the target is set, not after it is missed">
+                  <input id="af-stageback" type="date" className={cellInput}
+                    min={f.stage_started_on || undefined}
+                    value={f.stage_expected_back_on ?? ""}
+                    onChange={(e) => set("stage_expected_back_on", e.target.value)} />
+                </Row>
+              )}
+              <Row label="Reading as it went"
+                   hint="Hours or kilometres at the change. Left blank, the machine's current reading is used — without one the history has a hole exactly where the machine stopped">
+                <input id="af-stageread" type="number" className={cellInput}
+                  value={f.stage_meter_reading ?? ""}
+                  placeholder={String(f.current_reading ?? loaded?.current_reading ?? "")}
+                  onChange={(e) => set("stage_meter_reading", e.target.value)} />
+              </Row>
+              {isWriteOff && (
+                <>
+                  <Row label="Amount"
+                       hint="What it fetched, or what the write-off was valued at. The column has been there since the register was built and nothing has ever filled it">
+                    <input id="af-stageamt" type="number" className={cellInput}
+                      value={f.stage_amount ?? ""} placeholder="0.00"
+                      onChange={(e) => set("stage_amount", e.target.value)} />
+                  </Row>
+                  <Row label="Reference"
+                       hint="Disposal note, sale invoice or board minute — whatever a later question would be answered by">
+                    <input id="af-stageref" className={cellInput}
+                      value={f.stage_reference ?? ""}
+                      placeholder="Sale invoice 2026/114"
+                      onChange={(e) => set("stage_reference", e.target.value)} />
+                  </Row>
+                </>
+              )}
+            </>
           )}
           <Row label="Meter reads in">
             <select id="af-ruom" className={cellInput} value={f.reading_uom ?? "HOURS"}
@@ -1876,8 +2029,73 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
           </div>
         </div>
 
+        <StageHistory stages={stages} loading={loadingRev} />
         <RevisionPanel revisions={revisions} loading={loadingRev} />
       </div>
     </div>
+  );
+}
+
+
+/* ── how this machine got where it is ─────────────────────────────────────
+   The register has carried this since migration 036 and no screen has ever
+   shown it. The stage anybody can see; the months it spent waiting for a
+   part, and the day it actually stopped, are what nobody could. */
+function StageHistory({ stages, loading }: {
+  stages: StageRow[]; loading: boolean;
+}) {
+  if (loading || stages.length === 0) return null;
+  const dmy = (d: string) => new Date(d).toLocaleDateString("en-IN",
+    { day: "numeric", month: "short", year: "numeric" });
+  return (
+    <section className="rounded-lg border border-border-subtle bg-surface p-4">
+      <h3 className="text-sm font-semibold text-txt-primary">Stage history</h3>
+      <p className="mt-0.5 text-[12px] text-txt-muted">
+        Every stage this machine has been through, newest first.
+      </p>
+      <ol className="mt-3 space-y-2">
+        {stages.map((s) => (
+          <li key={s.asset_lifecycle_id}
+              className="flex gap-3 text-[13px] border-l-2 pl-3
+                         border-border-subtle">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-semibold text-txt-primary">
+                  {s.stage.replace("_", " ").toLowerCase()}
+                </span>
+                {s.ended_on === null && (
+                  <span className="text-[11px] text-emerald font-medium">now</span>
+                )}
+                <span className="text-txt-muted tabular-nums">
+                  {dmy(s.started_on)}
+                  {s.ended_on ? ` — ${dmy(s.ended_on)}` : ""}
+                </span>
+                <span className="text-[11px] text-txt-light tabular-nums">
+                  {s.days} day{s.days === 1 ? "" : "s"}
+                </span>
+              </div>
+              {(s.reason_label || s.reason) && (
+                <div className="text-txt-secondary">
+                  {s.reason_label && (
+                    <span className="font-medium">{s.reason_label}</span>
+                  )}
+                  {s.reason_label && s.reason ? " — " : ""}
+                  {s.reason}
+                </div>
+              )}
+              <div className="text-[11px] text-txt-muted flex flex-wrap gap-x-3">
+                {s.expected_back_on && (
+                  <span>expected back {dmy(s.expected_back_on)}</span>
+                )}
+                {s.meter_reading && <span>read {s.meter_reading}</span>}
+                {s.amount && <span>amount {s.amount}</span>}
+                {s.reference && <span>ref {s.reference}</span>}
+                {s.decided_by && <span>decided by {s.decided_by}</span>}
+              </div>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }

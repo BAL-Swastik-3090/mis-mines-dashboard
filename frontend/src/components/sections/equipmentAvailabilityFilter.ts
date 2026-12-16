@@ -17,6 +17,7 @@ export const LABEL_TOTAL = "__total__";
 
 export interface FilterableMachine {
   fleet_code: string;
+  nickname?: string | null;
   asset_ref: string | null;
   type_name: string | null;
   reason: string;
@@ -60,7 +61,7 @@ export function inScope(m: FilterableMachine, s: Scope): boolean {
   if (s.inSystem && !s.inSystem.has(m.fleet_code)) return false;
   const q = s.find.trim().toLowerCase();
   if (!q) return true;
-  return [m.fleet_code, m.asset_ref, m.type_name, m.reason, m.vendor]
+  return [m.fleet_code, m.nickname, m.asset_ref, m.type_name, m.reason, m.vendor]
     .some((v) => (v ?? "").toLowerCase().includes(q));
 }
 

@@ -75,6 +75,7 @@ from sqlalchemy.orm import Session
 
 from app.services import breakdown as bd
 from app.services import equipment_settings as eqs
+from app.services import shift_log
 
 OLD, NEW = "old", "new"
 
@@ -163,6 +164,38 @@ _SHIFT_SQL = text("""
     WHERE  Prod_date BETWEEN :f AND :t
     GROUP BY equipment_name
 """)
+
+
+def _shift_by_vehicle_old(db: Session, fd: date, td: date) -> dict[str, dict]:
+    """Trips, run hours, breakdown and days per truck, from the OLD table."""
+    shift: dict[str, dict] = {}
+    for r in db.execute(_SHIFT_SQL, {"f": fd, "t": td}):
+        shift[str(r.veh).strip()] = {
+            "trips": _f(r.trips), "run": _f(r.run_hrs),
+            "bd": _f(r.bd_hrs), "days": int(r.days_logged or 0),
+        }
+    return shift
+
+
+def _shift_by_vehicle(db: Session, fd: date, td: date) -> dict[str, dict]:
+    """The same, keyed by shift-log name: the Daily Shift Report, and the old
+    table only for days before it (services/shift_log.py). The two parts never
+    share a day, so every figure, days included, adds."""
+    def new(pg, a, b):
+        return {n: {"trips": _f(v["trips"]), "run": _f(v["run"]),
+                    "bd": _f(v["bd"]), "days": v["days"]}
+                for n, v in shift_log.vehicle_sums(pg, a, b).items()}
+
+    def merge(x, y):
+        out = {k: dict(v) for k, v in x.items()}
+        for k, v in y.items():
+            o = out.setdefault(k, {"trips": 0.0, "run": 0.0, "bd": 0.0, "days": 0})
+            for f in o:
+                o[f] += v[f]
+        return out
+
+    return shift_log.answer(fd, td, old=lambda a, b: _shift_by_vehicle_old(db, a, b),
+                            new=new, merge=merge)
 
 
 def _f(v: Any) -> float:
@@ -324,12 +357,7 @@ def get_tipper_oee(db: Session, mh: Session,
                                   {"f": from_date,
                                    "t_next": date.fromordinal(to_date.toordinal() + 1)})}
 
-    shift: dict[str, dict] = {}
-    for r in db.execute(_SHIFT_SQL, {"f": from_date, "t": to_date}):
-        shift[str(r.veh).strip()] = {
-            "trips": _f(r.trips), "run": _f(r.run_hrs),
-            "bd": _f(r.bd_hrs), "days": int(r.days_logged or 0),
-        }
+    shift = _shift_by_vehicle(db, from_date, to_date)
 
     # SAP breakdown for the MAN fleet, on the same definition every other screen
     # uses — merged per machine, selected by the range it was raised in.

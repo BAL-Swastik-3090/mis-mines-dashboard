@@ -4,7 +4,7 @@ READ-ONLY. See services/hourly_mis.py for what is computed and how.
 
 WHO MAY LOOK. Its own permission, dashboard.hourly (migration 151), enforced on
 the /api/hourly-mis prefix in main.py: the KAM scorecard rates named people
-and the loss is priced in rupees, so it is not opened to everyone who may type
+and the loss carries the LCM's rupee value, so it is not opened to everyone who may type
 the hourly sheet (hourly.view / hourly.edit).
 """
 from __future__ import annotations
@@ -25,7 +25,6 @@ MAX_SPAN_DAYS = 120
 def hourly_mis(
     from_date: date = Query(..., description="First report date, inclusive"),
     to_date: date = Query(..., description="Last report date, inclusive"),
-    tipper_class_id: int | None = Query(None, description="Tipper class whose payload values a lost trip; default: the smallest active class"),
     pg: Session = Depends(get_minehub_db),
 ) -> dict:
     if to_date < from_date:
@@ -34,11 +33,11 @@ def hourly_mis(
         raise HTTPException(422, f"range exceeds {MAX_SPAN_DAYS} days")
     from app.database import SessionLocal
     from app.services.hourly_mis import get_dashboard
-    # The grade plan that weights the IBM rate is planning data (MySQL).
+    # The LCM the loss is matched to reads planning data (MySQL).
     if SessionLocal is None:
-        return get_dashboard(pg, None, from_date, to_date, tipper_class_id)
+        return get_dashboard(pg, None, from_date, to_date)
     with SessionLocal() as db:
-        return get_dashboard(pg, db, from_date, to_date, tipper_class_id)
+        return get_dashboard(pg, db, from_date, to_date)
 
 
 @router.get("/range")

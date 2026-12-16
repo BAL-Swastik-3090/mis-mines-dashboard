@@ -51,6 +51,7 @@ interface Label { code: string; label: string; tone: Tone }
 interface Machine {
   asset_id: number;
   fleet_code: string;
+  nickname?: string | null;
   asset_ref: string | null;
   type_name: string | null;
   is_tipper: boolean;
@@ -103,6 +104,14 @@ interface Board {
   systems: SystemRow[];
   labels: LabelRow[];
   history: { days: number; first: string | null; last: string | null };
+  /* Machines in the register that this board does not count, grouped by the
+     stage that keeps them off it. For information only: nothing above uses it. */
+  excluded?: {
+    total: number;
+    stages: { code: string; label: string; machines: number;
+              items: { fleet_code: string; nickname: string | null;
+                       type_name: string | null }[] }[];
+  };
 }
 
 const SHIFTS = ["A", "B", "C", "GENERAL"];
@@ -167,6 +176,8 @@ export default function EquipmentAvailabilitySection() {
   const [board, setBoard] = useState<Board | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Which stage's list of left-out machines is open, if any.
+  const [outStage, setOutStage] = useState<string | null>(null);
 
   const [only, setOnly] = useState<Only>("all");
   const [find, setFind] = useState("");
@@ -277,6 +288,55 @@ export default function EquipmentAvailabilitySection() {
           {" "}— the last day of the header&rsquo;s range ({rangeLabel}). Change the
           date up there to look at another.
         </div>
+        {/* NOT COUNTED HERE. Information only -- these machines are outside
+            every figure below, and this strip changes none of them. It says
+            where the rest of the register went. */}
+        {board?.excluded && board.excluded.total > 0 && (() => {
+          const ex = board.excluded;
+          const open = ex.stages.find((x) => x.code === outStage) ?? null;
+          return (
+            <div className="px-5 py-2.5 border-t border-border-light text-[12px]">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-txt-muted">
+                  Not counted here
+                </span>
+                <span className="font-semibold text-txt-secondary">
+                  {ex.total} machine{ex.total === 1 ? "" : "s"}
+                </span>
+                <span className="text-txt-muted">by stage:</span>
+                {ex.stages.map((x) => (
+                  <button key={x.code} type="button"
+                    onClick={() => setOutStage(outStage === x.code ? null : x.code)}
+                    aria-pressed={outStage === x.code}
+                    title={`Show the ${x.machines} ${x.label.toLowerCase()} machine${x.machines === 1 ? "" : "s"}`}
+                    className={`px-2 py-0.5 rounded-full border text-[11.5px] transition-colors
+                      ${outStage === x.code
+                        ? "bg-navy text-white border-navy"
+                        : "bg-bg-base text-txt-secondary border-border-light hover:bg-bg-light"}`}>
+                    <span className="font-semibold">{x.machines}</span> {x.label}
+                  </button>
+                ))}
+                <span className="text-txt-muted">
+                  &mdash; for information only; not part of the availability below.
+                </span>
+              </div>
+              {open && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {open.items.map((m) => (
+                    <span key={m.fleet_code}
+                      title={m.type_name ?? undefined}
+                      className="px-2 py-0.5 rounded bg-bg-light text-txt-secondary text-[11.5px]">
+                      {m.fleet_code}
+                      {m.nickname && m.nickname.trim() !== m.fleet_code
+                        && <span> ({m.nickname})</span>}
+                      {m.type_name && <span className="text-txt-muted"> &middot; {m.type_name}</span>}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </Card>
 
       {/* The ring's list. Rows come from the board every render, and the
@@ -733,6 +793,9 @@ function MachineTable({ rows, empty, cap = "max-h-[26rem]" }: {
                     </Chip>
                   )}
                 </div>
+                {m.nickname && m.nickname.trim() !== m.fleet_code && (
+                  <div className="text-[11.5px] text-txt-secondary">{m.nickname}</div>
+                )}
                 <div className="text-[11px] text-txt-light">{m.type_name}</div>
                 {m.labels.length > 0 && (
                   <div className="flex flex-wrap gap-1 mt-1">
