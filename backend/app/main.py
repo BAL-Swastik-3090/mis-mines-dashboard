@@ -332,6 +332,31 @@ async def _punch_copy():
         await asyncio.sleep(punch_sync.SYNC_SECONDS)
 
 
+async def _sap_copy():
+    """Keep the indexed copy of SAP quality and despatch level with the feed.
+
+    Migration 225 and app/services/sap_copy.py. SAP reads use the copy only
+    while this keeps it fresh; if this loop stops, they go back to the feed by
+    themselves within FRESH_MINUTES. One worker at a time (job_lock).
+    """
+    from app.services import sap_copy
+
+    await asyncio.sleep(85)     # clear of the usage, fuel and punch passes
+    while True:
+        try:
+            out = await run_in_threadpool(sap_copy.run_once)
+            if out and out.get("error"):
+                logger.warning("sap copy: %s", out["error"])
+            elif out and any(v.get("added") or v.get("removed")
+                             for v in out["changed"].values()):
+                logger.info("sap copy: %s", out)
+        except asyncio.CancelledError:
+            raise
+        except Exception:                               # noqa: BLE001
+            logger.warning("sap copy pass failed", exc_info=True)
+        await asyncio.sleep(sap_copy.SYNC_SECONDS)
+
+
 # How far apart the two clocks may be before it is worth saying something.
 # Hosts drift by seconds against NTP; this is looking for whole hours.
 CLOCK_TOLERANCE = timedelta(minutes=5)
@@ -471,6 +496,7 @@ async def lifespan(app: FastAPI):
     # The gate readers' punches, so Manpower > Activity reads its own copy
     # instead of waiting 10-25 s on the readers' database.
     punch_task = asyncio.create_task(_punch_copy())
+    sap_copy_task = asyncio.create_task(_sap_copy())
     # Release pooled connections when the app goes quiet. The MySQL instance is
     # shared and has been refusing connections, so holding idle ones costs
     # somebody else their connection.
@@ -486,6 +512,7 @@ async def lifespan(app: FastAPI):
     usage_task.cancel()
     fuel_task.cancel()
     punch_task.cancel()
+    sap_copy_task.cancel()
     reaper_task.cancel()
     # Close every pooled connection rather than leaving the server to time them
     # out eight hours later.

@@ -136,6 +136,47 @@ def _ready(pg: Session) -> bool:
 # standing, and correct afterwards too.
 _SAP_FIRST = text("SET LOCAL search_path TO sap_odata_api, minehub, public")
 
+# ── THE INDEXED COPY GOES IN FRONT, WHILE IT IS FRESH ───────────────────────
+#
+# sap_copy holds pp_quality_inspection and zsd_outbound_despatch, the same
+# rows as the feed but indexed (migration 225, kept level by sap_copy.py every
+# three minutes). Put first on the path, it answers the unqualified names in
+# every existing query; every other SAP name falls through to the feed.
+#
+# Only while it is fresh: the copy's age is checked on the same one-minute
+# cache as the feed's readiness, and a copy more than FRESH_MINUTES behind --
+# the job stopped, the schema is missing, anything -- is simply left off the
+# path. The reads then go to the feed exactly as they did before 225. A stale
+# copy is never preferred to a slow feed.
+_COPY_FIRST = text(
+    "SET LOCAL search_path TO sap_copy, sap_odata_api, minehub, public")
+_COPY_FRESH: bool = False
+_COPY_CHECKED_AT: float = 0.0
+
+
+def _copy_fresh(pg: Session) -> bool:
+    global _COPY_FRESH, _COPY_CHECKED_AT
+    now = time.monotonic()
+    if (now - _COPY_CHECKED_AT) < _TTL:
+        return _COPY_FRESH
+    try:
+        from app.services.sap_copy import FRESH_MINUTES
+        _COPY_FRESH = bool(pg.execute(text(
+            "SELECT last_ok_at > now() - make_interval(mins => :m)"
+            "  FROM sap_copy.sap_copy_sync WHERE sync_id = 1"),
+            {"m": FRESH_MINUTES}).scalar())
+    except Exception:                                   # noqa: BLE001
+        # Missing schema before 225 is applied, or anything else: the copy is
+        # not used. The failed statement aborted the transaction; clear it so
+        # the SAP read that follows can run on this session.
+        try:
+            pg.rollback()
+        except Exception:                               # noqa: BLE001
+            pass
+        _COPY_FRESH = False
+    _COPY_CHECKED_AT = now
+    return _COPY_FRESH
+
 
 def sap_rows(db: Session, sql, params: dict | None = None) -> list:
     """One SAP read, on the feed if it is there. Returns the rows.
@@ -345,7 +386,7 @@ def sap_session(db: Session) -> Iterator[Session]:
 
     try:
         if _ready(pg):
-            pg.execute(_SAP_FIRST)
+            pg.execute(_COPY_FIRST if _copy_fresh(pg) else _SAP_FIRST)
             yield pg
         else:
             yield db
