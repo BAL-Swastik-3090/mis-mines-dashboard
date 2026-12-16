@@ -31,6 +31,7 @@ import WeighbridgeSapSection   from "@/components/sections/WeighbridgeSapSection
 import GateSection             from "@/components/sections/GateSection";
 import WeatherForecastPage     from "@/components/sections/WeatherForecastPage";
 import CapacitySection         from "@/components/sections/CapacitySection";
+import PMPlanSection           from "@/components/sections/PMPlanSection";
 import PrPoSection             from "@/components/sections/PrPoSection";
 import HotoChecklistsSection  from "@/components/sections/HotoChecklistsSection";
 import HotoRegisterSection    from "@/components/sections/HotoRegisterSection";
@@ -157,6 +158,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           {page === "weighbridge-sap"  && <WeighbridgeSapSection />}
           {page === "weather"          && <WeatherForecastPage />}
           {page === "capacity"         && <CapacitySection />}
+          {page === "pm-plan"          && <PMPlanSection />}
           {page === "pr-po"            && <PrPoSection />}
           {page === "hoto-checklists" && <HotoChecklistsSection />}
           {page === "hoto-register"   && <HotoRegisterSection />}

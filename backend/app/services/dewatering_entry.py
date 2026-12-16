@@ -289,17 +289,31 @@ def _as_text(v: Any) -> str | None:
     return str(v)
 
 
+_LOG_SQL = f"""
+    INSERT INTO {LOG} (data_date, field, action, old_value, new_value,
+                       revision, entry_id)
+    VALUES (:d, :f, :a, :o, :n, :r, :by)
+"""
+
+
 def _log(db: Session, d: date, field: str, action: str,
-         old: Any, new: Any, revision: int, actor: str) -> None:
+         old: Any, new: Any, revision: int, actor: str,
+         sink: list | None = None) -> None:
+    """Write one history row, or hand it to `sink` to be written with others.
+
+    The sink exists for _rechain, which can walk a year of days: sending its
+    history a row at a time put a round trip to the database inside a loop
+    that already has to be sequential.
+    """
     o, n = _as_text(old), _as_text(new)
     if o == n:
         return
-    db.execute(text(f"""
-        INSERT INTO {LOG} (data_date, field, action, old_value, new_value,
-                           revision, entry_id)
-        VALUES (:d, :f, :a, :o, :n, :r, :by)
-    """), {"d": d, "f": field, "a": action, "o": o, "n": n,
-           "r": revision, "by": actor})
+    row = {"d": d, "f": field, "a": action, "o": o, "n": n,
+           "r": revision, "by": actor}
+    if sink is not None:
+        sink.append(row)
+        return
+    db.execute(text(_LOG_SQL), row)
 
 
 def _next_revision(db: Session, d: date) -> int:
@@ -340,6 +354,17 @@ def _rechain(db: Session, after: date, revision: int,
         "WHERE data_date > :d ORDER BY data_date LIMIT :lim"),
         {"d": after, "lim": MAX_CHAIN_DAYS}).fetchall()
 
+    # The walk itself cannot be batched -- each day's opening IS the day
+    # before's closing, so the next day is unknowable until this one is
+    # written. What can go is the asking twice. closing_stock_m3 is
+    # GENERATED ALWAYS from the day's inputs, so it changes when opening
+    # does and genuinely has to be re-read; RETURNING re-reads it in the
+    # same statement rather than a second round trip. With the history rows
+    # collected and written at the end, a day costs one statement instead of
+    # three -- and MAX_CHAIN_DAYS is 400, so a correction to an old entry
+    # could walk most of a year.
+    log_rows: list[dict] = []
+
     for r in rows:
         if carry is None:
             stopped_at = r.data_date.isoformat()
@@ -348,15 +373,16 @@ def _rechain(db: Session, after: date, revision: int,
            Decimal(r.opening_stock_m3) == Decimal(carry):
             break                     # already correct; so is everything after
         _log(db, r.data_date, "opening_stock_m3", "CHAINED",
-             r.opening_stock_m3, carry, revision, actor)
-        db.execute(text(
-            f"UPDATE {TABLE} SET opening_stock_m3 = :v, revision = :r, "
-            "updated_id = :by, updated_date = now() WHERE data_date = :d"),
-            {"v": carry, "r": revision, "by": actor, "d": r.data_date})
-        changed.append(r.data_date.isoformat())
+             r.opening_stock_m3, carry, revision, actor, sink=log_rows)
         carry = db.execute(text(
-            f"SELECT closing_stock_m3 FROM {TABLE} WHERE data_date = :d"),
-            {"d": r.data_date}).scalar()
+            f"UPDATE {TABLE} SET opening_stock_m3 = :v, revision = :r, "
+            "updated_id = :by, updated_date = now() WHERE data_date = :d "
+            "RETURNING closing_stock_m3"),
+            {"v": carry, "r": revision, "by": actor, "d": r.data_date}).scalar()
+        changed.append(r.data_date.isoformat())
+
+    if log_rows:
+        db.execute(text(_LOG_SQL), log_rows)
 
     return {"chained": changed, "stopped_at": stopped_at}
 

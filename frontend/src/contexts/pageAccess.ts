@@ -158,6 +158,10 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   "access-control": ["access.users.view"],
   "market": ["market.view"],
   "organisation": ["org.view"],
+  // Reading the month is its own right, not the roster's. The shift
+  // in-charge needs to know which machine will be in the workshop
+  // tomorrow, and that is not the audience who set the roster.
+  "pm-plan": ["pm.view"],
   "weighbridge": ["wb.view"],
   // THE SAME PERMISSION AS THE SCREEN ABOVE IT, deliberately. The two are one
   // section split into what the application recorded and what SAP did; a
@@ -329,6 +333,10 @@ const LANDING_RANK: Record<AppPage, number> = {
   // can move depends on the buckets in Equipment 360 and the crews in
   // Manpower — so it belongs where somebody would look for it.
   "capacity": 62,
+  // Immediately after Capacity, because they answer two halves of one
+  // question: what the fleet could move, and which of it will be in the
+  // workshop when you ask.
+  "pm-plan": 63,
   "manpower": 65,
   // With the operational screens, not the registers: the weighbridge is
   // run all shift by the person sitting at it.

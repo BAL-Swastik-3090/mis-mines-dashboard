@@ -293,14 +293,13 @@ def remove(request: Request,
         raise HTTPException(404, "There is no survey on that date.")
 
     try:
-        for r in rows:
-            pg.execute(text("""
-                INSERT INTO minehub.mines_resource_reserve_log
-                       (as_on_date, grade, action, old_tonnage_mt,
-                        old_cr2o3_pct, changed_by)
-                VALUES (:d, :g, 'DELETE', :ot, :oc, :actor)
-            """), {"d": as_on_date, "g": r["grade"], "ot": r["tonnage_mt"],
-                   "oc": r["cr2o3_pct"], "actor": actor})
+        pg.execute(text("""
+            INSERT INTO minehub.mines_resource_reserve_log
+                   (as_on_date, grade, action, old_tonnage_mt,
+                    old_cr2o3_pct, changed_by)
+            VALUES (:d, :g, 'DELETE', :ot, :oc, :actor)
+        """), [{"d": as_on_date, "g": r["grade"], "ot": r["tonnage_mt"],
+                "oc": r["cr2o3_pct"], "actor": actor} for r in rows])
         pg.execute(text("DELETE FROM minehub.mines_resource_reserve "
                         "WHERE as_on_date = :d"), {"d": as_on_date})
         pg.commit()
