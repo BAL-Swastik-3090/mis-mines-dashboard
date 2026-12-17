@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Check, Clock, Columns3, History, Loader2, Plus, Save, X } from "lucide-react";
+import { AlertTriangle, Check, Clock, Columns3, Download, History, Loader2, Plus, Save, X } from "lucide-react";
 import api from "@/lib/api";
 import FormShell from "@/components/ui/FormShell";
 import { useAuth } from "@/contexts/useAuth";
@@ -120,10 +120,12 @@ export default function HourlyProductionEntryModal({
   const [done, setDone] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const grid = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    setTyped({}); setTypedNotes({}); setProblems([]); setDone(null); setBanner(null); setShowHistory(false);
+    setTyped({}); setTypedNotes({}); setProblems([]); setDone(null); setBanner(null); setShowHistory(false); setDownloadError(null);
   }, [day, open]);
 
   useEffect(() => {
@@ -145,6 +147,25 @@ export default function HourlyProductionEntryModal({
     enabled: open && showHistory,
     staleTime: 10 * 1000,
   });
+
+  /* The saved day as one workbook: a sheet per material tab, plus a summary. */
+  const download = useCallback(async () => {
+    setDownloading(true); setDownloadError(null);
+    try {
+      const r = await api.get("/hourly-production/export", { params: { report_date: day }, responseType: "blob" });
+      const cd = String(r.headers?.["content-disposition"] ?? "");
+      const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+      const name = m ? decodeURIComponent(m[1]) : `Hourly Production Report ${day}.xlsx`;
+      const url = URL.createObjectURL(r.data as Blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch {
+      setDownloadError("The workbook could not be downloaded.");
+    } finally {
+      setDownloading(false);
+    }
+  }, [day]);
 
   const slots = useMemo(() => q.data?.slots ?? [], [q.data]);
   const points = useMemo(() => q.data?.points ?? [], [q.data]);
@@ -360,6 +381,16 @@ export default function HourlyProductionEntryModal({
         <Clock size={15} className="text-accent" />
         <span className="font-condensed font-bold text-[13px] text-navy tracking-widest uppercase">Enter Hourly Production</span>
         <div className="ml-auto flex items-center gap-2">
+          {downloadError && <span className="text-[11px] text-danger">{downloadError}</span>}
+          {q.data && (
+            <button type="button" onClick={() => void download()} disabled={downloading}
+                    title={isGrid ? "Download this day as one Excel file: a sheet for each material tab, and a summary. Built from what is saved."
+                      : "Download this day as an Excel file. Built from what is saved."}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-white text-[12px]
+                               font-semibold text-navy hover:bg-bg-section disabled:opacity-50">
+              {downloading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />} Download Excel
+            </button>
+          )}
           {canManage && !isGrid && (
             <button type="button" onClick={() => setShowColumns((v) => !v)} aria-expanded={showColumns}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-border bg-white text-[12px]

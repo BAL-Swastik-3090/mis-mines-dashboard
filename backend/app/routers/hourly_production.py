@@ -9,8 +9,9 @@ services/hourly_production.py.
 from __future__ import annotations
 
 from datetime import date
+from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.minehub_db import get_minehub_db
@@ -76,6 +77,18 @@ def set_closed(request: Request, report_date: date = Query(...), body: dict = Bo
     except Exception:
         pg.rollback()
         raise
+
+
+@router.get("/export")
+def export(request: Request, report_date: date = Query(...),
+           pg: Session = Depends(get_minehub_db)) -> Response:
+    """The day as an Excel workbook: one sheet per material tab, live totals."""
+    perm.require_any(request, (VIEW, EDIT), "read the hourly production report")
+    from app.services import hourly_production_export as exp
+    data, name = exp.build(pg, report_date)
+    return Response(content=data,
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
 
 
 @router.get("/points")
