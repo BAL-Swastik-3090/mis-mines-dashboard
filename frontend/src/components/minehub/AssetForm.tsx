@@ -41,6 +41,11 @@ interface StageRow {
   expected_back_on: string | null; meter_reading: string | null;
   amount: string | null; reference: string | null;
   decided_by: string | null; recorded_by: string | null; days: number;
+  corrections?: StageCorrection[];
+}
+interface StageCorrection {
+  old_started_on: string; new_started_on: string; reason: string;
+  corrected_by: string; corrected_at: string;
 }
 interface StageReason {
   stage_reason_id: number; stage: string; code: string; label: string;
@@ -495,6 +500,17 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
     && (f.status ?? "") !== String(loaded?.status ?? "");
 
   const reasonsHere = stageReasons[f.status ?? "ACTIVE"] ?? [];
+  // The stage the machine is in now, from its history. A new stage cannot
+  // begin before this one did, so the date picker starts there and the form
+  // says so before the server has to refuse it.
+  const currentStage = stages.find((s) => s.ended_on === null) ?? null;
+  const currentFrom = currentStage ? String(currentStage.started_on).slice(0, 10) : "";
+  const currentLabel = currentStage
+    ? (stageOptions.find(([v]) => v === currentStage.stage)?.[1]
+       ?? currentStage.stage.replace("_", " ").toLowerCase())
+    : "";
+  const dmyShort = (d: string) => new Date(d).toLocaleDateString("en-IN",
+    { day: "numeric", month: "short", year: "numeric" });
   const chosenReason = reasonsHere.find((r) => r.code === f.stage_reason_code);
   // Only a reason that ends with the machine coming back asks when. Asking a
   // scrapped machine for its return date is the kind of question that makes
@@ -660,10 +676,20 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
         + "having worked since.");
       return false;
     }
-    if (stageMoved && !(f.stage_reason ?? "").trim()) {
+    if (stageMoved && currentFrom && (f.stage_started_on ?? "") < currentFrom) {
+      setInvalid(new Set(["stage_started_on"]));
+      raise(`This machine has been ${currentLabel} since ${dmyShort(currentFrom)}, `
+        + "so the new stage cannot begin earlier. If that date is wrong, "
+        + (mayApprove
+            ? "correct it first under Stage history (Correct date) — the old date is kept."
+            : "ask a register approver to correct it under Stage history."));
+      return false;
+    }
+    if (stageMoved && !(f.stage_reason ?? "").trim()
+        && !(f.stage_reason_code ?? "").trim()) {
       setInvalid(new Set(["stage_reason"]));
-      raise("Say why the stage changed. It is kept against the machine for as "
-        + "long as it exists, and it is the sentence somebody will be asked for.");
+      raise("Pick a reason from the list, or type why the stage changed. "
+        + "It is kept against the machine for as long as it exists.");
       return false;
     }
 
@@ -1457,10 +1483,19 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
               <Row label="Since when" required
                    invalid={invalid.has("stage_started_on")}
                    hint="The day it actually happened, which is usually not today. The stage before it is closed the day before this one, so the machine is not counted as working while it stood idle">
-                <input id="af-stagefrom" type="date" className={cellInput}
-                  max={new Date().toISOString().slice(0, 10)}
-                  value={f.stage_started_on ?? ""}
-                  onChange={(e) => set("stage_started_on", e.target.value)} />
+                <div className="w-full">
+                  <input id="af-stagefrom" type="date" className={cellInput}
+                    min={currentFrom || undefined}
+                    max={new Date().toISOString().slice(0, 10)}
+                    value={f.stage_started_on ?? ""}
+                    onChange={(e) => set("stage_started_on", e.target.value)} />
+                  {currentStage && (
+                    <p className="px-3 pb-1.5 text-[11px] text-txt-muted">
+                      Now: {currentLabel} since {dmyShort(currentFrom)} — the new
+                      stage can begin on or after that day.
+                    </p>
+                  )}
+                </div>
               </Row>
               {reasonsHere.length > 0 && (
                 <Row label="Reason"
@@ -1475,12 +1510,14 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
                   </select>
                 </Row>
               )}
-              <Row label="Why the stage changed" required
+              <Row label="Why the stage changed" required={!f.stage_reason_code}
                    invalid={invalid.has("stage_reason")}
-                   hint="In your own words. Kept against the machine for as long as it exists — an auditor asking why it was scrapped is asking for this sentence">
+                   hint="In your own words — or leave it and the reason picked from the list is kept as the sentence. Kept against the machine for as long as it exists">
                 <input id="af-stagewhy" className={cellInput}
                   value={f.stage_reason ?? ""}
-                  placeholder="Engine seized; quote exceeds residual value"
+                  placeholder={chosenReason
+                    ? `Optional — "${chosenReason.label}" will be kept if left blank`
+                    : "Type the reason, e.g. engine seized; parts taken for another drill"}
                   onChange={(e) => set("stage_reason", e.target.value)} />
               </Row>
               {wantsReturn && (
@@ -2029,7 +2066,8 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
           </div>
         </div>
 
-        <StageHistory stages={stages} loading={loadingRev} />
+        <StageHistory stages={stages} loading={loadingRev}
+          assetId={id ?? null} mayApprove={mayApprove} onChanged={loadRevisions} />
         <RevisionPanel revisions={revisions} loading={loadingRev} />
       </div>
     </div>
@@ -2041,10 +2079,29 @@ export default function AssetForm({ assetId, prefill, onSaved, onDone, onCancel 
    The register has carried this since migration 036 and no screen has ever
    shown it. The stage anybody can see; the months it spent waiting for a
    part, and the day it actually stopped, are what nobody could. */
-function StageHistory({ stages, loading }: {
+function StageHistory({ stages, loading, assetId, mayApprove, onChanged }: {
   stages: StageRow[]; loading: boolean;
+  assetId: number | string | null; mayApprove: boolean;
+  onChanged: () => void | Promise<void>;
 }) {
+  const [fixing, setFixing] = useState<number | null>(null);
+  const [fixDate, setFixDate] = useState("");
+  const [fixWhy, setFixWhy] = useState("");
+  const [fixErr, setFixErr] = useState<string | null>(null);
+  const [fixBusy, setFixBusy] = useState(false);
   if (loading || stages.length === 0) return null;
+  const saveFix = async (lid: number) => {
+    setFixBusy(true); setFixErr(null);
+    try {
+      await api.put(`/minehub/assets/${assetId}/lifecycle/${lid}/started-on`,
+        { started_on: fixDate, reason: fixWhy });
+      setFixing(null); setFixDate(""); setFixWhy("");
+      await onChanged();
+    } catch (e: unknown) {
+      const d = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setFixErr(typeof d === "string" ? d : "Could not correct the date.");
+    } finally { setFixBusy(false); }
+  };
   const dmy = (d: string) => new Date(d).toLocaleDateString("en-IN",
     { day: "numeric", month: "short", year: "numeric" });
   return (
@@ -2092,6 +2149,49 @@ function StageHistory({ stages, loading }: {
                 {s.reference && <span>ref {s.reference}</span>}
                 {s.decided_by && <span>decided by {s.decided_by}</span>}
               </div>
+              {(s.corrections ?? []).map((c, i) => (
+                <div key={i} className="mt-1 text-[11px] text-amber-700">
+                  Start date corrected from {dmy(c.old_started_on)} to{" "}
+                  {dmy(c.new_started_on)} by {c.corrected_by} on{" "}
+                  {dmy(c.corrected_at)} — {c.reason}
+                </div>
+              ))}
+              {mayApprove && assetId && fixing !== s.asset_lifecycle_id && (
+                <button type="button"
+                  className="mt-1 text-[11px] font-medium text-navy hover:underline"
+                  onClick={() => { setFixing(s.asset_lifecycle_id);
+                    setFixDate(String(s.started_on).slice(0, 10)); setFixWhy(""); setFixErr(null); }}>
+                  Correct date
+                </button>
+              )}
+              {fixing === s.asset_lifecycle_id && (
+                <div className="mt-2 space-y-1.5 rounded border border-border-subtle p-2">
+                  <label className="block text-[11px] text-txt-muted" htmlFor={`fix-d-${s.asset_lifecycle_id}`}>
+                    The day this stage actually began
+                  </label>
+                  <input id={`fix-d-${s.asset_lifecycle_id}`} type="date"
+                    className="w-full rounded border border-border-light px-2 py-1 text-[12px]"
+                    max={new Date().toISOString().slice(0, 10)}
+                    value={fixDate} onChange={(e) => setFixDate(e.target.value)} />
+                  <label className="block text-[11px] text-txt-muted" htmlFor={`fix-w-${s.asset_lifecycle_id}`}>
+                    Why it is being corrected (kept with the change)
+                  </label>
+                  <input id={`fix-w-${s.asset_lifecycle_id}`}
+                    className="w-full rounded border border-border-light px-2 py-1 text-[12px]"
+                    placeholder="e.g. entered on the day it was typed; broke down on 10 Aug"
+                    value={fixWhy} onChange={(e) => setFixWhy(e.target.value)} />
+                  {fixErr && <p className="text-[11px] text-rose">{fixErr}</p>}
+                  <div className="flex gap-2">
+                    <button type="button" disabled={fixBusy || !fixDate || !fixWhy.trim()}
+                      className="rounded bg-navy px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                      onClick={() => void saveFix(s.asset_lifecycle_id)}>
+                      {fixBusy ? "Saving…" : "Save corrected date"}
+                    </button>
+                    <button type="button" className="text-[11px] text-txt-muted hover:underline"
+                      onClick={() => setFixing(null)}>Cancel</button>
+                  </div>
+                </div>
+              )}
             </div>
           </li>
         ))}

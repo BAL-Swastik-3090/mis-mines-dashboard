@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from uuid import uuid4
@@ -187,6 +187,15 @@ def _stage_move(db: Session, request: Request, asset_id: int,
             raise HTTPException(400, f"\"{code}\" is not a reason this stage "
                                      "offers. Pick one from the list, or add it "
                                      "to the reason list first.")
+
+    # A reason picked from the list is an answer to "why". When nothing was
+    # typed, its wording is kept as the sentence, so the stage still says why
+    # in words and not only as a code.
+    if not reason and code:
+        reason = db.execute(text(
+            "SELECT label FROM asset_stage_reason "
+            "WHERE stage = :s AND lower(btrim(code)) = lower(btrim(:c))"),
+            {"s": stage, "c": code}).scalar() or None
 
     return {"stage": stage, "started_on": started, "reason": reason,
             "reason_code": code, "expected_back_on": expected,
@@ -1363,7 +1372,110 @@ def asset_lifecycle(asset_id: int, db: Session = Depends(get_minehub_db)) -> dic
          WHERE l.asset_id = :a
          ORDER BY l.started_on DESC, l.asset_lifecycle_id DESC
     """), {"a": asset_id}).mappings().all()
-    return {"asset_id": asset_id, "stages": [dict(r) for r in rows]}
+    stages = [dict(r) for r in rows]
+    # The corrections made to each stage's date, oldest first, so the history
+    # shows the date as it stands AND every date it was before.
+    fixes: dict[int, list] = {}
+    if db.execute(text("SELECT to_regclass('minehub.asset_lifecycle_correction')")).scalar():
+        for c in db.execute(text("""
+            SELECT asset_lifecycle_id, old_started_on, new_started_on, reason,
+                   corrected_by, corrected_at
+              FROM asset_lifecycle_correction WHERE asset_id = :a
+             ORDER BY corrected_at"""), {"a": asset_id}).mappings():
+            fixes.setdefault(c["asset_lifecycle_id"], []).append(dict(c))
+    for s in stages:
+        s["corrections"] = fixes.get(s["asset_lifecycle_id"], [])
+    return {"asset_id": asset_id, "stages": stages}
+
+
+@router.put("/assets/{asset_id}/lifecycle/{lifecycle_id}/started-on")
+def correct_stage_start(asset_id: int, lifecycle_id: int, request: Request,
+                        body: dict = Body(...),
+                        db: Session = Depends(get_minehub_db)) -> dict:
+    """Correct the day a stage began, keeping a record of the correction.
+
+    For stages dated the day somebody typed them rather than the day they
+    happened. The stage row takes the true date -- every day-count reads it --
+    and asset_lifecycle_correction keeps what it said before, who changed it,
+    when and why (migration 227).
+
+    The stage before it ends the day before this one begins, so it is
+    re-closed to match. The new date may not be in the future, may not be
+    after this stage ended, and may not be before the stage before it began:
+    those would give a stage of negative length, which is the thing the
+    ordering rule exists to prevent.
+    """
+    _require_approver(request)
+    why = (body.get("reason") or "").strip()
+    if not why:
+        raise HTTPException(400, "Say why the date is being corrected. It is "
+                                 "kept with the correction.")
+    raw = (body.get("started_on") or "").strip()
+    if not raw:
+        raise HTTPException(400, "Give the date the stage actually began.")
+    new = _as_date(raw, "the corrected date")
+    if new > date.today():
+        raise HTTPException(400, "A stage cannot have begun in the future.")
+
+    row = db.execute(text("""
+        SELECT asset_lifecycle_id, stage, started_on, ended_on
+          FROM asset_lifecycle
+         WHERE asset_lifecycle_id = :l AND asset_id = :a
+           FOR UPDATE"""), {"l": lifecycle_id, "a": asset_id}).mappings().first()
+    if not row:
+        raise HTTPException(404, "That stage is not on this machine's history.")
+    if new == row["started_on"]:
+        return {"ok": True, "changed": 0, "message": "That is already its date."}
+    if row["ended_on"] is not None and new > row["ended_on"]:
+        raise HTTPException(400, (
+            f"This stage ended on {row['ended_on'].strftime('%d %b %Y')}, so it "
+            f"cannot have begun on {new.strftime('%d %b %Y')}."))
+
+    # The stage immediately before this one: the latest that began earlier.
+    prev = db.execute(text("""
+        SELECT asset_lifecycle_id, stage, started_on, ended_on
+          FROM asset_lifecycle
+         WHERE asset_id = :a AND asset_lifecycle_id <> :l
+           AND (started_on, asset_lifecycle_id) < (:s, :l)
+         ORDER BY started_on DESC, asset_lifecycle_id DESC
+         LIMIT 1
+           FOR UPDATE"""), {"a": asset_id, "l": lifecycle_id,
+                            "s": row["started_on"]}).mappings().first()
+    prev_new_end = None
+    if prev:
+        if new < prev["started_on"]:
+            raise HTTPException(400, (
+                f"Before this the machine was "
+                f"{str(prev['stage']).lower().replace('_', ' ')} from "
+                f"{prev['started_on'].strftime('%d %b %Y')}, so this stage "
+                f"cannot have begun on {new.strftime('%d %b %Y')}. Correct "
+                "that stage's date first."))
+        prev_new_end = max(new - timedelta(days=1), prev["started_on"])
+        db.execute(text("UPDATE asset_lifecycle SET ended_on = :e "
+                        "WHERE asset_lifecycle_id = :p"),
+                   {"e": prev_new_end, "p": prev["asset_lifecycle_id"]})
+
+    db.execute(text("UPDATE asset_lifecycle SET started_on = :n "
+                    "WHERE asset_lifecycle_id = :l"), {"n": new, "l": lifecycle_id})
+    db.execute(text("""
+        INSERT INTO asset_lifecycle_correction
+            (asset_lifecycle_id, asset_id, old_started_on, new_started_on,
+             prev_lifecycle_id, prev_old_ended_on, prev_new_ended_on,
+             reason, corrected_by)
+        VALUES (:l, :a, :old, :new, :p, :pold, :pnew, :why, :by)"""),
+        {"l": lifecycle_id, "a": asset_id, "old": row["started_on"], "new": new,
+         "p": prev["asset_lifecycle_id"] if prev else None,
+         "pold": prev["ended_on"] if prev else None, "pnew": prev_new_end,
+         "why": why, "by": _actor(request)})
+    _activity(db, request, "ASSET_STAGE_DATE_CORRECTED", asset_id=asset_id,
+              payload={"stage": row["stage"], "lifecycle_id": lifecycle_id,
+                       "from": str(row["started_on"]), "to": str(new),
+                       "reason": why})
+    db.commit()
+    return {"ok": True, "changed": 1,
+            "message": (f"{str(row['stage']).lower().replace('_', ' ').capitalize()} "
+                        f"now begins {new.strftime('%d %b %Y')}. The old date "
+                        "is kept in the history.")}
 
 
 @router.get("/assets/{asset_id}/documents")
