@@ -145,6 +145,7 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   "entry-dewatering":      ["dewatering.view", "dewatering.edit"],
   "entry-hourly":          ["hourly.view", "hourly.edit"],   // migration 146
   "entry-dsr":             ["dsr.view", "dsr.edit"],         // migration 152
+  "entry-cob-analysis":    ["cob.view", "cob.edit"],         // migration 235
   /* NOT an entry permission borrowed from a dashboard, and deliberately not
      dashboard.amira either. Reading what a loss WAS worth is a different
      right from deciding what it IS worth -- the 38 people who may read AMIRA
@@ -382,6 +383,7 @@ const LANDING_RANK: Record<AppPage, number> = {
   "entry-dewatering": 109,
   "entry-hourly": 109.5,   // between Dewatering and the rate, which stays last
   "entry-dsr": 109.7,      // after Hourly Production, before the rate
+  "entry-cob-analysis": 109.8,  // after the Daily Shift Report, before the rate
   // Last of the eleven, matching its place on the rail: a rate is set a few
   // times a year, not daily.
   "entry-fecr-rate": 110,

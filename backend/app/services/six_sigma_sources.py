@@ -17,7 +17,9 @@ Sources, by what they feed:
     TPM, safety, HR   sop_kpi_master (Target, Upper_Limit, Lower_Limit, KAM) for the
                       mines plant, with the latest sop_kpi_actual
     mines KPI targets mines_kpi_master.TargetValue (used as soon as it is filled in)
-    grade plan        mines_monthly_excavation_plan Cr2O3_Percentage / CrFe_Ratio by grade
+    grade plan        tonnage from minehub.excavation_plan (day-wise, summed over the
+                      months the window spans); Cr2O3_Percentage / CrFe_Ratio still
+                      from mines_monthly_excavation_plan until minehub.grade_spec is filled
     COB feed / concentrate grade plan
                       mines_cobp_plan via production.get_daily_cob_plan
   Owners and actions
@@ -42,6 +44,7 @@ Sources, by what they feed:
 from __future__ import annotations
 
 import re
+import logging
 from collections import Counter, defaultdict
 from datetime import date
 from typing import Any
@@ -54,6 +57,9 @@ from sqlalchemy.orm import Session
 from app import minehub_db
 from app.services import equipment as equipment_svc
 from app.services import production as prod_svc
+
+
+logger = logging.getLogger(__name__)
 
 
 def _f(v: Any) -> float | None:
@@ -223,46 +229,86 @@ def mines_kpi_targets(db: Session) -> list[dict]:
 
 
 def grade_plan(db: Session, fd: date, td: date) -> list[dict]:
-    """Planned Cr2O3 % and Cr:Fe by grade for the months in the period,
-    tonnage-weighted. A range such as "40-52" contributes its lower bound,
-    which is how a grade floor is read."""
-    # STILL ON balcorpdb, AND IT CANNOT MOVE YET -- the one reader of the
-    # monthly plan that the daily plan cannot replace.
-    #
-    # insights._ore_ob_full_month_plan dropped this table on 10 December 2026
-    # because it wanted TONNAGE, and tonnage sums out of minehub.excavation_plan
-    # (lcm._grade_plan already reads HG_QTY/MG_QTY/LG_QTY there). This function
-    # wants the planned QUALITY per grade as well -- Cr2O3_Percentage and
-    # CrFe_Ratio -- and there is no daily equivalent: excavation_plan carries
-    # the three grade tonnages and no assay columns at all. minehub.grade_spec
-    # is shaped for exactly this and is EMPTY.
-    #
-    # So moving only the tonnage would change this figure without removing the
-    # MySQL read, which is churn with risk and no gain. It moves when the mine
-    # either puts Cr2O3/Cr:Fe on the daily Excavation Plan screen or fills
-    # grade_spec -- both a schema decision, not a code one.
-    #
-    # NOTE THE TABLE IS GOING STALE: it has no row after November 2026.
-    rows = _my_rows(db, """
-        SELECT Grade, Tonnage, Cr2O3_Percentage, CrFe_Ratio FROM mines_monthly_excavation_plan
-        WHERE Mode = 'ORE' AND Prod_Month BETWEEN :fm AND :tm AND Tonnage > 0""",
-        {"fm": fd.strftime("%Y-%m"), "tm": td.strftime("%Y-%m")})
-    acc: dict[str, dict] = defaultdict(lambda: {"t": 0.0, "cr": 0.0, "crt": 0.0, "fe": 0.0, "fet": 0.0, "crmin": None})
-    for r in rows:
-        g, t = (r["Grade"] or "").strip().upper(), _f(r["Tonnage"]) or 0.0
+    """Planned tonnage, Cr2O3 % and Cr:Fe by grade for the months in the period.
+
+    TONNAGE is the mine's own day-wise Excavation Plan — minehub.excavation_plan,
+    the same HG_QTY/MG_QTY/LG_QTY grain lcm._grade_plan already reads — summed
+    over the WHOLE MONTHS the window spans. Whole months, not the window's own
+    days, because the screen states this target as "monthly plan" and the KPI it
+    feeds is read against the month.
+
+    It used to be summed from mines_monthly_excavation_plan on balcorpdb. The
+    two agree exactly where both are filled (July, October and November 2026 all
+    reconcile to the tonne), and the day-wise plan is the one still being filed:
+    the monthly table has no ORE row after November 2026, so December read as a
+    plan of zero. Months before February 2026 will MOVE, and should -- the
+    day-wise plan was not yet being kept then, so those months disagree by
+    thousands of tonnes and the monthly table is the better record of them.
+
+    QUALITY (Cr2O3 %, Cr:Fe) has no day-wise source and is still read from
+    balcorpdb. excavation_plan carries the three grade tonnages and no assay
+    columns at all; minehub.grade_spec is shaped for exactly this and is EMPTY.
+    So this is the last MySQL read on the page, it is now scoped to the two
+    assay columns alone, and it goes the moment grade_spec is filled -- which
+    is the mine's numbers to give, not a code change.
+
+    The monthly table's Tonnage is still read, but ONLY as the weight for
+    averaging the assay across the sub-lots a grade is planned in. It is never
+    the tonnage reported here.
+    """
+    rows = _pg_rows("""
+        SELECT COALESCE(SUM(hg_qty), 0) AS hg,
+               COALESCE(SUM(mg_qty), 0) AS mg,
+               COALESCE(SUM(lg_qty), 0) AS lg
+          FROM minehub.excavation_plan
+         WHERE prod_date >= date_trunc('month', CAST(:fd AS date))
+           AND prod_date <  date_trunc('month', CAST(:td AS date)) + INTERVAL '1 month'
+    """, {"fd": fd, "td": td})
+    tons = {"HG": _f(rows[0]["hg"]) or 0.0,
+            "MG": _f(rows[0]["mg"]) or 0.0,
+            "LG": _f(rows[0]["lg"]) or 0.0} if rows else {"HG": 0.0, "MG": 0.0, "LG": 0.0}
+
+    # Assay only -- balcorpdb, until grade_spec is filled. A range such as
+    # "40-52" contributes its lower bound, which is how a grade floor is read.
+    acc: dict[str, dict] = defaultdict(lambda: {"cr": 0.0, "crt": 0.0, "fe": 0.0,
+                                                "fet": 0.0, "crmin": None})
+    try:
+        assay = _my_rows(db, """
+            SELECT Grade, Tonnage, Cr2O3_Percentage, CrFe_Ratio
+              FROM mines_monthly_excavation_plan
+             WHERE Mode = 'ORE' AND Prod_Month BETWEEN :fm AND :tm AND Tonnage > 0""",
+            {"fm": fd.strftime("%Y-%m"), "tm": td.strftime("%Y-%m")})
+    except Exception:                                   # noqa: BLE001
+        # The quality half going missing empties two CTQ rows; it must never
+        # take the tonnage down with it.
+        logger.warning("grade plan: assay unreadable on balcorpdb, "
+                       "reporting tonnage only for %s..%s", fd, td, exc_info=True)
+        assay = []
+
+    for r in assay:
+        g = (r["Grade"] or "").strip().upper()
+        w = _f(r["Tonnage"]) or 0.0            # weight for the average, not the plan
         cr, fe = _first_num(r["Cr2O3_Percentage"]), _first_num(r["CrFe_Ratio"])
         a = acc[g]
-        a["t"] += t
         if cr:
-            a["cr"] += cr * t; a["crt"] += t
+            a["cr"] += cr * w; a["crt"] += w
             a["crmin"] = cr if a["crmin"] is None else min(a["crmin"], cr)
         if fe:
-            a["fe"] += fe * t; a["fet"] += t
-    return [{"grade": g, "tonnage": _r(a["t"], 0),
-             "cr2o3_plan": _r(a["cr"] / a["crt"], 2) if a["crt"] else None,
-             "cr2o3_min": a["crmin"],
-             "crfe_plan": _r(a["fe"] / a["fet"], 2) if a["fet"] else None}
-            for g, a in sorted(acc.items())]
+            a["fe"] += fe * w; a["fet"] += w
+
+    out = []
+    for g in sorted(set(tons) | set(acc)):
+        t, a = tons.get(g, 0.0), acc.get(g)
+        if not t and not a:
+            continue
+        out.append({
+            "grade": g,
+            "tonnage": _r(t, 0),
+            "cr2o3_plan": _r(a["cr"] / a["crt"], 2) if a and a["crt"] else None,
+            "cr2o3_min": a["crmin"] if a else None,
+            "crfe_plan": _r(a["fe"] / a["fet"], 2) if a and a["fet"] else None,
+        })
+    return out
 
 
 def cob_grade_plan(db: Session, fd: date, td: date) -> dict | None:

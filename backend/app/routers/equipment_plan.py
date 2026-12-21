@@ -155,3 +155,126 @@ def fleet(request: Request,
     """The equipment master itself, for a screen that manages the fleet."""
     perm.require_any(request, (VIEW, EDIT), "read the OEE master selections")
     return {"machines": svc.fleet(db, include_inactive=include_inactive)}
+
+
+# ── Diversions: a machine blocked from its planned material ─────────────────
+# These live under this router, and therefore under this screen's own
+# oeemaster.view / oeemaster.edit, because declaring a diversion is the
+# ALTERNATIVE to editing the assignment above and belongs beside it. Giving it
+# its own prefix would have needed a second rule in main.py and would have let
+# somebody hold one permission without the other -- which is exactly the pair
+# that must never come apart, since the whole design is that one of the two
+# actions is taken INSTEAD of the other.
+from app.services import equipment_diversion as dsvc           # noqa: E402
+from app.services.equipment_diversion import DiversionError     # noqa: E402
+
+
+class DiversionIn(BaseModel):
+    equipment_name: str = Field(min_length=1, max_length=120)
+    nominal_material: str = Field(pattern="^(ORE|OB)$")
+    worked_material: str = Field(pattern="^(ORE|OB)$")
+    reason_column: str = Field(min_length=1, max_length=60)
+    from_date: date
+    to_date: date | None = None
+    remark: str | None = Field(default=None, max_length=4000)
+
+
+class CloseIn(BaseModel):
+    to_date: date
+
+
+def _problem(e: DiversionError):
+    """Every problem at once, the same shape the rest of the entry screens use."""
+    raise HTTPException(422, detail={"message": "The diversion was not saved.",
+                                     "problems": e.problems})
+
+
+@router.get("/diversion/reasons")
+def diversion_reasons(request: Request,
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    """The loss heads a diversion can be blamed on -- the shift report's own."""
+    perm.require_any(request, (VIEW, EDIT), "read the OEE master selections")
+    return {"reasons": dsvc.reasons(db)}
+
+
+@router.get("/diversion")
+def diversion_list(request: Request,
+                   open_only: bool = Query(False),
+                   db: Session = Depends(get_minehub_db)) -> dict:
+    perm.require_any(request, (VIEW, EDIT), "read the OEE master selections")
+    return {"diversions": dsvc.listing(db, open_only=open_only)}
+
+
+@router.get("/diversion/effect")
+def diversion_effect(request: Request,
+                     from_date: date = Query(..., alias="from"),
+                     to_date: date = Query(..., alias="to"),
+                     db: Session = Depends(get_minehub_db)) -> dict:
+    """Shift by shift, what the declarations actually charge.
+
+    So the figure on the matrix can be audited rather than taken on trust --
+    the hours are derived, and a derived number nobody can open is a number
+    nobody should believe.
+    """
+    perm.require_any(request, (VIEW, EDIT), "read the OEE master selections")
+    rows = dsvc.breakdown(db, from_date, to_date)
+    return {
+        "from_date": from_date.isoformat(),
+        "to_date": to_date.isoformat(),
+        "shifts": rows,
+        "total_charged_hours": round(sum(r["charged_hrs"] for r in rows), 2),
+        "by_head": [
+            {"reason_column": k[0], "material_lost": k[1], "hours": v}
+            for k, v in sorted(dsvc.diverted_hours(db, from_date, to_date).items())
+        ],
+    }
+
+
+@router.post("/diversion")
+def diversion_create(request: Request, body: DiversionIn,
+                     db: Session = Depends(get_minehub_db)) -> dict:
+    perm.require_any(request, (EDIT,), "enter the OEE master selections")
+    try:
+        return dsvc.save(db, body.model_dump(mode="json"), _actor(request))
+    except DiversionError as e:
+        _problem(e)
+
+
+@router.put("/diversion/{diversion_id}")
+def diversion_update(request: Request, diversion_id: int, body: DiversionIn,
+                     db: Session = Depends(get_minehub_db)) -> dict:
+    perm.require_any(request, (EDIT,), "enter the OEE master selections")
+    try:
+        return dsvc.save(db, body.model_dump(mode="json"), _actor(request),
+                         diversion_id=diversion_id)
+    except DiversionError as e:
+        _problem(e)
+
+
+@router.post("/diversion/{diversion_id}/close")
+def diversion_close(request: Request, diversion_id: int, body: CloseIn,
+                    db: Session = Depends(get_minehub_db)) -> dict:
+    """The restriction lifted. Hours already charged stand."""
+    perm.require_any(request, (EDIT,), "enter the OEE master selections")
+    try:
+        return dsvc.close(db, diversion_id, body.to_date, _actor(request))
+    except DiversionError as e:
+        _problem(e)
+
+
+@router.delete("/diversion/{diversion_id}")
+def diversion_delete(request: Request, diversion_id: int,
+                     db: Session = Depends(get_minehub_db)) -> dict:
+    """Declared in error. The history row keeps what it said."""
+    perm.require_any(request, (EDIT,), "enter the OEE master selections")
+    try:
+        return dsvc.remove(db, diversion_id, _actor(request))
+    except DiversionError as e:
+        _problem(e)
+
+
+@router.get("/diversion/{diversion_id}/history")
+def diversion_history(request: Request, diversion_id: int,
+                      db: Session = Depends(get_minehub_db)) -> dict:
+    perm.require_any(request, (VIEW, EDIT), "read the OEE master selections")
+    return {"history": dsvc.history(db, diversion_id)}

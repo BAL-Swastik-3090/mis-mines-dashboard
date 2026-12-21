@@ -360,11 +360,48 @@ def get_mtd_totals(db: Session, from_date: date, to_date: date) -> dict:
 
 # ── 6. Today's single-day actuals ────────────────────────────
 def get_today_actuals(db: Session, today: date) -> dict:
+    """The day's figures, with the SAME stand-in get_mtd_totals applies.
+
+    WHY THE FILL BELONGS HERE TOO. This feeds the TD line of the Production
+    KPI cards, and the MTD figure directly above it comes from
+    get_mtd_totals, which has filled an unposted day since the day-wise rows
+    started doing it. Left on raw SAP, the two halves of ONE CARD disagreed
+    about ONE DAY: for 14 December 2026, SAP had posted no ore at all --
+    overburden and concentrate yes, ore nothing -- so the card read
+
+        ORE PRODUCTION   670 MT        <- MTD, filled
+        TD * 14 DEC        0 MT  0.0%  <- the same day, unfilled
+
+    and the mine, which had moved 670 MT and filed it, was shown a zero. It
+    is the identical failure the comment in get_mtd_totals describes one
+    level up, where the day-wise rows summed to 13,956 CuM and the headline
+    beside them said 8,208.
+
+    THE GRADES ARE DELIBERATELY NOT FILLED, exactly as in get_mtd_totals:
+    prev_day_actual carries one ORE figure with no HG/MG/LG of its own, so
+    there is nothing to add to them and they stay SAP's. A day SAP has not
+    posted therefore shows a total with no grade split, which is honest --
+    the alternative is apportioning by plan and presenting a derived number
+    as a measured one.
+    """
     rows = get_daily_actuals(db, today, today)
-    if not rows:
-        return {"ore_total": 0, "ob_qty": 0, "cob_qty": 0,
-                "ore_hg": 0, "ore_mg": 0, "ore_lg": 0}
-    return rows[0]
+    base = dict(rows[0]) if rows else {
+        "dt": today, "ore_total": 0, "ob_qty": 0, "cob_qty": 0,
+        "ore_hg": 0, "ore_mg": 0, "ore_lg": 0}
+
+    posted = est_actual.posted_days_by_material(db, today, today)
+    fill = est_actual.fill_by_day(
+        today, today,
+        (est_actual.MAT_ORE, est_actual.MAT_OB, est_actual.MAT_COB), posted)
+    add = {est_actual.MAT_ORE: 0.0, est_actual.MAT_OB: 0.0,
+           est_actual.MAT_COB: 0.0}
+    for (_d, mat), qty in fill.items():
+        add[mat] += qty
+
+    base["ore_total"] = (_f(base.get("ore_total")) or 0.0) + add[est_actual.MAT_ORE]
+    base["ob_qty"]    = (_f(base.get("ob_qty"))    or 0.0) + add[est_actual.MAT_OB]
+    base["cob_qty"]   = (_f(base.get("cob_qty"))   or 0.0) + add[est_actual.MAT_COB]
+    return base
 
 
 def get_today_plan(db: Session, today: date) -> dict:

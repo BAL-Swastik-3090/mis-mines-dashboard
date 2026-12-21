@@ -61,6 +61,7 @@ import DewateringEntryModal   from "@/components/sections/DewateringEntryModal";
 import FecrRateEntryModal     from "@/components/sections/FecrRateEntryModal";
 import HourlyProductionEntryModal from "@/components/sections/HourlyProductionEntryModal";
 import DailyShiftReportEntry from "@/components/sections/DailyShiftReportEntry";
+import CobAnalysisEntryModal from "@/components/sections/CobAnalysisEntryModal";
 
 export default function EntryHubSection({ form }: { form: AppPage }) {
   const tab = entryTab(form);
@@ -178,6 +179,16 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
   // refresh both.
   const afterShifting = useCallback(async () => {
     await qc.invalidateQueries({ queryKey: ["shifting"] });
+  }, [qc]);
+
+  /* The COB panel and AMIRA's COB balance both read these readings, so a
+     filed shift must refresh them too -- not just the form it was typed on. */
+  const afterCob = useCallback(async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["cob-entry"] }),
+      qc.invalidateQueries({ queryKey: ["cob"] }),
+      qc.invalidateQueries({ queryKey: ["amira"] }),
+    ]);
   }, [qc]);
 
   const afterDewatering = useCallback(async () => {
@@ -306,6 +317,9 @@ export default function EntryHubSection({ form }: { form: AppPage }) {
       )}
       {form === "entry-dsr" && (
         <DailyShiftReportEntry {...props} onSaved={afterDsr} />
+      )}
+      {form === "entry-cob-analysis" && (
+        <CobAnalysisEntryModal {...props} onSaved={afterCob} />
       )}
       {form === "entry-fecr-rate" && (
         <FecrRateEntryModal {...props} onSaved={afterFecrRate} />

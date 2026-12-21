@@ -197,6 +197,7 @@ const MODULE: Record<string, string> = {
   "/entry-oee-master": "Daily Entry", "/entry-shifting-actual": "Daily Entry",
   "/entry-shifting-plan": "Daily Entry", "/entry-dewatering": "Daily Entry",
   "/entry-hourly": "Daily Entry", "/entry-dsr": "Daily Entry",
+  "/entry-cob-analysis": "Daily Entry",
   "/entry-fecr-rate": "Daily Entry",
 
   "/access-control": "Administration", "/usage": "Administration",

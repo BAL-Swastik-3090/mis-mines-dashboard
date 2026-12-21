@@ -563,6 +563,7 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Management's screen now (migration 210); the rail entry is the
     # convenience and this line is the enforcement.
     ("/api/data-health", ("platform.datahealth.view",)),
+    ("/api/cob-entry", ("cob.view", "cob.edit")),
     ("/api/minehub", ("platform.registry.view",)),
     # The three plans the mine files. Reading needs plan.view; which of
     # the two departments may WRITE which plan is checked inside the
@@ -937,6 +938,7 @@ from app.routers import plan_entry
 from app.routers import location_master
 from app.routers import shifting
 from app.routers import dewatering_entry
+from app.routers import cob_entry
 from app.routers import hourly_production  # noqa: E402
 from app.routers import equipment_plan
 from app.routers import pr_po
@@ -1002,6 +1004,7 @@ app.include_router(plan_entry.router)
 app.include_router(location_master.router)
 app.include_router(shifting.router)
 app.include_router(dewatering_entry.router)
+app.include_router(cob_entry.router)
 app.include_router(hourly_production.router)   # Daily Entry Hub: hourly production (migration 146)
 app.include_router(equipment_plan.router)
 app.include_router(pr_po.router)
