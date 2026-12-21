@@ -3,7 +3,8 @@ COB Plant Analysis service.
 Sources:
   - pp_production          → feed / COB / tailings quantities (MT)
   - pp_quality_inspection  → input & output Cr₂O₃ %
-  - mines_cobp_sample_analysis → tailings Cr₂O₃ % (shift-level, VARCHAR)
+  - minehub.cobp_sample_analysis → tailings Cr₂O₃ % and the lab feed moisture
+                             (shift-level; moved off MySQL 18 Dec 2026)
   - mines_cobp_plan        → all plan values
 """
 from datetime import date, timedelta
@@ -119,31 +120,62 @@ def _get_quality(db: Session, from_date: date, to_date: date) -> dict:
     return {r.dt: dict(r._mapping) for r in rows}
 
 
-# ── 3. Tailings Cr₂O₃ from mines_cobp_sample_analysis ────────
-def _get_tailings_cr(db: Session, from_date: date, to_date: date) -> dict:
-    # Cr2O3 is VARCHAR — cast after filtering out empty strings only;
-    # genuine '0' readings are included (excluding them biases the average upward)
+# ── The COB lab's own readings, now in minehub ───────────
+# MOVED OFF MySQL ON 18 DECEMBER 2026. Both figures below came from
+# balcorpdb.mines_cobp_sample_analysis until migration 235 gave the lab's
+# shift analysis its own table and the year's history was seeded into it.
+#
+# WHY THIS OPENS ITS OWN SESSION. The `db` these callers are handed is the
+# MySQL session -- get_cob_summary is reached from a router depending on
+# get_db -- and MySQL cannot see `minehub` at all ("Unknown database
+# 'minehub'"). The plan read below already solves it the same way, through
+# plan_rows, and that is the pattern followed here.
+#
+# WHY IT DOES NOT DEGRADE QUIETLY. plan_session hands back None when minehub
+# is unreachable, because a month nobody has planned yet is an ordinary
+# thing. A missing feed moisture is not ordinary: AMIRA computes contained
+# chromium from it, so an empty result would not blank the figure, it would
+# MOVE it -- a wrong mass balance reported as a right one. This raises.
+def _cob_lab_rows(sql, params: dict) -> list:
+    from app.minehub_db import SessionLocal
+    if SessionLocal is None:
+        raise RuntimeError(
+            "minehub is unreachable, so the COB lab's tailings grade and feed "
+            "moisture cannot be read. Refusing to report a COB summary without "
+            "them -- AMIRA's mass balance depends on the moisture.")
+    db = SessionLocal()
+    try:
+        return db.execute(sql, params).fetchall()
+    finally:
+        db.close()
+
+
+# ── 3. Tailings Cr₂O₃ from the COB lab ────────────────────
+def _get_tailings_cr(from_date: date, to_date: date) -> dict:
+    """The tailings grade per day, averaged across the day's shifts.
+
+    A GENUINE ZERO IS A READING AND IS AVERAGED IN. Dropping zeros biases the
+    average upward. The old varchar column could not tell a zero from a blank,
+    so this filtered on TRIM(Cr2O3) <> '' to keep the one and lose the other;
+    cr2o3_pct is NOT NULL here, so every row present is a reading and no
+    filter is needed. Tailings record no FeO and no moisture -- the stream
+    does not take them -- so nothing else is read.
+    """
     sql = text("""
-        SELECT
-            Prod_date AS dt,
-            ROUND(AVG(
-                CASE
-                    WHEN TRIM(Cr2O3) != ''
-                    THEN CAST(Cr2O3 AS DECIMAL(8,3))
-                END
-            ), 3) AS tailings_cr2o3
-        FROM mines_cobp_sample_analysis
-        WHERE Sampling_Type = 'C.tailing'
-          AND Prod_date BETWEEN :from_date AND :to_date
-        GROUP BY Prod_date
-        ORDER BY Prod_date
+        SELECT prod_date AS dt,
+               ROUND(AVG(cr2o3_pct), 3) AS tailings_cr2o3
+          FROM minehub.cobp_sample_analysis
+         WHERE stream_code = 'TAILING'
+           AND prod_date BETWEEN :from_date AND :to_date
+         GROUP BY prod_date
+         ORDER BY prod_date
     """)
-    rows = db.execute(sql, {"from_date": from_date, "to_date": to_date}).fetchall()
+    rows = _cob_lab_rows(sql, {"from_date": from_date, "to_date": to_date})
     return {r.dt: dict(r._mapping) for r in rows}
 
 
 # ── 3b. Feed moisture from the mine's own COB lab ─────────────
-def _get_lab_feed_moisture(db: Session, from_date: date, to_date: date) -> dict:
+def _get_lab_feed_moisture(from_date: date, to_date: date) -> dict:
     """The feed's moisture per day, from the mine's lab rather than from SAP.
 
     WHY NOT SAP, WHICH ALSO HAS ONE. Because SAP's does not survive a mass
@@ -159,37 +191,29 @@ def _get_lab_feed_moisture(db: Session, from_date: date, to_date: date) -> dict:
     -- it is still the system of record for the GRADE, which the two sources
     agree on to a tenth -- but for moisture the lab is what balances.
 
-    Cr2O3 and moisture are VARCHAR here. Blank means not measured; a literal
-    zero also means not measured, which is why both are excluded rather than
-    averaged in as a very dry sample. Concentrate and tailings moisture are
-    zero on almost every row in this table and are not read from it at all.
+    NOT MEASURED IS NOW NULL, AND AVG SKIPS IT ON ITS OWN. The old varchar
+    column wrote a literal '0' for a shift nobody sampled, so this had to
+    exclude the blanks and the zeros by hand or an unsampled day would have
+    averaged in as bone dry. moisture_pct is numeric and nullable: 889 of
+    those zeros became NULL when the history was seeded, and AVG ignores
+    them. A day where no shift was sampled yields NULL, exactly as before.
 
-    ── THIS IS A SANCTIONED MySQL DEPENDENCY. DO NOT "FIX" IT. ────────────────
-    balcorpdb is being retired and the standing rule is that nothing new may
-    depend on it. The mine made this one an exception on 28 Nov 2026: the COB
-    Plant section on the MIS dashboard already reads this same table for the
-    tailings grade, so the screen is no better off if AMIRA alone avoids it,
-    and the alternative -- SAP's own feed moisture -- is the figure that fails
-    the mass balance.
-
-    It is ONE COLUMN behind ONE filter: `moistures` where Sampling_Type =
-    'Feed'. When the table moves to minehub, this function is the only thing
-    that has to follow it, and nothing above it changes.
+    THE MySQL EXCEPTION THIS USED TO CARRY IS SPENT. balcorpdb is being
+    retired, and on 28 Nov 2026 the mine allowed this one column to go on
+    reading it because the COB screen beside it read the same table anyway.
+    Migration 235 ended that: the lab files its analysis into minehub and the
+    history came with it, so neither figure touches MySQL now.
     """
     sql = text("""
-        SELECT Prod_date AS dt,
-               ROUND(AVG(
-                   CASE WHEN TRIM(COALESCE(moistures, '')) <> ''
-                         AND moistures + 0 > 0
-                        THEN moistures + 0 END
-               ), 3) AS feed_moisture_lab
-          FROM mines_cobp_sample_analysis
-         WHERE Sampling_Type = 'Feed'
-           AND Prod_date BETWEEN :from_date AND :to_date
-         GROUP BY Prod_date
-         ORDER BY Prod_date
+        SELECT prod_date AS dt,
+               ROUND(AVG(moisture_pct), 3) AS feed_moisture_lab
+          FROM minehub.cobp_sample_analysis
+         WHERE stream_code = 'FEED'
+           AND prod_date BETWEEN :from_date AND :to_date
+         GROUP BY prod_date
+         ORDER BY prod_date
     """)
-    rows = db.execute(sql, {"from_date": from_date, "to_date": to_date}).fetchall()
+    rows = _cob_lab_rows(sql, {"from_date": from_date, "to_date": to_date})
     return {r.dt: dict(r._mapping) for r in rows}
 
 
@@ -218,8 +242,8 @@ def _get_plan(db: Session, from_date: date, to_date: date) -> dict:
 def get_cob_summary(db: Session, from_date: date, to_date: date) -> dict:
     actuals    = _get_actuals(db, from_date, to_date)
     quality    = _get_quality(db, from_date, to_date)
-    tailings_q = _get_tailings_cr(db, from_date, to_date)
-    lab_moist  = _get_lab_feed_moisture(db, from_date, to_date)
+    tailings_q = _get_tailings_cr(from_date, to_date)
+    lab_moist  = _get_lab_feed_moisture(from_date, to_date)
     plan       = _get_plan(db, from_date, to_date)
 
     all_dates = _date_spine(from_date, to_date)

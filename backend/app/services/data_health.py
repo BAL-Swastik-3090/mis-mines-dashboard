@@ -200,9 +200,14 @@ FEEDS: tuple[Feed, ...] = (
          "The CONTRACTOR half of overburden. BAL's own OB comes from SAP and is "
          "not affected when this stops, so the OB section keeps showing a "
          "figure -- just a smaller one than the mine actually moved."),
+    # MOVED OFF MySQL on 18 December 2026, exactly as dewatering was below.
+    # The lab files into minehub.cobp_sample_analysis now (migration 235) and
+    # the year's history was seeded there. Left pointed at the MySQL table,
+    # this probe would have gone on reading a copy that stops advancing --
+    # reporting the feed healthy from rows nobody writes any more.
     Feed("cob_samples", "COB plant sample analysis",
          ("mis",),
-         MYSQL, "mines_cobp_sample_analysis", "Prod_date", ENTRY,
+         MINEHUB, "cobp_sample_analysis", "prod_date", ENTRY,
          "Feed, concentrate and tailings grades from the COB plant's own lab "
          "sheet."),
     # MOVED OFF MySQL. `mines_dewatering_daily_data` stopped receiving rows on
