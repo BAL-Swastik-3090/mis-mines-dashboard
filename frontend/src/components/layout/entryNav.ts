@@ -1,6 +1,6 @@
 import {
   Boxes, ClipboardList, Clock, Droplet, Droplets, Hammer, IndianRupee, Layers, Mountain,
-  PencilLine, Pickaxe, Shuffle,
+  FlaskConical, PencilLine, Pickaxe, Shuffle,
 } from "lucide-react";
 import type { AppPage } from "@/contexts/useAppPage";
 
@@ -122,6 +122,12 @@ export const ENTRY_TABS: EntryTab[] = [
     title: "Enter Daily Shift Report",
     blurb: "One shift of the daily shift report: each machine's hour meter, "
          + "material handled and loss hours, and each dumper's trips.",
+  },
+  {
+    id: "entry-cob-analysis", label: "COB Analysis", icon: FlaskConical,
+    title: "Enter COB Analysis",
+    blurb: "The COB plant's shift lab result: Cr\u2082O\u2083, FeO and moisture for "
+         + "the feed, the concentrate and the tailing, three shifts a day.",
   },
   {
     // LAST, AND NOT LIKE THE OTHERS. Every form above records something that
