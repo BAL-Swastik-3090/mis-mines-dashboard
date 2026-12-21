@@ -35,6 +35,7 @@ from app.services.sap_source import sap_one, sap_rows
 from app.services import breakdown as bd
 from app.services import ibm_rates
 from app.services import equipment_plan as eqp
+from app.services import equipment_diversion as edv
 from app.services import est_actual
 from app.services import lcm_settings as lset
 from app.services import equipment_settings as eqs
@@ -848,10 +849,31 @@ def get_lcm(db: Session, from_date: date, to_date: date) -> dict:
     ore_bd, ore_pm = _downtime(db, ore_machines, from_date, to_date)
     ob_bd,  ob_pm  = _downtime(db, ob_machines,  from_date, to_date)
 
+    # ── A MACHINE BLOCKED FROM ITS PLANNED MATERIAL ─────────────────────────
+    # Hours a machine spent WORKING on the other material because something
+    # stopped it doing its own. The shift report cannot carry them -- its
+    # identity makes a loss hour non-running time, and these hours ran -- so
+    # they are declared on the Equipment Plan (minehub.equipment_diversion)
+    # and derived here. See services/equipment_diversion.py.
+    #
+    # THE MACHINE DOES NOT CHANGE GROUPS. That is the whole point. Reassigning
+    # it to OB would leave ore_dev untouched while shrinking tot_ore_hrs, which
+    # RAISES ore_factor and overstates every surviving ore head -- the same
+    # mechanism the coverage guard below documents for a machine missing from
+    # the plan. Keeping it in the ore group and adding its diverted hours moves
+    # the loss onto the head that caused it and leaves every other head alone.
+    #
+    # Keyed on the material that was LOST, so an ore machine on OB adds to the
+    # head's ORE hours. {} when nothing is declared, which is the normal state.
+    diverted = edv.hours_detached(from_date, to_date)
+
     def hours(source: str) -> tuple[float, float]:
-        if source == "SAP_BD": return ore_bd, ob_bd
-        if source == "SAP_PM": return ore_pm, ob_pm
-        return ore_shift.get(source, 0.0), ob_shift.get(source, 0.0)
+        d_ore = diverted.get((source, "ORE"), 0.0)
+        d_ob  = diverted.get((source, "OB"),  0.0)
+        if source == "SAP_BD": return ore_bd + d_ore, ob_bd + d_ob
+        if source == "SAP_PM": return ore_pm + d_ore, ob_pm + d_ob
+        return (ore_shift.get(source, 0.0) + d_ore,
+                ob_shift.get(source, 0.0) + d_ob)
 
     # `column` is carried through so KAM Wise Loss Tree can key on it. Keying the
     # tree on the label would break the moment a label is reworded, which is the
@@ -976,6 +998,16 @@ def get_lcm(db: Session, from_date: date, to_date: date) -> dict:
             "ob_deviation":  round(ob_dev, 2),
             "total_ore_loss_hours": round(tot_ore_hrs, 2),
             "total_ob_loss_hours":  round(tot_ob_hrs, 2),
+            # How much of the two totals above is DECLARED DIVERSION rather
+            # than hours booked on the shift report. Carried so the page can
+            # say so: a head whose figure moved because a machine was blocked
+            # from ore reads identically to one that simply booked more hours,
+            # and the reader has to be able to tell them apart.
+            "diverted_ore_hours": round(
+                sum(v for (_, m), v in diverted.items() if m == "ORE"), 2),
+            "diverted_ob_hours": round(
+                sum(v for (_, m), v in diverted.items() if m == "OB"), 2),
+            "diversions": edv.declarations_detached(from_date, to_date),
             "ore_factor": round(ore_factor, 4),
             "ob_factor":  round(ob_factor, 4),
             "ore_machines": [m["name"] for m in ore_machines],
@@ -1299,6 +1331,18 @@ def get_lcm_by_equipment(db: Session, from_date: date, to_date: date) -> dict:
 
     ore_per = _per_machine_hours(db, b["ore_machines"], from_date, to_date, shift_cols)
     ob_per = _per_machine_hours(db, b["ob_machines"], from_date, to_date, shift_cols)
+
+    # The same diverted hours get_lcm() added to the side totals, now split by
+    # machine. These two MUST agree: the reconciliation at the bottom of this
+    # function checks that these rows foot to get_lcm's totals, so adding the
+    # hours to one and not the other would read as a bug in the matrix rather
+    # than as the omission it is. setdefault rather than a membership test, so
+    # a machine the plan excluded still appears with its hours instead of
+    # silently breaking the footing.
+    for (_mach, _src, _mat), _hrs in edv.machine_hours_detached(from_date, to_date).items():
+        _tgt = ore_per if _mat == "ORE" else ob_per
+        _tgt.setdefault(_mach, {})
+        _tgt[_mach][_src] = _tgt[_mach].get(_src, 0.0) + _hrs
     ore_a = _allocate(ore_per, caps, b["ore_deviation"])
     ob_a = _allocate(ob_per, caps, b["ob_deviation"])
 

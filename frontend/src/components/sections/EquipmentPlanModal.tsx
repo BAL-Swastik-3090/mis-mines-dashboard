@@ -5,6 +5,7 @@ import { Pickaxe, X, Loader2, AlertTriangle, Check, History } from "lucide-react
 import api from "@/lib/api";
 import EquipmentStatusSelector from "./EquipmentStatusSelector";
 import LcmKamSelector from "./LcmKamSelector";
+import EquipmentDiversionSelector from "./EquipmentDiversionSelector";
 import FormShell from "@/components/ui/FormShell";
 
 /**
@@ -130,7 +131,7 @@ export default function EquipmentPlanModal({
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
-  const [tab, setTab] = useState<"plan" | "status" | "lcm">("plan");
+  const [tab, setTab] = useState<"plan" | "status" | "lcm" | "diversion">("plan");
 
   useEffect(() => {
     if (!open) return;
@@ -266,6 +267,7 @@ export default function EquipmentPlanModal({
             ["plan",   "Excavation Plan"],
             ["status", "Equipment Status Selector"],
             ["lcm",    "LCM KAM Selector"],
+            ["diversion", "Diversions"],
           ] as const).map(([k, label]) => (
             <button
               key={k}
@@ -284,6 +286,7 @@ export default function EquipmentPlanModal({
 
         {tab === "status" && <EquipmentStatusSelector onSaved={onSaved} />}
         {tab === "lcm" && <LcmKamSelector onSaved={onSaved} />}
+        {tab === "diversion" && <EquipmentDiversionSelector onSaved={onSaved} />}
 
         {tab === "plan" && (<>
 
