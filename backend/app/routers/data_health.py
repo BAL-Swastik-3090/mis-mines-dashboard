@@ -54,9 +54,11 @@ def _minehub() -> Session | None:
 #: uncached it would add three seconds to every navigation to answer a question
 #: whose answer changes a handful of times a day.
 _TTL = 600
-#: v2 adds `integrity`. The key is versioned so a deploy cannot serve a
-#: ten-minute tail of cached payloads that lack the new section.
-_KEY = "mines:data-health:v2"
+#: v2 added `integrity`; v3 adds `register`. The key is versioned so a deploy
+#: cannot serve a ten-minute tail of cached payloads that lack the new section
+#: -- the client would render the page with the panel silently missing and
+#: nobody would know whether it was absent or merely empty.
+_KEY = "mines:data-health:v3"
 
 
 @router.get("")
