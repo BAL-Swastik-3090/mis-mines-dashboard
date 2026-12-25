@@ -67,12 +67,19 @@ const ADD_NEW = "__add__";
  *  cannot disagree. */
 const CR_IN_CR2O3 = 0.6843;
 const FE_IN_FEO = 0.7773;
+/** varchar(40) on both mines_rom_entry.block_mrl and
+ *  mines_rom_stack_line.block_mrl, and _MRL_MAX in routers/rom_entry.py,
+ *  which TRUNCATES to it rather than refusing. Checking it here means the
+ *  person is told before a quietly shortened bench is written. */
+const MRL_MAX = 40;
 
 type Loc = { location_id: number; name: string; is_active: boolean; in_use: number };
 
 type Sample = {
   rom_id: number; on_date: string; shift: string;
   location_id: number; location: string;
+  /** From mines_rom_entry. What the stack's tonnage is divided by. */
+  trips: number | null;
   qty_mt: number | null; moisture_pct: number | null;
   cr2o3_pct: number | null; feo_pct: number | null;
   block_mrl: string | null; block_cr2o3_pct: number | null;
@@ -154,6 +161,12 @@ type Draft = {
   cr2o3_pct: string;
   feo_pct: string;
   moisture_pct: string;
+  /** TRIPS, AND IT IS NOT STORED. mines_rom_stack_line holds no trips column
+   *  and does not need one -- the tonnage is the fact, trips are only how it
+   *  is divided. Prefilled from the ROM sample; typed for shifting material,
+   *  which has no sample to read it from. Reopening a saved stack therefore
+   *  shows no trips, which is correct: the quantities are already settled. */
+  trips: string;
   qty_mt: string;
   amended: boolean;
   destination: Destination;
@@ -164,31 +177,63 @@ let seq = 0;
 type Kind = "blank" | "wrong";
 type Problem = { key: string | null; text: string; kind: Kind };
 
-/** Split the stack's total tonnage across the parcels that went into it.
+/** Split the stack's total tonnage across EVERY parcel that went into it.
  *
  *  THE TOTAL IS STATED; THE SHARES ARE DERIVED. The total is typed in by the
- *  person building the stack -- it is not fetched from anywhere, and nothing
- *  on this screen can check it. How much of that total came off each day's
- *  parcel is not recorded anywhere either, so it is divided in proportion to
- *  the ROM tonnages -- which is how the mine's own workbook splits its M QTY,
- *  and why every share stays editable.
+ *  person building the stack, and it is the tonnage that leaves the gate --
+ *  on stack 4191 the mine's book says 570.460 and SAP weighed 568.380 across
+ *  48 trucks, a difference of 0.36%.
  *
- *  The last share takes the remainder rather than its own rounded figure, so
- *  the lines always add back to the total exactly. Three parcels out of 1,000
- *  MT otherwise lands on 999.999 and somebody goes looking for the kilogram.
+ *  TWO THINGS WERE WRONG HERE, AND THEY COMPOUNDED.
+ *
+ *  1. SHIFTING MATERIAL WAS LEFT OUT OF THE SPLIT. It is not extra material
+ *     arriving from outside -- it is what was left on a previous stack, or
+ *     ore drawn off other days to make up a shortfall. It is INSIDE the
+ *     stack, and inside the tonnage that despatches. The old version divided
+ *     the total across the ROM parcels alone and the typed shifting line was
+ *     entered on top, so the stack came out larger than anything that had
+ *     ever been weighed. On 4191: 495.330 + 75.130 = the whole 570.460 over
+ *     two lines, and then a third line pushed it to about 690 -- some 122 MT
+ *     more than the 568.380 the weighbridge recorded.
+ *
+ *  2. IT WEIGHTED BY ROM TONNAGE; THE BOOK WEIGHTS BY TRIPS. Proved on 4191,
+ *     whose three lines ran 21, 5 and 3 trips. Trips reproduce the book's own
+ *     WET AVG of 53.03 Cr2O3 and 15.62 FeO to the second decimal. The ROM
+ *     tonnages do not -- a day-wise figure is often a nominal count times a
+ *     round number, so it carries the error of a figure nobody weighed into
+ *     the split of a figure somebody did.
+ *
+ *  So: trips where a line has them, and a line with none is left for the
+ *  person to type rather than silently given nought. Every share stays
+ *  editable, as it always has.
+ *
+ *  The last weighted share takes the remainder rather than its own rounded
+ *  figure, so the lines add back to the total exactly. Three parcels out of
+ *  1,000 MT otherwise lands on 999.999 and somebody goes looking for the
+ *  kilogram.
  */
-function apportion(total: number | null, chosen: Sample[]): string[] {
-  if (total === null || total <= 0) return chosen.map(() => "");
-  const sum = chosen.reduce((a, s) => a + (s.qty_mt ?? 0), 0);
-  if (sum <= 0) return chosen.map(() => "");
+function apportionByTrips(
+  total: number | null,
+  parts: { trips: number | null }[],
+): string[] {
+  if (total === null || total <= 0) return parts.map(() => "");
+  // Only lines that say how many trips they were can take a share. A line
+  // with no trips is not worth nought -- it is unknown, and guessing it at
+  // nought would quietly hand its tonnage to the others.
+  const idx = parts.map((p, i) => [i, p.trips] as const)
+                   .filter(([, t]) => t !== null && t > 0);
+  const sum = idx.reduce((a, [, t]) => a + (t as number), 0);
+  const out = parts.map(() => "");
+  if (sum <= 0) return out;
   const r3 = (v: number) => Math.round(v * 1000) / 1000;
   let left = r3(total);
-  return chosen.map((s, i) => {
-    if (i === chosen.length - 1) return String(left);
-    const v = r3((total * (s.qty_mt ?? 0)) / sum);
+  idx.forEach(([i, t], n) => {
+    if (n === idx.length - 1) { out[i] = String(left); return; }
+    const v = r3((total * (t as number)) / sum);
     left = r3(left - v);
-    return String(v);
+    out[i] = String(v);
   });
+  return out;
 }
 
 const fromSample = (s: Sample, qty = ""): Draft => ({
@@ -213,6 +258,9 @@ const fromSample = (s: Sample, qty = ""): Draft => ({
   cr2o3_pct: "",
   feo_pct: "",
   moisture_pct: "",
+  // Fetched, unlike the assay: how many trips the parcel took is a count,
+  // not a measurement, so there is nothing to make "look measured".
+  trips: s.trips == null ? "" : String(s.trips),
   // THE STACK'S SHARE, NOT THE SAMPLE'S TONNAGE. An earlier version filled
   // this with what was left of the ROM sample and the mine struck it out
   // (25 Nov 2026), rightly: the day-wise figure is often a nominal trips x
@@ -242,7 +290,7 @@ const blankShifting = (on_date: string, shift: string): Draft => ({
   key: `new-${++seq}`, line_id: null, rom_id: null, on_date, shift,
   location_id: "", block_mrl: "", block_cr2o3_pct: "",
   block_x: "", block_y: "", block_z: "",
-  cr2o3_pct: "", feo_pct: "", moisture_pct: "", qty_mt: "",
+  cr2o3_pct: "", feo_pct: "", moisture_pct: "", trips: "", qty_mt: "",
   // Shifting material was never filed as a sample, so there is nothing to
   // fetch and it takes the default -- which is what it has always been.
   destination: "FINES", amended: false,
@@ -263,6 +311,11 @@ const toDraft = (l: ApiLine): Draft => ({
   cr2o3_pct: l.cr2o3_pct == null ? "" : String(l.cr2o3_pct),
   feo_pct: l.feo_pct == null ? "" : String(l.feo_pct),
   moisture_pct: l.moisture_pct == null ? "" : String(l.moisture_pct),
+  // Blank on a saved line, and that is right rather than a gap: the stack
+  // line stores the tonnage, which is the settled fact. Trips only ever
+  // existed to divide it. Typing one here re-divides; leaving it alone
+  // keeps every quantity exactly as it was saved.
+  trips: "",
   qty_mt: l.qty_mt == null ? "" : String(l.qty_mt),
   destination: l.destination ?? "FINES",
   amended: l.amended,
@@ -285,15 +338,29 @@ function bad(v: string | undefined, hi?: number): boolean {
 
 /** A bench level ("80", "27.5") or a span of two ("80-82"). Spaces around the
  *  dash are fine — the server takes them out rather than refusing. */
+/** AN mRL IS FREE TEXT, AND THIS SCREEN WAS THE LAST PLACE THAT DISAGREED.
+ *
+ *  It used to be a number or an ascending span -- 80, 27.5, 80-82 -- enforced
+ *  here, again in the router, and again by a CHECK on both tables. The mine
+ *  asked for the box to take what Geology actually writes, which includes
+ *  '>80' and 'below 27'; migration 136 dropped the constraints on 26 November
+ *  2026 and routers/rom_entry._mrl stopped rejecting anything. This copy of
+ *  the old rule was never removed, so the form refused what the server was
+ *  perfectly willing to store.
+ *
+ *  THE DESCENDING SPAN IS NOT A TYPO. The rule that actually bit is
+ *  `lo > hi`, which read '13-8' as a transposed '8-13'. It is neither: the
+ *  mine writes 26 Day-wise ROM entries as '13-8' and two as '74-66', and TEN
+ *  STACK LINES ALREADY IN THE DATABASE CARRY '13-8'. So the form was also
+ *  refusing to re-save a stack it had itself loaded -- fetch from ROM, touch
+ *  nothing, and Submit stayed dead.
+ *
+ *  Length is the only limit left, and it is the column's, not a judgement
+ *  about what a bench may be called.
+ */
 function badMrl(v: string | undefined): boolean {
   if (!filled(v)) return false;
-  const t = String(v).replace(/\s*-\s*/g, "-").trim();
-  if (!/^\d{1,4}(\.\d{1,2})?(-\d{1,4}(\.\d{1,2})?)?$/.test(t)) return true;
-  if (t.includes("-")) {
-    const [lo, hi] = t.split("-").map(Number);
-    if (lo > hi) return true;       // "82-80" is a transposition
-  }
-  return false;
+  return String(v).trim().length > MRL_MAX;
 }
 
 function ratioOf(cr: number | null, fe: number | null): number | null {
@@ -502,14 +569,39 @@ export default function MinesRomStackEntryModal({
       (s) => picked.has(s.rom_id) && !onStack.has(s.rom_id)),
     [unstackedQ.data, picked, onStack]);
 
-  /** Move what is ticked into the stack, each line carrying its share. */
+  /** Move what is ticked into the stack, each line carrying its share.
+   *
+   *  THE SPLIT COVERS THE LINES ALREADY ON THE STACK, NOT JUST THE NEW ONES.
+   *  That is the whole correction: a shifting-material line typed before the
+   *  fetch used to be invisible to the division, so the ROM parcels took the
+   *  entire declared tonnage and the shifting line's own tonnage was added
+   *  on top of a total that was already complete. Now every line with a trip
+   *  count shares the one total, and the existing rows are rewritten to their
+   *  new shares. */
   const createStack = () => {
     if (!chosenSamples.length) return;
-    const share = apportion(num(stackQty), chosenSamples);
-    setRows((rs) => [...rs, ...chosenSamples.map((s, i) => fromSample(s, share[i]))]);
+    setRows((rs) => {
+      const merged = [...rs, ...chosenSamples.map((s) => fromSample(s))];
+      const share = apportionByTrips(
+        num(stackQty), merged.map((r) => ({ trips: num(r.trips) })));
+      // A share of "" means the line declared no trips. Keep whatever it
+      // already had rather than blanking a figure somebody typed by hand.
+      return merged.map((r, i) => (share[i] ? { ...r, qty_mt: share[i] } : r));
+    });
     setPicked(new Set());
     setRomOpen(false);
   };
+
+  /** Re-divide the declared tonnage across every line, by trips.
+   *
+   *  Its own button because the shares must be recomputable AFTER the
+   *  shifting line's trips are typed -- which is the order the mine works in:
+   *  fetch the ROM parcels, then add what was carried over, then split. */
+  const resplit = () => setRows((rs) => {
+    const share = apportionByTrips(
+      num(stackQty), rs.map((r) => ({ trips: num(r.trips) })));
+    return rs.map((r, i) => (share[i] ? { ...r, qty_mt: share[i] } : r));
+  });
 
   const addShifting = () =>
     setRows((rs) => [...rs, blankShifting(pickDate, pickShift)]);
@@ -547,13 +639,37 @@ export default function MinesRomStackEntryModal({
     return [...seen].sort();
   }, [rows]);
 
+  /** What SAP weighed out under this stack's batch, or null before it ships.
+   *  Read here rather than at the render site because the validation below
+   *  needs it, and a second lookup is a second thing to keep in step. */
+  const despatchQty = stackQ.data?.despatch?.qty_mt ?? null;
+
   // ── what the stack adds up to ─────────────────────────────────────────────
   const totals = useMemo(() => {
     const live = rows.map((r) => ({
       q: num(r.qty_mt), m: num(r.moisture_pct),
       c: num(r.cr2o3_pct), f: num(r.feo_pct), b: num(r.block_cr2o3_pct),
     }));
+    // A LINE WITH NO QUANTITY MAKES THIS A PART-TOTAL, NOT A TOTAL.
+    //
+    // It used to read `s + (r.q ?? 0)`, so an unfilled line counted as nought
+    // and the Wet & Avg. row printed a confident figure for a stack that was
+    // not finished. On a stack of two ROM parcels plus a typed shifting-
+    // material line it showed 570.460 -- which happens to equal the apportioned
+    // total, so it looks right, and stops being right the moment the third
+    // quantity is typed and the sum goes past the tonnage that was declared.
+    //
+    // The grade columns beside it already refuse to do this: w() drops a line
+    // from BOTH sides rather than let a missing figure drag the mean down.
+    // The tonnage is now held to the same standard -- the running sum is still
+    // shown, because it is useful while typing, but `partial` marks it so the
+    // footer cannot be mistaken for the finished stack.
     const qty = live.reduce((s, r) => s + (r.q ?? 0), 0);
+    const partial = live.some((r) => r.q === null);
+    // Null rather than nought when no line declares a trip count, so a
+    // reopened stack shows a dash instead of claiming it ran zero trips.
+    const tripSum = rows.reduce((s, r) => s + (num(r.trips) ?? 0), 0);
+    const trips = rows.some((r) => num(r.trips) !== null) ? tripSum : null;
     // Lines missing a figure are left out of BOTH sides. Counting their
     // tonnage in the denominator would drag the mean towards nought in
     // proportion to how much was never measured, which reads as a poor grade
@@ -569,7 +685,7 @@ export default function MinesRomStackEntryModal({
     };
     const cr = w((r) => r.c), fe = w((r) => r.f);
     return {
-      qty,
+      qty, partial, trips,
       cr2o3: cr, feo: fe, moisture: w((r) => r.m), block: w((r) => r.b),
       // From the weighted assays, never a mean of the rows' own ratios: a
       // mean of ratios is not the ratio of the means, and the workbook's own
@@ -643,8 +759,8 @@ export default function MinesRomStackEntryModal({
       if (bad(r.moisture_pct, 100)) { say(r.key, `${at}: moisture must be 0–100.`); continue; }
       if (bad(r.block_cr2o3_pct, 100)) { say(r.key, `${at}: block Cr₂O₃% must be 0–100.`); continue; }
       if (badMrl(r.block_mrl))
-        { say(r.key, `${at}: the mRL should be a bench level like 80, or a span `
-          + `like 80-82.`); continue; }
+        { say(r.key, `${at}: the mRL is longer than ${MRL_MAX} characters.`);
+          continue; }
       const q = num(r.qty_mt);
       if (q === null || q <= 0) { say(r.key, `${at}: the quantity must be more than nought.`); continue; }
       const hasM = filled(r.block_mrl), hasC = filled(r.block_cr2o3_pct);
@@ -661,9 +777,41 @@ export default function MinesRomStackEntryModal({
       if (xyz.some((v) => v.length > 20))
         { say(r.key, `${at}: a block number part is longer than 20 characters.`); continue; }
     }
+
+    // ── THE ONE CHECK THIS FORM NEVER HAD: THE LINES AGAINST WHAT SHIPPED ──
+    //
+    // SAP's figure is the weighbridge: a ticket per truck, and across every
+    // stack the gate runs a steady 11.66-11.86 MT a truck. It is the only
+    // tonnage on this screen that was actually weighed -- the Stack Quantity
+    // is typed and nothing could check it, which is exactly how stack 4191
+    // came to be heading for about 690 MT when 568.380 had left the gate.
+    //
+    // So once SAP has answered, the lines are held to it. A WARNING AND NOT
+    // A REFUSAL, on purpose: a stack may legitimately be edited before all
+    // its trucks have gone out, and a hard stop would then block correct
+    // work. 5% is wide enough to cover the ordinary moisture-and-weighbridge
+    // spread -- 4191's own book is 0.36% off SAP -- and narrow enough that a
+    // whole extra parcel cannot hide inside it.
+    const shipped = despatchQty;
+    if (shipped !== null && shipped > 0 && rows.length) {
+      const booked = rows.reduce((a, r) => a + (num(r.qty_mt) ?? 0), 0);
+      const off = booked - shipped;
+      if (Math.abs(off) / shipped > 0.05)
+        say(null,
+          `The lines come to ${booked.toFixed(3)} MT but SAP weighed `
+          + `${shipped.toFixed(3)} MT out under this batch — `
+          + `${off > 0 ? "+" : ""}${off.toFixed(3)} MT `
+          + `(${(100 * off / shipped).toFixed(1)}%). `
+          + (off > 0
+              ? "A stack cannot despatch more than it held: check whether a "
+                + "shifting-material line has been added on top of the total "
+                + "rather than divided out of it."
+              : "Check whether a line is missing, or whether its trips are short."),
+          "blank");
+    }
     return found;
   }, [rows, stackNo, tailReady, createdOn, maxDay, isCob,
-      cobQty, cobCr, cobFeo, cobMoist]);
+      cobQty, cobCr, cobFeo, cobMoist, despatchQty]);
 
   /** The first complaint, for the Save button, and a per-row index so a bad
    *  line is marked where it is rather than described from the footer. */
@@ -777,7 +925,18 @@ export default function MinesRomStackEntryModal({
     (s) => !onStack.has(s.rom_id));
   const pickingShifting = isShifting(pickShift);
   /** What each ticked parcel would carry if the stack were created now. */
-  const preview = apportion(num(stackQty), chosenSamples);
+  // Shown against each ticked parcel, and it has to answer the same question
+  // createStack will: what does this parcel get once the lines ALREADY on the
+  // stack have taken their share of the same total? So the rows go into the
+  // calculation and are then dropped off the front. A Draft keeps trips as
+  // typed text, a Sample as a number off the ROM entry -- hence the two arms.
+  const preview = apportionByTrips(
+    num(stackQty),
+    [
+      ...rows.map((r) => ({ trips: num(r.trips) })),
+      ...chosenSamples.map((s) => ({ trips: s.trips ?? null })),
+    ],
+  ).slice(rows.length);
 
   return (
     <FormShell inline={inline} maxW="max-w-7xl"
@@ -889,6 +1048,22 @@ export default function MinesRomStackEntryModal({
                          hover:bg-accent/90 disabled:opacity-40
                          disabled:cursor-not-allowed">
               <Download size={13} /> Fetch from ROM
+            </button>
+          )}
+          {/* RE-DIVIDE, and it needs its own button because of the order the
+              mine works in: fetch the ROM parcels, then add the shifting
+              material that was carried over from the last stack, THEN split.
+              At fetch time the shifting line's trips are not typed yet. */}
+          {!isCob && rows.length > 0 && (
+            <button type="button" disabled={!mayEdit || !qtyReady} onClick={resplit}
+              title={qtyReady
+                ? "Divide the stack quantity across every line, in proportion to trips"
+                : "Type the stack's tonnage first"}
+              className="mb-0.5 px-3 py-1.5 rounded border border-accent text-accent
+                         text-[11px] font-semibold inline-flex items-center gap-1.5
+                         hover:bg-accent/10 disabled:opacity-40
+                         disabled:cursor-not-allowed">
+              Split by trips
             </button>
           )}
 
@@ -1263,6 +1438,10 @@ export default function MinesRomStackEntryModal({
                   <th className={`${TH} text-right w-[95px]`} rowSpan={2}>FeO%<Req /></th>
                   <th className={`${TH} text-right w-[80px]`} rowSpan={2}>Ratio</th>
                   <th className={`${TH} text-right w-[85px]`} rowSpan={2}>%Moist</th>
+                  <th className={`${TH} text-right w-[70px]`} rowSpan={2}
+                      title="How many trips went into this line. The mine's book divides a stack's tonnage by these.">
+                    Trips
+                  </th>
                   <th className={`${TH} text-right w-[110px]`} rowSpan={2}>Quantity<Req /></th>
                   <th className={`${TH} w-[1%]`} rowSpan={2} />
                 </tr>
@@ -1358,8 +1537,14 @@ export default function MinesRomStackEntryModal({
                         </select>
                       </td>
                       <td className="py-1.5 pr-1 bg-amber-50/40 border-l border-amber-200">
+                        {/* The placeholder no longer states a format, because
+                            there is not one: the mine files '27', '13-8' and
+                            '74-66', and Geology may write '>80'. An example
+                            that looks like a rule is how the old numeric
+                            check survived here after the server dropped it. */}
                         <input className={BOX} disabled={!mayEdit}
-                               aria-label="Block mRL" placeholder="80 or 80-82"
+                               aria-label="Block mRL" placeholder="27, 13-8 or >80"
+                               maxLength={MRL_MAX}
                                value={r.block_mrl}
                                onChange={(e) => set(r.key, "block_mrl", e.target.value)} />
                       </td>
@@ -1416,6 +1601,18 @@ export default function MinesRomStackEntryModal({
                                aria-label="Moisture percent" value={r.moisture_pct}
                                onChange={(e) => set(r.key, "moisture_pct", e.target.value)} />
                       </td>
+                      {/* TRIPS, AND IT IS NOT SAVED. It exists so the stack's
+                          tonnage can be divided the way the mine's own book
+                          divides it. Prefilled from the ROM sample; on a
+                          shifting-material line there is no sample, so the
+                          person types the count off the book. */}
+                      <td className="py-1.5 pr-1">
+                        <input className={BOX} disabled={!mayEdit}
+                               inputMode="decimal"
+                               aria-label="Trips" value={r.trips}
+                               placeholder={r.rom_id === null ? "trips" : ""}
+                               onChange={(e) => set(r.key, "trips", e.target.value)} />
+                      </td>
                       <td className="py-1.5 pr-1">
                         <input className={BOX} disabled={!mayEdit}
                                aria-label="Quantity" value={r.qty_mt}
@@ -1454,7 +1651,25 @@ export default function MinesRomStackEntryModal({
                     <td className="py-1.5 pr-1 text-right"><Fig v={totals.feo} strong /></td>
                     <td className="py-1.5 pr-1 text-right"><Fig v={totals.ratio} dp={3} strong /></td>
                     <td className="py-1.5 pr-1 text-right"><Fig v={totals.moisture} strong /></td>
-                    <td className="py-1.5 pr-1 text-right"><Fig v={totals.qty} dp={3} strong /></td>
+                    {/* The trip count the tonnage beside it was divided by.
+                        Blank on a reopened stack, where the quantities are
+                        already settled and nothing was re-divided. */}
+                    <td className="py-1.5 pr-1 text-right">
+                      <Fig v={totals.trips} dp={0} strong />
+                    </td>
+                    {/* Marked, not hidden. Hiding the running sum would take
+                        away the one figure the person is watching as they
+                        type; printing it unmarked claims the stack is
+                        complete when a line still has no tonnage. */}
+                    <td className="py-1.5 pr-1 text-right whitespace-nowrap">
+                      <Fig v={totals.qty} dp={3} strong />
+                      {totals.partial && (
+                        <span className="ml-1 text-[10px] font-semibold text-warning"
+                              title="So far. One or more lines have no quantity yet, so this is not the stack's total.">
+                          so&nbsp;far
+                        </span>
+                      )}
+                    </td>
                     <td />
                   </tr>
                 </tfoot>

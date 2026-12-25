@@ -339,6 +339,12 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
         return []
     rows = pg.execute(text("""
         SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
+               -- TRIPS, because the mine's own book apportions a stack's
+               -- tonnage by them and not by the ROM tonnage. Proved on stack
+               -- 4191 (7-9 Dec 2026): 21 + 5 + 3 trips over 570.460 MT
+               -- reproduces the book's WET AVG of 53.03 Cr2O3 / 15.62 FeO
+               -- exactly, which weighting by qty_mt does not.
+               e.trips,
                e.qty_mt, e.moisture_pct, e.cr2o3_pct, e.feo_pct,
                e.block_mrl, e.block_cr2o3_pct, e.destination,
                e.block_x, e.block_y, e.block_z,
@@ -354,7 +360,7 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
     out = []
     for r in rows:
         d = dict(r)
-        for k in ("qty_mt", "moisture_pct", "cr2o3_pct", "feo_pct",
+        for k in ("trips", "qty_mt", "moisture_pct", "cr2o3_pct", "feo_pct",
                   "block_cr2o3_pct", "stacked_mt"):
             d[k] = float(d[k]) if d[k] is not None else None
         d["on_date"] = d["on_date"].isoformat()
@@ -369,7 +375,7 @@ def available_samples(pg: Session, on_date: date, shift: str) -> list[dict]:
 def _shape_sample(r: Any) -> dict:
     """One ROM sample as the entry screen wants it."""
     d = dict(r)
-    for k in ("qty_mt", "moisture_pct", "cr2o3_pct", "feo_pct",
+    for k in ("trips", "qty_mt", "moisture_pct", "cr2o3_pct", "feo_pct",
               "block_cr2o3_pct", "stacked_mt"):
         d[k] = float(d[k]) if d[k] is not None else None
     d["on_date"] = d["on_date"].isoformat()
@@ -398,6 +404,12 @@ def unstacked_samples(pg: Session) -> list[dict]:
     """
     rows = pg.execute(text("""
         SELECT e.rom_id, e.on_date, e.shift, e.location_id, l.name AS location,
+               -- TRIPS, because the mine's own book apportions a stack's
+               -- tonnage by them and not by the ROM tonnage. Proved on stack
+               -- 4191 (7-9 Dec 2026): 21 + 5 + 3 trips over 570.460 MT
+               -- reproduces the book's WET AVG of 53.03 Cr2O3 / 15.62 FeO
+               -- exactly, which weighting by qty_mt does not.
+               e.trips,
                e.qty_mt, e.moisture_pct, e.cr2o3_pct, e.feo_pct,
                e.block_mrl, e.block_cr2o3_pct, e.destination,
                e.block_x, e.block_y, e.block_z,
