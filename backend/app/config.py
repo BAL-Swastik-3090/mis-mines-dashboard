@@ -73,22 +73,33 @@ class Settings(BaseSettings):
     frs_user:     str = Field(default="")
     frs_password: str = Field(default="")
 
-    # BAL-AI (Qwen) / AI Insights.
+    # ── THE AI GATEWAY (LiteLLM) ────────────────────────────────────────────
+    # Every language-model call the dashboard makes goes through the company's
+    # LiteLLM proxy on 80.9.2.70:4000. We hold a virtual key; the real OpenAI
+    # and Anthropic keys never leave the gateway's vault, and spend is metered
+    # against the team's monthly budget.
     #
-    # Replaces LiteLLM everywhere. The old gateway served no model this key was
-    # allowed to call, which is what produced the long-running 502: the key was
-    # valid and the host reachable, but /chat/completions rejected every model
-    # name. BAL-AI is on-premise, OpenAI-compatible and aliases any unknown model
-    # id to qwen3-32b, so a wrong name degrades instead of failing.
+    # This REPLACES the on-premise BAL-AI (Qwen) deployment, which replaced an
+    # earlier LiteLLM key that had no model behind it. That empty key is what
+    # produced the long-running 502: valid key, reachable host, and every model
+    # name rejected. The key configured now was checked against the live
+    # gateway on 22 December 2026 and lists exactly one model.
     #
-    # base_url carries NO /v1 — callers append it, matching the LiteLLM shape.
-    qwen_base_url: str = Field(default="https://chat.balasorealloys.in")
-    qwen_api_key:  str = Field(default="")
-    qwen_model:    str = Field(default="qwen3-32b")
+    # ONE DIFFERENCE MATTERS MORE THAN THE REST. BAL-AI aliased an unknown
+    # model id to qwen3-32b, so a typo still produced an answer. LiteLLM does
+    # not: a name outside the key's allow-list is a 401 or 404 and the panel
+    # shows nothing. Get litellm_model exactly right. services/llm.py says how
+    # to ask the gateway what the key may call.
+    #
+    # base_url carries NO /v1 — services/llm.py appends it.
+    litellm_base_url: str = Field(default="http://80.9.2.70:4000")
+    litellm_api_key:  str = Field(default="")
+    litellm_model:    str = Field(default="gpt-6-luna-prod")
 
-    # Web search for the training-topic generator. Off unless a key is set:
-    # BAL-AI is on-premise precisely so prompts stay inside, and a search sends
-    # a query out. See services/websearch.py for what is and is not sent.
+    # Web search for the training-topic generator. Off unless a key is set,
+    # and deliberately so: a search sends the query out of the estate, while
+    # the gateway call stays on the company network. See services/websearch.py
+    # for what is and is not sent.
     search_provider: str = Field(default="tavily")   # tavily | brave
     search_api_key:  str = Field(default="")
 

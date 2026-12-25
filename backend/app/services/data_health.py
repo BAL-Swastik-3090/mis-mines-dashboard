@@ -800,6 +800,51 @@ def _despatch_integrity(pg: Session | None, today: date) -> list[dict[str, Any]]
     return out
 
 
+# ── What the breakdown register actually records ───────────────────────────
+# MOVED HERE FROM THE WHY-WHY SECTION on 25 December 2026. It was never an
+# analysis finding -- it is a statement about how completely a register is
+# filled in, which is this page's subject and not Intelligence's.
+#
+# THE FIGURES CHANGE WITH THE MOVE, AND THAT IS THE POINT. On Why-Why the
+# panel obeyed the dashboard's global date filter, so the same register read
+# 20.5% "Operator named" over one month and 64.5% over its whole life. Data
+# Health has no date picker and should not grow one: a column that is 100%
+# filled this month and 30% filled overall is not a healthy column, and only
+# the whole-register figure says so. So this reads the register END TO END.
+#
+# WHY IT CALLS INTO services/whywhy RATHER THAN WRITING ITS OWN SQL. Each
+# percentage is a definition -- "filled" means not null, not blank and not a
+# bare dash; "Duration" means greater than zero, not merely present. Restating
+# those in a second place is how two screens come to disagree about one
+# register. There is one definition and both screens use it.
+def _register_completeness(mysql: Session) -> dict[str, Any] | None:
+    """How completely the Why-Why breakdown register is filled in, end to end.
+
+    Returns None rather than raising. The register lives in balmpicc on the
+    shared MySQL server; it being unreachable must leave this panel absent,
+    not take the freshness report down with it.
+    """
+    try:
+        from app.services import whywhy as ww
+
+        lo, hi = ww.data_extent(mysql)
+        if lo is None or hi is None:
+            return None
+        recs = ww._records(mysql, lo, hi)
+        if not recs:
+            return None
+        out = ww._completeness(recs)
+        # The span is carried so the reader knows these percentages describe
+        # the whole register and not the month they happen to be looking at.
+        out["extent_from"] = lo.isoformat()
+        out["extent_to"] = hi.isoformat()
+        return out
+    except Exception:                                   # noqa: BLE001
+        logger.warning("breakdown-register completeness unavailable",
+                       exc_info=True)
+        return None
+
+
 def get_data_health(mysql: Session, minehub: Session | None,
                     today: date | None = None) -> dict[str, Any]:
     """Every feed's freshness, plus a per-section roll-up.
@@ -904,12 +949,14 @@ def get_data_health(mysql: Session, minehub: Session | None,
     # reversed two years ago, and a section's freshness status must not go
     # amber because of it -- the two say different things to different people.
     integrity = _despatch_integrity(minehub, today)
+    register = _register_completeness(mysql)
 
     return {
         "as_of": today.isoformat(),
         "expected_date": (today - timedelta(days=1)).isoformat(),
         "feeds": rows,
         "integrity": integrity,
+        "register": register,
         "sections": sections,
         "unmonitored": UNMONITORED,
         "summary": {

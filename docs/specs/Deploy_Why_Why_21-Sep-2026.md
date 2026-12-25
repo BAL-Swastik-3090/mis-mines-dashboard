@@ -1,5 +1,12 @@
 # Deploying `why-why-merge-21-09-2026`
 
+> **SUPERSEDED 22 December 2026 on the environment variables only.**
+> The `QWEN_*` names below are gone. Every language-model call now goes
+> through the LiteLLM gateway and reads `LITELLM_BASE_URL` /
+> `LITELLM_API_KEY` / `LITELLM_MODEL` — see `.env.example` and
+> `backend/app/services/llm.py`. The rest of this note still describes
+> that deploy accurately and is left as the record of it.
+
 Branch: **`why-why-merge-21-09-2026`** — my corrections/roster work plus the
 team's five Why-Why commits, cherry-picked because the two histories share no
 ancestor.

@@ -1,7 +1,7 @@
 """Six Sigma project portfolio — the mines' answer to the plant's project trend table.
 
 WHAT IT DOES. Builds every measurable "Y" the portal can trend month by month,
-judges each against a target derived from the data, and asks BAL-AI (Qwen) which
+judges each against a target derived from the data, and asks the AI gateway which
 of them deserve a Six Sigma project, at which belt, led by which KAM. The page
 then shows one row per project with its baseline, target, last month, this
 month, a 12-month trend line and its status — the same layout as the plant's
@@ -20,7 +20,7 @@ Six Sigma page already uses (six_sigma.py), so the two can never disagree:
                                             as FeCr contribution forgone (company profit)
     lcm_settings                            the KAM tree: role, owner, parent, the KAM master
 
-THE AI CHOOSES AND WORDS; IT NEVER SUPPLIES A NUMBER. Qwen is given the computed
+THE AI CHOOSES AND WORDS; IT NEVER SUPPLIES A NUMBER. The model is given the computed
 candidates and the KAM roster and returns, per project: which candidate, a title,
 a belt, a leader ROLE from the roster, the main constraint and why. Every figure
 on the row (baseline, targets, trend, gain, status) is computed here. A candidate
@@ -706,20 +706,19 @@ def _parse_ai(raw: str) -> list[dict]:
 
 
 def _ask_ai(cands: list[dict], roster: list[dict], windows: list[dict], kams: list[dict]) -> tuple[list[dict], dict]:
-    from openai import OpenAI
-    from app.config import get_settings
+    from app.services import llm
 
-    cfg = get_settings()
-    if not cfg.qwen_api_key:
-        raise RuntimeError("No BAL-AI key is configured")
-    client = OpenAI(base_url=cfg.qwen_base_url + "/v1", api_key=cfg.qwen_api_key, timeout=_AI_TIMEOUT)
+    if not llm.configured():
+        raise RuntimeError("No AI gateway key is configured")
+    client = llm.client(timeout=_AI_TIMEOUT)
     resp = client.chat.completions.create(
-        model=cfg.qwen_model,
+        model=llm.model(),
         messages=[{"role": "system", "content": SYSTEM_PROMPT},
                   {"role": "user", "content": _prompt(cands, roster, windows, kams)}],
-        temperature=0, max_tokens=3000)
+        temperature=0, max_tokens=7000,
+        reasoning_effort=llm.REASONING_EFFORT)   # see services/llm.py
     picks = _parse_ai(resp.choices[0].message.content or "")
-    return picks, {"model": resp.model or cfg.qwen_model,
+    return picks, {"model": resp.model or llm.model(),
                    "tokens": resp.usage.total_tokens if resp.usage else None}
 
 

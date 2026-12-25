@@ -533,6 +533,77 @@ export default function DataHealthSection() {
         </section>
       )}
 
+      {/* What the breakdown register records — moved here from Why-Why on
+          25 Dec 2026. Completeness of a register is a data-health question,
+          not an analysis finding. Unlike on Why-Why it is NOT filtered by the
+          page's date range: the whole register is the only scope in which an
+          empty column reads as a problem. */}
+      {data.register && (
+        <section className="bg-white border border-border rounded-lg shadow-sm">
+          <div className="px-4 pt-3 pb-2.5 border-b border-border-light
+                          flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <h3 className="font-condensed font-bold text-[13px] text-navy
+                             tracking-widest uppercase">
+                What the breakdown register records
+              </h3>
+              <p className="text-[11px] font-mono text-txt-light mt-1">
+                How completely the Why-Why register is filled in, over its
+                whole life — not the period selected above.
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-txt-light
+                             whitespace-nowrap">
+              {data.register.records} analyses ·{" "}
+              {fmt(data.register.extent_from)} – {fmt(data.register.extent_to)}
+            </span>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
+              {data.register.fields.map((f) => (
+                <div key={f.field}>
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-[11.5px] font-mono text-txt-secondary">
+                      {f.field}
+                    </span>
+                    <span className="font-mono text-[11.5px] text-navy">
+                      {f.pct}%
+                    </span>
+                  </div>
+                  <div className="mt-1 h-[5px] rounded-full bg-bg-subtle
+                                  overflow-hidden">
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${f.pct}%`,
+                        background: f.pct >= 90 ? "#2e7d32"
+                                  : f.pct >= 60 ? "#c8960c" : "#e65100",
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-3 border-t border-border-light pt-2">
+              <div className="mb-1 font-condensed text-[10.5px] font-bold
+                              uppercase tracking-widest text-txt-muted">
+                Not recorded at all
+              </div>
+              <ul className="space-y-1">
+                {data.register.not_recorded.map((x, i) => (
+                  <li key={i}
+                      className="text-[11px] font-mono leading-snug text-txt-muted">
+                    — {x}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Not watched, and why */}
       {Object.keys(data.unmonitored).length > 0 && (
         <section className="bg-white border border-border rounded-lg shadow-sm">

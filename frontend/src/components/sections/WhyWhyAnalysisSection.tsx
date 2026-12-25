@@ -2,7 +2,7 @@
 import { useState } from "react";
 import dynamic from "next/dynamic";
 import {
-  Wrench, AlertTriangle, Clock, Repeat, Users, Database,
+  Wrench, AlertTriangle, Clock, Repeat, Users,
   RefreshCw, Info, ChevronRight, GraduationCap, Layers, TrendingDown,
 } from "lucide-react";
 import { useWhyWhy, useWhyWhyTraining } from "@/hooks/useInsights";
@@ -1040,37 +1040,13 @@ export default function WhyWhyAnalysisSection() {
       {/* ── the rows behind every figure above ── */}
       <BreakdownRegisterCard />
 
-      {/* ── completeness ── */}
-      {data.completeness && (
-        <Card icon={<Database size={15} className="text-txt-muted" />} title="What the register records"
-              note={`${data.completeness.records} analyses`}>
-          <div className="grid gap-x-6 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
-            {data.completeness.fields.map((f) => (
-              <div key={f.field}>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-[11.5px] text-txt-secondary">{f.field}</span>
-                  <span className="font-mono text-[11.5px] text-navy">{f.pct}%</span>
-                </div>
-                <div className="mt-1 h-[5px] rounded-full bg-bg-subtle overflow-hidden">
-                  <div className="h-full rounded-full"
-                       style={{ width: `${f.pct}%`,
-                                background: f.pct >= 90 ? "#2e7d32" : f.pct >= 60 ? "#c8960c" : "#e65100" }} />
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="mt-3 border-t border-border-light pt-2">
-            <div className="mb-1 font-condensed text-[10.5px] font-bold uppercase tracking-widest text-txt-muted">
-              Not recorded at all
-            </div>
-            <ul className="space-y-1">
-              {data.completeness.not_recorded.map((x, i) => (
-                <li key={i} className="text-[11px] leading-snug text-txt-muted">— {x}</li>
-              ))}
-            </ul>
-          </div>
-        </Card>
-      )}
+      {/* The "What the register records" panel MOVED to Data Health on
+          25 December 2026. It measures how completely the register is filled
+          in, which is a data-health question and not an analysis finding --
+          and here it obeyed the page's date filter, so the same register read
+          20.5% "Operator named" over one month and 64.5% over its whole life.
+          Data Health shows the whole-register figure. The service still
+          computes `completeness` for the LLM narrative's facts block. */}
     </div>
   );
 }

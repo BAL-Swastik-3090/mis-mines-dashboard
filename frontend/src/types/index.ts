@@ -1123,6 +1123,15 @@ export interface AmiraStage {
    *  the figure is borrowed and the cell has to say so. */
   moisture_imputed?: number;
   stacks?:           number | null;
+  /** Tailings only: the moisture is the mine's stated figure for its filter
+   *  cake, not a reading — nothing in either database holds one. Drawn faded
+   *  and italic so it cannot be taken for a measurement. */
+  moisture_stated?:  boolean;
+  /** Tailings only: the loss IS this column's own contained chromium, not a
+   *  difference against the column before it. The residue is the loss, all of
+   *  it — so it must not be drawn in the gap between two cards as though
+   *  metal fell out between them. */
+  loss_is_own_metal?: boolean;
   net_chromium:  number | null;
   /** Against the last stage that carries a figure, which while the chain is
    *  part-sourced is not always the one immediately to the left. */
@@ -2196,6 +2205,20 @@ export interface DataHealthIntegrity {
   items: DataHealthIntegrityItem[];
 }
 
+/** How completely the Why-Why breakdown register is filled in, END TO END.
+ *  This panel used to sit on the Why-Why section, where it obeyed the global
+ *  date filter; here it deliberately does not, because a column that is full
+ *  this month and empty over the register's life is not a healthy column. */
+export interface DataHealthRegister {
+  records: number;
+  extent_from: string;
+  extent_to: string;
+  fields: { field: string; pct: number }[];
+  /** Columns that exist but are empty on every row. Stated rather than left
+   *  silently absent: an empty column is a finding. */
+  not_recorded: string[];
+}
+
 export interface DataHealthResponse {
   as_of: string;
   /** The day a daily feed is expected to hold: yesterday. */
@@ -2205,6 +2228,9 @@ export interface DataHealthResponse {
   /** Correctness checks. Separate from `feeds` on purpose — see
    *  DataHealthIntegrity. */
   integrity: DataHealthIntegrity[];
+  /** Null when the register is unreachable — the panel is then absent rather
+   *  than shown empty, which would read as "nothing is recorded". */
+  register: DataHealthRegister | null;
   /** Sections deliberately not watched, and why. Absence of monitoring is not
    *  a clean bill of health, so the reason is carried rather than implied. */
   unmonitored: Record<string, string>;

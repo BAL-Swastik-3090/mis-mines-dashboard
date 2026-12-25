@@ -37,11 +37,12 @@
  */
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Calculator, Eye, EyeOff } from "lucide-react";
+import { Calculator, Eye, EyeOff, Table2, Columns3 } from "lucide-react";
 import api from "@/lib/api";
 import { formatIndian } from "@/lib/utils";
 import { useDateFilter } from "@/contexts/useDateFilter";
 import type { AmiraResponse, AmiraChain, AmiraStage } from "@/types";
+import AmiraStageBreakup from "./AmiraStageBreakup";
 
 /**
  * WHETHER THE COB TABLE IS DRAWN -- the READER'S choice, not a deploy's.
@@ -73,6 +74,39 @@ import type { AmiraResponse, AmiraChain, AmiraStage } from "@/types";
  * here any more.
  */
 const COB_HIDDEN_KEY = "amira.cobChainHidden";
+
+/** WHICH VIEW OF THE SAME FIGURES IS DRAWN -- the sheet, or a card per stage.
+ *
+ *  A READER'S CHOICE, remembered per browser, for the same reasons as the COB
+ *  switch above: it is a view preference, so it has no business in the
+ *  database, and it is read in an effect rather than during render because
+ *  this page is server-rendered and reading localStorage while rendering
+ *  gives a hydration mismatch.
+ *
+ *  THE TABLE IS THE DEFAULT and should stay the default. It is the mine's own
+ *  sheet, column for column, and it is the thing people already know how to
+ *  read. The breakup is the drill-down. */
+const VIEW_KEY = "amira.view";
+type AmiraView = "table" | "stages";
+
+/** THE SECTION BAR, in the dashboard's own language -- the same condensed
+ *  uppercase, gold active text and 2px gold underline as the MIS bar at the
+ *  top of the page. It is NOT that component: SectionTabBar is fixed to the
+ *  viewport and scroll-spies anchors down a long page. These three are views
+ *  of one set of figures, and only one is on screen at a time, so a shared
+ *  component would have had to grow a mode for each behaviour. The look is
+ *  deliberately shared; the mechanism is not.
+ *
+ *  THE SHEET IS FIRST AND STAYS THE DEFAULT. It is the mine's own workbook,
+ *  column for column, and the thing people already know how to read. */
+const VIEWS = [
+  { id: "table"      as const, label: "Sheet",          icon: Table2,
+    hint: "The mine's own sheet: stages across the top, the six measures "
+        + "down the side, read across." },
+  { id: "stages"     as const, label: "Stage Breakup",  icon: Columns3,
+    hint: "One card per stage: quantity, assay and moisture together, with "
+        + "the loss carried in the gap between cards. Same figures." },
+];
 
 /** THE TWO TABLES DO NOT SHARE A ROW SET, and since 4 Dec 2026 they do not
  *  pretend to. One list drove both until the mine replaced the COB chain with
@@ -143,12 +177,18 @@ function niceDate(iso: string) {
 
 /** One chain's table, with the notes that belong to that chain and no others. */
 function ChainCard({
-  chain, toDate, isLoading, isError, onHide,
+  chain, toDate, isLoading, isError, onHide, view, rateAvailable,
 }: {
   chain: AmiraChain;
   toDate: string | undefined;
   isLoading: boolean;
   isError: boolean;
+  /** Which presentation of the same figures to draw. Chosen once for the
+   *  whole section, not per chain -- two balances of the same month shown in
+   *  two different shapes is harder to read than either. */
+  view: AmiraView;
+  /** Passed through to the breakup — see LossGap there. */
+  rateAvailable: boolean;
   /** Given only for a chain the reader is allowed to take off the screen. */
   onHide?: () => void;
 }) {
@@ -191,6 +231,9 @@ function ChainCard({
         )}
       </div>
 
+      {view === "stages" ? (
+        <AmiraStageBreakup chain={chain} rateAvailable={rateAvailable} />
+      ) : (
       <div className="overflow-x-auto">
         <table className="w-full text-[11px] border-collapse">
           <thead>
@@ -329,6 +372,7 @@ function ChainCard({
           </tbody>
         </table>
       </div>
+      )}
 
       {/* THE NOTES BLOCK WAS REMOVED ON 29 NOVEMBER 2026, at the mine's
          instruction: the table carries the formula bar beneath it and
@@ -401,6 +445,29 @@ export default function AmiraAccountingTable() {
     }
   }, []);
 
+  /* Same reasoning, same shape: the table until the effect says otherwise. */
+  const [view, setView] = useState<AmiraView>("table");
+  useEffect(() => {
+    try {
+      const v = window.localStorage.getItem(VIEW_KEY);
+      /* Checked against the list rather than trusted. A value left behind
+         by an older build -- or by a hand-edited key -- would otherwise
+         put the section into a view that no longer renders anything. */
+      if (VIEWS.some((x) => x.id === v)) setView(v as AmiraView);
+    } catch {
+      /* Private window, or site data blocked. The sheet simply shows. */
+    }
+  }, []);
+
+  function setViewPersisted(v: AmiraView) {
+    setView(v);
+    try {
+      window.localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      /* The screen obeys for this visit; it just will not be remembered. */
+    }
+  }
+
   function setCobHiddenPersisted(hidden: boolean) {
     setCobHidden(hidden);
     try {
@@ -427,6 +494,42 @@ export default function AmiraAccountingTable() {
         <span className="ml-auto text-[10px] font-mono text-txt-light normal-case tracking-normal">
           Phase 1 · {liveAll} of {allStages} stages
         </span>
+
+      </div>
+
+      {/* BOTH VIEWS OF ONE SET OF FIGURES, and the bar shows both at once
+          rather than toggling. A reader who lands on the breakup must be able
+          to see that the sheet is still there, or the section looks like it
+          was replaced. */}
+      <div className="bg-white rounded-lg border border-border-light shadow-card
+                      flex items-stretch overflow-x-auto scrollbar-thin h-[38px]">
+        {VIEWS.map(({ id, label, icon: Icon, hint }) => {
+          const active = view === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setViewPersisted(id)}
+              title={hint}
+              aria-pressed={active}
+              className={`relative flex items-center gap-[6px] px-4 h-full shrink-0
+                          font-condensed text-[11px] font-bold tracking-[.1em]
+                          uppercase transition-colors duration-150
+                          focus:outline-none focus-visible:ring-1
+                          focus-visible:ring-inset focus-visible:ring-navy ${
+                            active
+                              ? "text-[#c8960c]"
+                              : "text-[#8899bb] hover:text-[#3a4a6b] hover:bg-[#f8fafd]"
+                          }`}
+            >
+              {active && (
+                <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#c8960c]" />
+              )}
+              <Icon size={13} className="shrink-0" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
       </div>
 
       {q.isLoading && shown.length === 0 && (
@@ -450,6 +553,8 @@ export default function AmiraAccountingTable() {
           isLoading={q.isLoading}
           isError={q.isError}
           onHide={c.key === "cob" ? () => setCobHiddenPersisted(true) : undefined}
+          view={view}
+          rateAvailable={Boolean(q.data?.rate_available)}
         />
       ))}
 
