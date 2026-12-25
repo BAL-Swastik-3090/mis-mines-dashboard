@@ -753,6 +753,14 @@ def _tailings(cob: dict[str, Any],
         "ore_qty":   cob.get("mtd_tailings_actual") or None,
         "cr2o3":     _weighted(rows, "tailings_cr2o3", "tailings_actual"),
         "moisture":  COB_TAILINGS_MOISTURE,
+        # SAID SO ON THE WIRE, not left for the screen to know. This moisture
+        # is the mine's stated figure for its filter cake, not a reading --
+        # see COB_TAILINGS_MOISTURE. A reader must not take it for a
+        # measurement, and the only way the screen can mark it is if the
+        # service says which it is. The alternative was the UI testing for
+        # the stage key, which puts a rule of this service in a component
+        # that would never hear about it changing.
+        "moisture_stated": True,
     }
 
 
@@ -913,8 +921,20 @@ def _cob_balance(db: Session, frm: date, to: date,
             "ore_qty":  _round(ore),
             "cr2o3":    _round(cr),
             "moisture": _round(moist),
+            # Tailings only: the mine's stated filter-cake figure, not a
+            # reading. See COB_TAILINGS_MOISTURE. Said on the wire so the
+            # screen can mark it without carrying a copy of this rule.
+            "moisture_stated": bool(f.get("moisture_stated")),
             "net_chromium": _round(net),
             "chromium_loss": _round(chromium_loss),
+            # THIS COLUMN'S LOSS IS ITS OWN CONTAINED CHROMIUM, not a
+            # difference against the column before it -- so a screen drawing
+            # the chain must not put this figure in the gap between two
+            # cards as though metal fell out between them. Tailings is the
+            # residue: the whole of it is the loss. Without this the only
+            # clue is loss_against naming the stage itself, which reads as a
+            # glitch rather than a statement.
+            "loss_is_own_metal": key in COB_LOSS_IS_OWN_METAL,
             # HELD BACK FOR SOME COLUMNS, at the mine's request. The chromium
             # loss above is untouched; only the money is withheld, and only
             # for the keys in COB_CONTRIBUTION_WITHHELD.
@@ -1247,6 +1267,12 @@ def _build_chain(stage_defs: tuple[tuple[str, str], ...],  # noqa: C901
             # figure from a measured one without leaving the screen.
             "moisture_imputed": f.get("moisture_imputed") or 0,
             "stacks": f.get("stacks"),
+            # Set only by Tailings, whose moisture is the mine's stated figure
+            # for its filter cake and not a reading. Same purpose as the line
+            # above and a DIFFERENT fact: that one counts stacks whose
+            # moisture was inherited from a ROM parcel, this one says the
+            # column has no measurement behind it at all.
+            "moisture_stated": bool(f.get("moisture_stated")),
             "net_chromium": _round(net),
             "chromium_loss": _round(loss),
             "contribution_loss": _round(_monetary_chromium_loss(loss, rate)),

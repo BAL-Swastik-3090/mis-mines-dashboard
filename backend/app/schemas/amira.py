@@ -25,6 +25,12 @@ class AmiraStage(BaseModel):
     ore_qty:   Optional[float] = None
     cr2o3:     Optional[float] = None
     moisture:  Optional[float] = None
+    # KEEP DECLARED. response_model drops any key this model does not name,
+    # so without these two the screen cannot tell a borrowed or stated
+    # moisture from a measured one and prints all three the same way.
+    moisture_imputed: int = 0
+    stacks: Optional[int] = None
+    moisture_stated: bool = False
     net_chromium: Optional[float] = None
     # Against the last stage that carries a figure, which while the chain is
     # part-sourced is not always the stage immediately to the left.
@@ -40,6 +46,12 @@ class AmiraStage(BaseModel):
     # it response_model drops the key and the screen silently stops saying that
     # a figure spans skipped stages, which is the one thing that makes a
     # skipped-stage loss readable.
+    # TRUE WHERE THE LOSS IS THE COLUMN'S OWN CONTAINED CHROMIUM rather than
+    # a difference against the column before it -- Tailings, the residue.
+    # KEEP DECLARED: without it the screen draws that figure in the gap
+    # between two cards, which says metal fell out between them. It did not;
+    # the whole column IS the loss.
+    loss_is_own_metal: bool = False
     loss_against:      Optional[str] = None
     # WHY an unavailable column is empty, in the period's own counted figures.
     # KEEP DECLARED -- response_model drops any field the schema does not name,
