@@ -47,6 +47,7 @@ interface Stream {
   takes_feo: boolean;
   takes_moisture: boolean;
   moisture_required: boolean;
+  is_optional: boolean;
   expected: Record<string, [number, number]>;
 }
 interface Cell {
@@ -65,6 +66,8 @@ interface DayForm {
   grid: { shift: string; stream_code: string; cell: Cell | null }[];
   filed: number;
   expected_cells: number;
+  filed_optional: number;
+  core_streams: number;
   complete: boolean;
 }
 
@@ -134,14 +137,22 @@ export default function CobAnalysisEntryModal({
     setSaved(null);
   }, [shift]);
 
-  /** How many of a shift's streams are filed — drives the shift buttons. */
+  /** How many of a shift's CORE streams are filed — drives the shift buttons.
+   *  Feed dump and Fines tailing are offered, not expected (migration 250), so
+   *  counting them would show "4 of 3 filed" on a shift that filed one. */
+  const optional = useMemo(
+    () => new Set((data?.streams ?? []).filter((s) => s.is_optional).map((s) => s.stream_code)),
+    [data],
+  );
   const shiftState = useMemo(() => {
     const out: Record<string, number> = {};
     for (const s of data?.shifts ?? []) {
-      out[s] = (data?.grid ?? []).filter((g) => g.shift === s && g.cell).length;
+      out[s] = (data?.grid ?? []).filter(
+        (g) => g.shift === s && g.cell && !optional.has(g.stream_code),
+      ).length;
     }
     return out;
-  }, [data]);
+  }, [data, optional]);
 
   /** One analyst per shift is how the lab works, so it is asked once. */
   const analystKey = shift && data ? key(shift, data.streams[0]?.stream_code ?? "", "analyst") : "";
@@ -190,6 +201,9 @@ export default function CobAnalysisEntryModal({
   );
 
   const selected = data?.streams ?? [];
+  /** The streams a complete shift must carry. The optional two are rendered
+   *  in the table below but never counted. */
+  const coreCount = selected.filter((s) => !s.is_optional).length;
 
   return (
     <FormShell inline={inline} maxW="max-w-3xl" inlineMax="max-w-[880px]"
@@ -244,10 +258,10 @@ export default function CobAnalysisEntryModal({
                 >
                   <span className="text-[13px] font-bold">Shift {s}</span>
                   <span className={`text-[10px] ${active ? "text-white/80"
-                      : n === selected.length ? "text-emerald-600" : "text-slate-500"}`}>
+                      : n === coreCount ? "text-emerald-600" : "text-slate-500"}`}>
                     {n === 0 ? "nothing filed"
-                      : n === selected.length ? "all readings filed"
-                      : `${n} of ${selected.length} filed`}
+                      : n === coreCount ? "all readings filed"
+                      : `${n} of ${coreCount} filed`}
                   </span>
                 </button>
               );
@@ -268,7 +282,12 @@ export default function CobAnalysisEntryModal({
         <div className="mt-5">
           <div className="mb-2 flex flex-wrap items-end justify-between gap-3">
             <p className="text-[11px] font-semibold text-slate-600">
-              Shift {shift} — {selected.length} streams
+              Shift {shift} — {coreCount} readings
+              {selected.length > coreCount && (
+                <span className="font-normal text-slate-400">
+                  {" "}+ {selected.length - coreCount} optional
+                </span>
+              )}
             </p>
             <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-600">
               Analysed by
@@ -326,6 +345,12 @@ export default function CobAnalysisEntryModal({
                         {s.moisture_required && (
                           <span className="ml-1 text-[10px] font-normal text-slate-400">
                             moisture required
+                          </span>
+                        )}
+                        {s.is_optional && (
+                          <span className="ml-1 text-[10px] font-normal text-slate-400"
+                                title="Sampled occasionally — not counted toward the day's readings">
+                            optional
                           </span>
                         )}
                       </td>

@@ -1,10 +1,15 @@
 """The COB plant's shift lab analysis — read and write, in minehub.
 
-WHAT THIS IS FOR. Three streams are sampled each shift at the COB plant: the
+WHAT THIS IS FOR. Three streams are sampled every shift at the COB plant: the
 Feed going in, the Concentrate coming out, and the C.tailing thrown away. A
-complete day is nine rows, 3 shifts x 3 streams; 134 of the ~180 days since
-June 2026 are complete, and partial days are ordinary -- the plant does not
-always run three shifts -- so a missing cell is saved, never rejected.
+complete day is nine rows, 3 shifts x 3 core streams; 134 of the ~180 days
+since June 2026 are complete, and partial days are ordinary -- the plant does
+not always run three shifts -- so a missing cell is saved, never rejected.
+
+TWO MORE STREAMS ARE OFFERED AND NOT EXPECTED. Feed dump (98 readings,
+Dec 2025 to Nov 2026) and Fines tailing (2 readings in a year) are sampled
+occasionally. Migration 250 gave cobp_sample_stream an is_optional flag so
+they can be filed without making every ordinary day read short of nine.
 
 WHAT IT REPLACES. balcorpdb.mines_cobp_sample_analysis, the last live MySQL
 feed on this estate. Two readers depend on it, both in services/cob.py: the
@@ -12,10 +17,11 @@ COB panel's tailings grade, and the lab feed moisture that AMIRA's COB balance
 is built on.
 
 THE SHAPE IS NOT UNIFORM, AND THAT IS DATA, NOT CODE. Feed and Concentrate
-take FeO and moisture; Tailing takes neither and never has -- across all 2,855
+take FeO and moisture; Tailing takes neither and never has -- across all 2,878
 source rows, no Tailing row has ever carried a moisture reading. Which stream
-asks for what lives on minehub.cobp_sample_stream, so adding a fourth stream
-is an INSERT rather than a release.
+asks for what lives on minehub.cobp_sample_stream, so adding a stream is an
+INSERT rather than a release. That is how Feed dump and Fines tailing arrived
+in migration 250, and it is how the sixth will arrive.
 
 CR:FE IS NEVER TYPED. The column is GENERATED in the database from Cr2O3 and
 FeO. Nothing here writes it; see migration 235 for why.
@@ -46,6 +52,13 @@ EXPECTED = {
     "FEED":    {"cr2o3_pct": (10.0, 35.0), "feo_pct": (20.0, 45.0), "moisture_pct": (8.0, 25.0)},
     "CONC":    {"cr2o3_pct": (25.0, 52.0), "feo_pct": (15.0, 35.0), "moisture_pct": (15.0, 25.0)},
     "TAILING": {"cr2o3_pct": (0.0, 20.0)},
+    # Measured over the 98 Feed dump rows in the source: Cr2O3 9.90-31.21,
+    # FeO 27.30-41.82. Widened to round numbers like the three above.
+    "FEED_DUMP": {"cr2o3_pct": (8.0, 35.0), "feo_pct": (25.0, 45.0),
+                  "moisture_pct": (8.0, 25.0)},
+    # Two rows exist, at 7.99 and 9.90. It is a tailing, so it is given the
+    # tailing's range rather than a band drawn around two readings.
+    "FINES_TAILING": {"cr2o3_pct": (0.0, 20.0)},
 }
 
 
@@ -60,7 +73,8 @@ class CobEntryError(ValueError):
 def streams(db: Session) -> list[dict[str, Any]]:
     """The streams the plant samples, and which figures each one takes."""
     rows = db.execute(text("""
-        SELECT stream_code, label, sort_order, takes_feo, takes_moisture, moisture_required
+        SELECT stream_code, label, sort_order, takes_feo, takes_moisture,
+               moisture_required, is_optional
           FROM minehub.cobp_sample_stream
          WHERE status = 'ACTIVE'
          ORDER BY sort_order
@@ -96,17 +110,29 @@ def day_form(db: Session, d: date) -> dict[str, Any]:
          "cell": by_key.get((s, x["stream_code"]))}
         for s in SHIFTS for x in st
     ]
-    filed = len(cells)
+    # AN OPTIONAL STREAM IS OFFERED, NOT EXPECTED. Feed dump ran for eleven
+    # months and stopped; Fines tailing is filed about twice a year. Counting
+    # them would make every ordinary day -- and every day already in the
+    # table -- read short of its nine readings. Which streams are optional is
+    # data on cobp_sample_stream (migration 250), not a list here.
+    core = {x["stream_code"] for x in st if not x["is_optional"]}
+    filed = sum(1 for c in cells if c["stream_code"] in core)
+    extra = len(cells) - filed
+    expected = len(SHIFTS) * len(core)
     return {
         "prod_date": d.isoformat(),
         "shifts": list(SHIFTS),
         "streams": st,
         "grid": grid,
         "filed": filed,
-        "expected_cells": len(SHIFTS) * len(st),
+        "expected_cells": expected,
+        # Counted and reported separately, so a Feed dump neither flatters the
+        # day's tally nor disappears from it.
+        "filed_optional": extra,
+        "core_streams": len(core),
         # Said plainly, because a part-filed day is normal here and somebody
         # should not have to count the boxes to find out which.
-        "complete": filed == len(SHIFTS) * len(st),
+        "complete": filed == expected,
     }
 
 
