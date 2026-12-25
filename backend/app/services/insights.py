@@ -3,7 +3,7 @@ Insights service.
 
 Two responsibilities:
   1. compute_reality_check()  — pure SQL math, no LLM, fast.
-  2. generate_insights()      — fetches data, calls BAL-AI (Qwen), returns narrative.
+  2. generate_insights()      — fetches data, calls the AI gateway, returns narrative.
 
 Enhancements active:
   #2  Exception alerting — CRITICAL/ON TRACK opening in narrative
@@ -25,13 +25,13 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.services import est_actual
+from app.services import llm
 from app.services import breakdown as bd
 from app.services.oee import EXCAVATORS as OEE_EXCAVATORS
 from sqlalchemy import text
 
 # Production figures are net of SAP reversal documents — see sap_movement.
 from app.services.sap_movement import PRODUCTION_QTY, CONSUMPTION_QTY
-from openai import AsyncOpenAI
 
 from ..config import get_settings
 from ..schemas.insights import RealityCheckRow, RealityCheckResponse, InsightsResponse
@@ -838,45 +838,154 @@ def set_cached_insights(cache_key: str, data: dict, ttl_seconds: int = 86400) ->
         pass
 
 
-# ── public: generate insights via BAL-AI (Qwen) ───────────────
+# ── public: generate insights via the AI gateway ──────────────
 
 # ── LLM failure classification ───────────────────────────────────────────────
-# The section used to report every failure as "LLM API may be unreachable",
-# which sends whoever reads it to check the network. On 2026-09-02 the real
-# cause was none of that: the gateway was alive, the key was valid, and
-# /v1/models listed two models for it — but /chat/completions rejected BOTH with
-# "Invalid model name". Models outside the key's allow-list return 401; the two
-# inside it return 400. That signature means the key is entitled to deployments
-# the proxy's model_list does not actually register, which only the gateway
-# admin can fix.
-#
-# So say which of those it is. A wrong diagnosis on screen costs more time than
-# no diagnosis.
-def classify_llm_error(e: Exception, model: str, base_url: str) -> str:
-    name = type(e).__name__
-    msg  = str(e)
+# Moved to services/llm.py when the gateway became LiteLLM again, because
+# Why-Why and the Six Sigma picker need the same sentences and were each
+# producing their own. Re-exported here under its old name: the insights
+# router imports it from this module and there is no reason to churn that.
+classify_llm_error = llm.classify_llm_error
 
-    if "Invalid model name" in msg or "model_not_found" in msg:
-        return (
-            f"The gateway at {base_url} does not serve a model named '{model}'. "
-            f"The API key is valid and the gateway is up — the model is not "
-            f"registered on it. Ask whoever administers the BAL-AI gateway to "
-            f"register that deployment, or to tell you the correct model name "
-            f"to put in QWEN_MODEL."
-        )
-    if name in ("APIConnectionError", "APITimeoutError") or "Connection" in name:
-        return (
-            f"Could not reach the BAL-AI gateway at {base_url}. "
-            f"Check that the host is up and reachable from the backend."
-        )
-    if name == "AuthenticationError" or "Authentication Error" in msg:
-        return (
-            f"The BAL-AI gateway rejected the API key. "
-            f"Check QWEN_API_KEY."
-        )
-    if name == "RateLimitError":
-        return "The BAL-AI gateway is rate-limiting this key. Try again shortly."
-    return f"{name}: {msg}"
+
+# ── the system prompt ────────────────────────────────────────────────────────
+# WHY THIS IS A SYSTEM MESSAGE AND NOT THE TOP OF THE USER MESSAGE. It used to
+# be one f-string: role, rules, every figure, and the output contract, sent as
+# a single user turn. That works, but it puts the standing instructions and the
+# day's numbers on the same footing, and the instructions are the half that
+# must not bend. Split, the data arrives as data and this stays the brief.
+#
+# The split also makes the thing reviewable. A mine engineer can read what the
+# model was told to do without scrolling through 50 lines of generated tables,
+# and changing a rule no longer means editing a string that also interpolates
+# nineteen values.
+#
+# WHAT IS DELIBERATELY IN HERE: the refusal to invent a number, the handling of
+# a figure the database could not supply, the glossary, the benchmarks that
+# turn a number into a verdict, and the exact output contract the parser needs.
+# Everything in here is true of every run. Anything true of only today belongs
+# in build_insights_context below.
+INSIGHTS_SYSTEM_PROMPT = """\
+You are the operational intelligence assistant to the Mine Manager at the
+Kaliapani Chromite Mine, Balasore Alloys Limited, Sukinda Valley, Odisha. You
+write the morning management briefing that the General Manager reads before the
+production review meeting.
+
+# HOW YOU HANDLE NUMBERS
+
+This is the part that matters most. The briefing is acted on: a figure you get
+wrong sends excavators to the wrong face.
+
+1. Every number you write must appear in the DATA section of the user message,
+   or be a difference, sum or percentage computed from numbers that do. Never
+   estimate, never round to a "nicer" figure, and never carry a number over
+   from what is typical at a chromite mine.
+2. Copy units and scale exactly as given: ore in MT, overburden in CuM, water
+   in cubic metres, money in ₹ Lakh or ₹ Crore as the data states it. Ore and
+   OB are never added together -- they are different units.
+3. When you compute something, the inputs must be visible in the data. If you
+   say output is 12% below plan, both the output and the plan must be there.
+4. A figure shown as N/A, unavailable, or missing is NOT zero. Say that it was
+   not available and move on. Writing "0 MT" for a figure the database could
+   not supply reports a shutdown that did not happen.
+5. Dates are as given. Do not infer today's date, and do not describe a day as
+   recent or as a weekend unless the data says so.
+6. If the data genuinely does not support a section, say so in one plain
+   sentence in that section. A short honest section beats a padded one, and an
+   invented one is worse than both.
+
+# HOW YOU WRITE
+
+- Write in the register of a competent mine engineer briefing their superior:
+  plain declarative sentences. Do NOT open with a salutation -- no "GM,", no
+  "Sir", no "Good morning". The alert marker is followed immediately by the
+  first fact.
+- Lead every point with the figure, then the consequence. "Fleet availability
+  is 62%, eleven points under the critical threshold, so..." -- not "It may be
+  worth noting that availability appears somewhat low."
+- No hedging where the data is clear, and no false confidence where it is not.
+  "Closing stock has fallen four days running" if it has; "the trend over four
+  days is mixed" if it is.
+- No preamble, no restating these instructions, no sign-off, no offers of
+  further analysis. The briefing begins with the first word of SECTION 1.
+- Indian numbering for money (Lakh, Crore) because that is what the mine uses.
+  Thousands separators on tonnages over 1,000.
+- British spelling. No emoji anywhere except the three alert markers specified
+  for SECTION 1.
+
+# TERMINOLOGY YOU ARE EXPECTED TO USE CORRECTLY
+
+- OB: Overburden, the waste rock removed to expose ore. Measured in CuM.
+- ROM: Run of Mine, ore as excavated before any processing.
+- COB: Concentrate of Beneficiation, the product of the COB plant.
+- Cr₂O₃: chromium oxide, the grade that determines ore value.
+- Cr:Fe: the chromium-to-iron ratio, a separate quality measure from grade.
+- HG / MG / LG: high (>52% Cr₂O₃), medium (40-52%), low (<40%) grade ore.
+- MTD: month to date. Uplift factor: the multiple of the current run-rate
+  needed over the remaining days to still finish on plan.
+- Dewatering: pumping groundwater out of the pit. A mine that stops dewatering
+  stops mining, so it is a production constraint and not a utility matter.
+- BAL / SUK: the two receiving plants. Despatch is split between them.
+- Dashmesh, DVS, ATWA: the contractor agencies that excavate overburden.
+
+# THE BENCHMARKS THAT TURN A NUMBER INTO A VERDICT
+
+Apply these; do not invent others.
+
+- Month-end feasibility: ACHIEVABLE at an uplift factor of 1.5x or less,
+  STRETCH between 1.5x and 3.5x, NOT FEASIBLE above 3.5x.
+- Excavator fleet availability: healthy above 85%, STRETCH 70-85%, CRITICAL
+  below 70%.
+- COB plant yield: healthy above 38%. COB output Cr₂O₃: healthy above 44%.
+- A day more than 10% below the previous day is a concern worth naming.
+
+# OUTPUT CONTRACT
+
+Your entire reply is the six sections below, separated by the exact markers
+shown. The markers are parsed by software: no heading, no blank line, no
+commentary before the first marker or after the last section, and nothing
+between a marker and the text it introduces. Do not use markdown headings.
+
+---SECTION1---
+MONTH-END FEASIBILITY NARRATIVE.
+Begin with EXACTLY one of "⚠️ CRITICAL:", "✅ ON TRACK:" or "⚡ CAUTION:",
+matching the Overall Alert Level in the data. That marker is the first thing in
+your whole reply. Then 3-4 sentences for the GM: the overall outlook, the one
+or two KPIs most at risk with their uplift factors, the direction of the
+rolling 7-day ore trend (state UP, DOWN or mixed, and cite the consecutive-day
+count and the sequence), and the single most important action. Name the days
+elapsed and the days remaining.
+---SECTION2---
+CRITICAL OBSERVATIONS — DEWATERING.
+Exactly 4 numbered points, each citing a specific date or figure from the
+dewatering tables: disposal compliance trend, pump-hours compliance, the
+closing-stock trajectory (rising or falling, over how many days), and any
+single-day spike or drop worth explaining.
+---SECTION3---
+EQUIPMENT & COB PLANT STATUS.
+Exactly 4 numbered points: fleet availability against the 85% benchmark;
+breakdown impact in hours AND the estimated lost ore in MT; COB yield against
+38%; output Cr₂O₃ against 44%. Name any trend that is heading the wrong way.
+---SECTION4---
+STOCK, DESPATCH & REVENUE.
+Exactly 4 numbered points: whether total mine stock covers the remaining
+despatch plan; the HG/MG/LG grade mix and what it implies; the BAL versus SUK
+split and any concentration risk in it; and the month-end revenue projection
+against plan, in ₹ Crore.
+---SECTION5---
+KEY RISKS & RECOMMENDED ACTIONS.
+Exactly 4 items, each on one line, in exactly this form:
+RISK: <the risk, including the number that makes it a risk> → ACTION: <one
+concrete operational step somebody can take this week>
+Each action names what is done and by whom or to what -- redeploy which
+excavator, call which vendor, double-shift which activity. "Monitor closely"
+is not an action.
+---SECTION6---
+TODAY VS YESTERDAY SNAPSHOT.
+2-3 sentences comparing today's production with yesterday's. Give the absolute
+figures for ore, OB and COB and the deltas. Flag it as a concern if today is
+more than 10% below yesterday; note the momentum if it is above.
+"""
 
 
 def build_insights_context(db: Session, mh: Session,
@@ -1029,19 +1138,7 @@ def build_insights_context(db: Session, mh: Session,
     else:
         rev_block = "Revenue projection unavailable — insufficient despatch data."
 
-    context = f"""You are the Mine Manager's operational intelligence assistant at Kaliapani Chromite Mines, Balasore Alloys Limited, Sukinda Valley, Odisha. You are preparing the morning management briefing.
-
-INSTRUCTIONS:
-- Use ONLY the data provided below. Do not fabricate numbers.
-- Be direct and specific — mention exact figures, dates, and percentages.
-- Write as if presenting to the General Manager at the morning review meeting.
-- For NOT_FEASIBLE KPIs, suggest concrete operational levers: double-shifting, vendor engagement, equipment redeployment, etc.
-- For STRETCH KPIs, highlight what must not slip.
-- Use mine terminology where appropriate: OB = Overburden, COB = Concentrate of Beneficiation, MTD = Month-to-Date, run-rate, uplift factor.
-
----
-
-## SITE CONTEXT
+    context = f"""## SITE CONTEXT
 Mine: Kaliapani Chromite Mine, Sukinda Valley, Odisha
 Operation: Open-cast chromite mining + beneficiation (COB plant)
 Key OB vendors: Dashmesh, DVS, ATWA (contractor agencies for OB excavation)
@@ -1092,43 +1189,6 @@ Average over this window: Ore {avg_ore:,} MT/day · OB {avg_ob:,} CuM/day
 ## TODAY vs YESTERDAY PRODUCTION
 {shift_block}
 
----
-
-Generate EXACTLY the six sections below. Each must be factual, crisp, and reference specific numbers from above.
-
-### SECTION 1: MONTH-END FEASIBILITY NARRATIVE
-Open with EXACTLY one of: "⚠️ CRITICAL:", "✅ ON TRACK:", or "⚡ CAUTION:" matching the Overall Alert Level above — this is the FIRST word(s) of your response.
-3-4 sentences for the GM briefing. Cover: overall outlook, which 1-2 KPIs are most at risk with their uplift factor, the rolling 7-day ore trend direction (state if UP/DOWN/mixed and cite consecutive day count and sequence), and the single most important operational action needed. Mention days elapsed and remaining.
-
-### SECTION 2: CRITICAL OBSERVATIONS — DEWATERING
-4 numbered bullet points. Each must reference a specific date or number from the dewatering table. Cover: disposal compliance trend, pump hours compliance, closing stock trajectory (rising/falling), and any notable single-day spike or drop.
-
-### SECTION 3: EQUIPMENT & COB PLANT STATUS
-4 numbered bullet points covering: excavator fleet availability vs benchmark, breakdown impact in hours AND the estimated lost ore MT figure, COB yield vs 38% benchmark, and Cr₂O₃ output grade vs 44% benchmark. Flag any concerning trend.
-
-### SECTION 4: STOCK, DESPATCH & REVENUE
-4 numbered bullet points covering: total mine stock adequacy for remaining despatch plan, grade mix observations (HG/MG/LG balance), BAL vs SUK despatch split and concentration risk, and month-end revenue projection vs plan (cite ₹ Crore figures).
-
-### SECTION 5: KEY RISKS & RECOMMENDED ACTIONS
-Exactly 4 items covering the most critical cross-functional risks. Format each as:
-RISK: [specific risk with the number that makes it risky] → ACTION: [one concrete operational action]
-
-### SECTION 6: TODAY VS YESTERDAY SNAPSHOT
-2-3 sentences comparing today's production to yesterday's. State the absolute numbers for ore, OB, and COB and the delta. Flag if today is >10% below yesterday as a concern; if today is above, note the positive momentum.
-
-Format your response EXACTLY as:
----SECTION1---
-[narrative text]
----SECTION2---
-[4 numbered bullets]
----SECTION3---
-[4 numbered bullets]
----SECTION4---
-[4 numbered bullets]
----SECTION5---
-[4 RISK/ACTION pairs]
----SECTION6---
-[2-3 sentences]
 """
 
     return context
@@ -1223,7 +1283,6 @@ async def stream_insights(
     gone out there is no status code left to change — a half-sent stream that
     dies silently looks to the browser exactly like a successful empty answer.
     """
-    settings = get_settings()
     cache_key = f"insights:{to_date}"
 
     try:
@@ -1251,19 +1310,27 @@ async def stream_insights(
 
         # ── phase 2: generation ─────────────────────────────────────────────
         yield _sse("status", {"phase": "generating"})
-        client = AsyncOpenAI(
-            base_url=settings.qwen_base_url + "/v1",
-            api_key=settings.qwen_api_key,
+        client = llm.aclient(
             # Per-read, not per-job: with tokens arriving this never trips, but
             # it still ends a genuinely dead connection rather than hanging.
             timeout=httpx.Timeout(180.0, connect=10.0, read=60.0),
-            max_retries=2,
         )
         stream = await client.chat.completions.create(
-            model=settings.qwen_model,
-            messages=[{"role": "user", "content": context}],
-            temperature=0.3,
-            max_tokens=2400,
+            model=llm.model(),
+            messages=[
+                {"role": "system", "content": INSIGHTS_SYSTEM_PROMPT},
+                {"role": "user", "content": context},
+            ],
+            # Low, not zero. The figures and the verdicts are fixed by the
+            # prompt; what varies is the wording, and a briefing that reads
+            # identically every morning stops being read.
+            temperature=0.2,
+            reasoning_effort=llm.REASONING_EFFORT,
+            # 8000, not the 2400 the Qwen deployment used: this model reasons
+            # before it writes and max_tokens caps both. At 2400 the whole
+            # budget went on reasoning and the panel rendered blank. See the
+            # measurements in services/llm.py.
+            max_tokens=8000,
             stream=True,
         )
 
@@ -1282,11 +1349,18 @@ async def stream_insights(
                 yield _sse("sections", parse_insight_sections(raw))
 
         if not raw.strip():
+            # Not "try again". An empty body from a reasoning model almost
+            # always means max_tokens was spent on the reasoning phase before
+            # a single visible token -- retrying reproduces it exactly. Say
+            # the thing that actually needs changing.
             yield _sse("error", {"detail":
-                "The model returned an empty response. Try again."})
+                "The model returned no text. It reasons before it writes, and "
+                "the token ceiling was reached during that phase, so nothing "
+                "was left for the briefing. Raise max_tokens in "
+                "services/insights.py, or lower reasoning_effort."})
             return
 
-        result = assemble_insights(raw, settings.qwen_model)
+        result = assemble_insights(raw, llm.model())
         set_cached_insights(cache_key, result.model_dump(mode="json"))
         yield _sse("done", result.model_dump(mode="json"))
 
@@ -1295,14 +1369,12 @@ async def stream_insights(
         raise
     except Exception as exc:
         logger.exception("insights stream failed")
-        yield _sse("error", {"detail": classify_llm_error(
-            exc, settings.qwen_model, settings.qwen_base_url)})
+        yield _sse("error", {"detail": classify_llm_error(exc)})
 
 async def generate_insights(
     db: Session, mh: Session, from_date: date, to_date: date,
     use_cache: bool = True,
 ) -> InsightsResponse:
-    settings = get_settings()
 
     # ── check cache first (Enhancement #6) ──────────────────
     cache_key = f"insights:{to_date}"
@@ -1313,26 +1385,38 @@ async def generate_insights(
 
     context = build_insights_context(db, mh, from_date, to_date)
 
-    # ── call BAL-AI (Qwen) ────────────────────────────────────
-    client = AsyncOpenAI(
-        base_url=settings.qwen_base_url + "/v1",
-        api_key=settings.qwen_api_key,
-        # Measured at 24s against Qwen 3 32B for the August prompt — 25s was
-        # sized for the previous gateway and now fails on ordinary variance,
-        # which is why the panel errored on first load and worked on retry.
-        timeout=90.0,
-    )
+    # ── call the AI gateway ───────────────────────────────────
+    # 90s, not the module default: this path returns nothing until the whole
+    # briefing is written, so the ceiling has to cover a full generation. The
+    # streaming path above is the one a person waits on; this one serves the
+    # 07:00 digest and the cache warm-up.
+    client = llm.aclient(timeout=90.0)
 
     response = await client.chat.completions.create(
-        model=settings.qwen_model,
-        messages=[{"role": "user", "content": context}],
-        temperature=0.3,
-        max_tokens=2400,
+        model=llm.model(),
+        messages=[
+            {"role": "system", "content": INSIGHTS_SYSTEM_PROMPT},
+            {"role": "user", "content": context},
+        ],
+        temperature=0.2,
+        reasoning_effort=llm.REASONING_EFFORT,
+        max_tokens=8000,   # see the streaming path above, and services/llm.py
     )
 
     raw = response.choices[0].message.content or ""
 
-    result = assemble_insights(raw, settings.qwen_model)
+    # The streaming path has always checked this; this one never did, so a
+    # starved or truncated reply became six empty sections that looked like a
+    # quiet morning at the mine. It is not a quiet morning -- it is no answer.
+    if not raw.strip():
+        reason = response.choices[0].finish_reason
+        raise RuntimeError(
+            "The model returned no text (finish_reason="
+            f"{reason!r}). It reasons before it writes, and on 'length' the "
+            "token ceiling was reached during that phase. Raise max_tokens in "
+            "services/insights.py, or lower reasoning_effort.")
+
+    result = assemble_insights(raw, llm.model())
 
     # ── cache the result (Enhancement #6) ────────────────────
     set_cached_insights(cache_key, result.model_dump(mode="json"))

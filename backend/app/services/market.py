@@ -718,8 +718,7 @@ def translate_pending(db: Session, limit: int = 40) -> dict:
     lines the batch is abandoned rather than misaligned — a headline attached
     to the wrong story is worse than an untranslated one.
     """
-    from openai import OpenAI
-    from app.config import get_settings
+    from app.services import llm
 
     rows = db.execute(text("""
         SELECT news_id, title FROM market_news
@@ -740,17 +739,15 @@ def translate_pending(db: Session, limit: int = 40) -> dict:
         db.commit()
         return {"translated": 0, "already_english": len(english)}
 
-    cfg = get_settings()
-    if not cfg.qwen_api_key:
+    if not llm.configured():
         db.commit()
         return {"translated": 0, "already_english": len(english),
-                "note": "No BAL-AI key configured, so nothing was translated."}
+                "note": "No AI gateway key configured, so nothing was translated."}
 
     numbered = NEWLINE.join(f"{i + 1}. {r['title']}" for i, r in enumerate(todo))
-    client = OpenAI(base_url=cfg.qwen_base_url + "/v1",
-                    api_key=cfg.qwen_api_key, timeout=120)
+    client = llm.client(timeout=120)
     reply = client.chat.completions.create(
-        model=cfg.qwen_model,
+        model=llm.model(),
         messages=[
             {"role": "system", "content":
              "You translate Indian government and mining press headlines into "
@@ -761,7 +758,8 @@ def translate_pending(db: Session, limit: int = 40) -> dict:
              "repeat it unchanged."},
             {"role": "user", "content": numbered},
         ],
-        max_tokens=4000, temperature=0)
+        max_tokens=8000, temperature=0,
+        reasoning_effort=llm.REASONING_EFFORT)   # see services/llm.py
     out = (reply.choices[0].message.content or "").strip()
 
     got: dict[int, str] = {}
@@ -784,10 +782,10 @@ def translate_pending(db: Session, limit: int = 40) -> dict:
                SET title_en = :t, lang = 'other', translated_at = now(),
                    translated_by = :by
              WHERE news_id = :i
-        """), {"t": got[i][:500], "by": cfg.qwen_model, "i": r["news_id"]})
+        """), {"t": got[i][:500], "by": llm.model(), "i": r["news_id"]})
     db.commit()
     return {"translated": len(todo), "already_english": len(english),
-            "model": cfg.qwen_model}
+            "model": llm.model()}
 
 
 # ── running them ────────────────────────────────────────────────────────────

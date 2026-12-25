@@ -42,7 +42,7 @@ async def generate_insights(
     db: Session = Depends(get_db),
     mh: Session = Depends(get_minehub_db),
 ):
-    """AI-generated operational insights via BAL-AI (Qwen). Serves cached result if available."""
+    """AI-generated operational insights via the AI gateway. Serves cached result if available."""
     try:
         return await svc.generate_insights(
             db, mh,
@@ -52,11 +52,9 @@ async def generate_insights(
         )
     except Exception as e:
         # Report WHAT failed, not a guess. See classify_llm_error.
-        from app.config import get_settings
-        cfg = get_settings()
         raise HTTPException(
             status_code=502,
-            detail=svc.classify_llm_error(e, cfg.qwen_model, cfg.qwen_base_url),
+            detail=svc.classify_llm_error(e),
         )
 
 
@@ -114,11 +112,9 @@ async def why_why_narrative(
     try:
         return await ww_svc.generate_narrative(db, mh, from_date, to_date)
     except Exception as e:
-        from app.config import get_settings
-        cfg = get_settings()
         raise HTTPException(
             status_code=502,
-            detail=svc.classify_llm_error(e, cfg.qwen_model, cfg.qwen_base_url),
+            detail=svc.classify_llm_error(e),
         )
 
 
@@ -139,11 +135,9 @@ async def why_why_training(
     try:
         return await ww_svc.generate_training(db, mh, from_date, to_date)
     except Exception as e:
-        from app.config import get_settings
-        cfg = get_settings()
         raise HTTPException(
             status_code=502,
-            detail=svc.classify_llm_error(e, cfg.qwen_model, cfg.qwen_base_url),
+            detail=svc.classify_llm_error(e),
         )
 
 

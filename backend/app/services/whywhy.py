@@ -4,7 +4,7 @@ WHAT THIS IS FOR. The Why-Why register in balmpicc records every automobile
 breakdown at Kaliapani with a causal analysis attached. This module turns those
 rows into a fixed set of ANALYSIS POINTS: counts, rates, shares, concentrations
 and projections. It computes; it does not narrate. The narrative is generated
-separately by BAL-AI (Qwen) from the numbers this returns.
+separately by the AI gateway from the numbers this returns.
 
 That separation is deliberate and is the whole design. An LLM handed 345 rows and
 asked to analyse them invents figures. An LLM handed "Ageing 178, Operator Error
@@ -1146,9 +1146,8 @@ async def generate_narrative(
     response, and so any claim in the narrative can be checked against the
     numbers that produced it without a second request.
     """
-    from openai import AsyncOpenAI
 
-    from app.config import get_settings
+    from app.services import llm
 
     facts = compute_whywhy(db, mh, from_date, to_date)
     if facts["headline"] is None or facts["headline"]["breakdowns"] == 0:
@@ -1161,18 +1160,18 @@ async def generate_narrative(
         }
 
     prompt = build_prompt(facts)
-    s = get_settings()
-    client = AsyncOpenAI(
-        base_url=s.qwen_base_url + "/v1", api_key=s.qwen_api_key, timeout=90.0
-    )
+    client = llm.aclient(timeout=90.0)
     resp = await client.chat.completions.create(
-        model=s.qwen_model,
+        model=llm.model(),
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
         temperature=0.2,          # interpretation, not invention
-        max_tokens=1600,          # thinking is off by default, so this is all answer
+        reasoning_effort=llm.REASONING_EFFORT,
+        # 5000 for ~1600 of answer: the rest is the model's reasoning phase,
+        # which max_tokens also pays for. See services/llm.py.
+        max_tokens=5000,
     )
     raw = resp.choices[0].message.content or ""
     return {
@@ -1380,9 +1379,8 @@ async def generate_training(
     db: Session, mh: Session, from_date: date | None, to_date: date | None
 ) -> dict:
     """A training topic for every operating-error breakdown in the window."""
-    from openai import AsyncOpenAI
 
-    from app.config import get_settings
+    from app.services import llm
     from app.services import websearch
 
     facts = compute_whywhy(db, mh, from_date, to_date)
@@ -1407,9 +1405,7 @@ async def generate_training(
     ) if websearch.configured() else []
     ctx = websearch.as_context(web)
 
-    st = get_settings()
-    client = AsyncOpenAI(base_url=st.qwen_base_url + "/v1",
-                         api_key=st.qwen_api_key, timeout=180.0)
+    client = llm.aclient(timeout=180.0)
 
     spec = (
         "For EVERY breakdown above, output one block in exactly this format, "
@@ -1430,10 +1426,11 @@ async def generate_training(
                   + (f"{ctx}\n\n" if ctx else "") + spec)
         try:
             resp = await client.chat.completions.create(
-                model=st.qwen_model,
+                model=llm.model(),
                 messages=[{"role": "system", "content": TRAINING_SYSTEM},
                           {"role": "user", "content": prompt}],
-                temperature=0.3, max_tokens=3600,
+                temperature=0.3, max_tokens=8000,
+                reasoning_effort=llm.REASONING_EFFORT,
             )
             raw = resp.choices[0].message.content or ""
             parsed.update(_parse_per_breakdown(raw))
