@@ -541,6 +541,11 @@ _PERMISSION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # convenience and this line is the enforcement.
     ("/api/data-health", ("platform.datahealth.view",)),
     ("/api/cob-entry", ("cob.view", "cob.edit")),
+    # Moisture Loss: the royalty, DMF, NMET and freight paid on water.
+    # Superadmin and management only (migration 255) -- a statement about
+    # money lost, not a production number, so it gets its own permission
+    # rather than riding on dashboard.mis beside the despatch screens.
+    ("/api/moisture-loss", ("dashboard.moisture_loss",)),
     ("/api/minehub", ("platform.registry.view",)),
     # The three plans the mine files. Reading needs plan.view; which of
     # the two departments may WRITE which plan is checked inside the
@@ -901,6 +906,7 @@ from app.routers import hoto
 from app.routers import hoto_device
 from app.routers import quality_e2e
 from app.routers import amira
+from app.routers import moisture_loss
 from app.routers import executive_summary
 from app.routers import data_health
 from app.routers import plant_output
@@ -967,6 +973,7 @@ app.include_router(hoto.router)
 app.include_router(hoto_device.router)
 app.include_router(quality_e2e.router)
 app.include_router(amira.router)
+app.include_router(moisture_loss.router)
 app.include_router(executive_summary.router)
 app.include_router(data_health.router)
 app.include_router(plant_output.router)

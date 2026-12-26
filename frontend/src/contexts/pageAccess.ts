@@ -208,6 +208,11 @@ export const PAGE_PERMISSION: Partial<Record<AppPage, string[]>> = {
   // page key for no gain. The permission is already in the session payload.
   "lcm": ["dashboard.oee"],
   "amira": ["dashboard.amira"],
+  // Its own permission (migration 255), superadmin and management only at
+  // the mine's request: it states what the company LOST, which is not a
+  // production number and does not belong behind dashboard.mis. The
+  // enforcement is on /api/moisture-loss in main.py.
+  "moisture-loss": ["dashboard.moisture_loss"],
   // Its own permission (migration 150), granted from Access Control: the
   // superadmins and Management by default, anyone else through the "Six Sigma
   // Analysis" role. The enforcement is on /api/six-sigma in main.py.
@@ -316,6 +321,11 @@ const LANDING_RANK: Record<AppPage, number> = {
   // Directly below Intelligence, where the mine asked for it: the dashboards
   // say what happened, AMIRA says what it cost in metal.
   "amira": 32,
+  // Between AMIRA and Six Sigma, where the mine asked for it. A fraction
+  // rather than a renumbering: this is landing PREFERENCE, the sidebar
+  // order is the array in AppSidebar, and shifting two screens that are
+  // not part of this change to make room would be a gratuitous diff.
+  "moisture-loss": 32.5,
   // Directly below AMIRA Accounting, where it was asked for.
   "six-sigma": 33,
   // Directly below Six Sigma Analysis, where it was asked for.

@@ -2517,3 +2517,85 @@ export interface PrPoRegisterResponse {
   truncated: boolean;
   buyers: string[];
 }
+
+/* ── Moisture Loss ────────────────────────────────────────────────────────
+ * The royalty, DMF, NMET and freight paid on the water in despatched ore.
+ * Mirrors backend/app/schemas/moisture_loss.py field for field — the route
+ * declares that model, so a key missing there never reaches here at all.
+ */
+export interface MoistureBucket {
+  trips: number;
+  qty_mt: number;
+  moisture_qty_mt: number;
+  moisture_pct: number | null;
+  transport_loss: number;
+  royalty_loss: number;
+  dmf_loss: number;
+  nmet_loss: number;
+  total_loss: number;
+}
+
+export interface MoistureMonth extends MoistureBucket { month: string }
+
+export interface MoistureGroup extends MoistureBucket {
+  band: string;
+  destination: string;
+}
+
+export interface MoistureRates {
+  royalty_pct: number;
+  dmf_pct: number;
+  nmet_pct: number;
+}
+
+export interface MoistureConsignment {
+  dt: string;
+  stack_no: string;
+  po: string;
+  destination: string;
+  band: string;
+  material_desc: string | null;
+  trips: number;
+  qty_mt: number;
+  moisture_pct: number | null;
+  cr2o3_pct: number | null;
+  feo_pct: number | null;
+  cr_fe: number | null;
+  ibm_price: number | null;
+  ibm_period: string | null;
+  royalty_per_mt: number | null;
+  transport_rate: number | null;
+  moisture_qty_mt: number;
+  transport_loss: number;
+  royalty_loss: number;
+  dmf_loss: number;
+  nmet_loss: number;
+  total_loss: number;
+  /** False when it could not be priced; the tonnage is still counted. */
+  priced: boolean;
+  /** SAP's moisture is not constant across the batch's lots. */
+  assay_varies: boolean;
+}
+
+export interface MoistureGaps {
+  no_assay_trips: number;
+  no_assay_mt: number;
+  no_price_trips: number;
+  no_price_mt: number;
+  no_price_bands: string[];
+  no_lane_trips: number;
+  no_lane_mt: number;
+  no_lane_destinations: string[];
+  carried_prices: Record<string, string>;
+}
+
+export interface MoistureLossResponse {
+  from_date: string;
+  to_date: string;
+  summary: MoistureBucket;
+  rates: MoistureRates;
+  months: MoistureMonth[];
+  groups: MoistureGroup[];
+  detail: MoistureConsignment[];
+  gaps: MoistureGaps;
+}

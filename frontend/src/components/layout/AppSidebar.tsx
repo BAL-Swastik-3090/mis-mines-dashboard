@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Forklift, Sparkles, Timer, Users, Wrench, Zap } from "lucide-react";
+import { Activity, BarChart3, Boxes, Calculator, CalendarRange, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardPaste, ClipboardPen, CloudSun, Database, DoorOpen, Droplets, ExternalLink, Gauge, Layers, LayoutDashboard, LineChart, Network, Radar, Receipt, Scale, ShieldCheck, Sigma, Forklift, Sparkles, Timer, Users, Wrench, Zap } from "lucide-react";
 import { useAppPage, type AppPage } from "@/contexts/useAppPage";
 import { canOpen } from "@/contexts/pageAccess";
 import { useSidebar }               from "@/contexts/useSidebar";
@@ -54,7 +54,20 @@ const NAV_ITEMS: NavItem[] = [
   { kind: "page", id: "lcm",             label: "LCM",                        icon: Layers          },
   { kind: "page", id: "intelligence",    label: "Intelligence",               icon: Sparkles        },
   { kind: "page", id: "amira",           label: "AMIRA Accounting",           icon: Calculator      },
-  { kind: "page", id: "six-sigma",       label: "Six Sigma Analysis",         icon: Sigma           },
+  // Directly below AMIRA, as asked: AMIRA says what the mine lost in metal,
+  // this says what it paid in royalty and freight on water it never sold.
+  { kind: "page", id: "moisture-loss",   label: "Moisture Loss",              icon: Droplets,
+    // UAT until the mine settles two things the screen already names: NMET
+    // at 3% from the royalty master against the 2% their own workbook uses,
+    // and the 941.58 MT of Oct-25 concentrate their sheet priced by hand at
+    // the MG-fines rate. The calculation itself replays their FY2025-26 to
+    // +0.58%. Take the tag off when they have signed those off, not before.
+    tag: "UAT" },
+  // UAT at the mine's instruction, 26 Dec 2026: the section is on the screen
+  // but its numbers are not signed off by the people who own them. Take the
+  // tag off when they say so, not on a deploy.
+  { kind: "page", id: "six-sigma",       label: "Six Sigma Analysis",         icon: Sigma,
+    tag: "UAT" },
   // Right below Six Sigma, as asked: the dashboard over the Hourly Production form.
   { kind: "page", id: "hourly-mis",      label: "Hourly Production MIS",      icon: Timer           },
   { kind: "page", id: "market",          label: "Market Watch",               icon: LineChart       },

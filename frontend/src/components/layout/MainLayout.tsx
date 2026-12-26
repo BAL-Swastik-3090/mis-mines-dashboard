@@ -17,6 +17,7 @@ import OEESection              from "@/components/sections/OEESection";
 import LCMPageSection from "@/components/sections/LCMPageSection";
 import IntelligenceSection     from "@/components/sections/IntelligenceSection";
 import AmiraAccountingTable    from "@/components/tables/AmiraAccountingTable";
+import MoistureLossSection     from "@/components/sections/MoistureLossSection";
 import SixSigmaSection         from "@/components/sections/SixSigmaSection";
 import HourlyMisSection        from "@/components/sections/HourlyMisSection";
 import ExecutiveSummarySection from "@/components/sections/ExecutiveSummarySection";
@@ -155,6 +156,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
           {page === "lcm"              && <LCMPageSection />}
           {page === "intelligence"     && <IntelligenceSection />}
           {page === "amira"            && <AmiraAccountingTable />}
+          {page === "moisture-loss"    && <MoistureLossSection />}
           {page === "six-sigma"        && <SixSigmaSection />}
           {page === "hourly-mis"       && <HourlyMisSection />}
           {page === "executive-summary" && <ExecutiveSummarySection />}
